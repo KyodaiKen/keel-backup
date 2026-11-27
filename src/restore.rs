@@ -904,4 +904,24 @@ mod tests {
         let (_, m2) = find_method(&entries, "btrfs-send").unwrap();
         assert_eq!(m2.stream_rel.as_deref(), Some("os/rootfs.zst"));
     }
+
+    #[test]
+    fn first_ok_artifact_skips_plain() {
+        // `plain` methods have no artifact — restore must use the capture
+        // dir (or refuse cleanly), never look for a stream.
+        let s = MSource {
+            name: "creds".into(),
+            source: "creds".into(),
+            category: "extra".into(),
+            kind: "creds".into(),
+            methods: vec![MMethod {
+                engine: "plain".into(),
+                ok: true,
+                stream_rel: None,
+                extra: std::collections::BTreeMap::from([("capture_rel".into(), "extra/creds".into())]),
+            }],
+        };
+        assert!(first_ok_artifact(&s).is_none(), "plain has no artifact");
+        assert_eq!(capture_rel_of(&s).as_deref(), Some("extra/creds"));
+    }
 }

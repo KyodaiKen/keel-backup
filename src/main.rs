@@ -250,6 +250,7 @@ fn cmd_plan(profile_ref: Option<&str>) -> Result<()> {
                     println!("  {}  ←  {}  [borg → {}::{}]", it.name, it.source.as_str(), repo, m.artifact);
                 }
                 plan::MethodKind::Squashfs => println!("  {}/{}  ←  {}  [squashfs]", it.category, it.name, it.source.as_str()),
+                plan::MethodKind::Plain => println!("  {}/{}  ←  {}  [plain files]", it.category, it.name, it.source.as_str()),
             }
         }
     }

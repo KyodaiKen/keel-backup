@@ -385,6 +385,7 @@ fn render_plan(f: &mut Frame, st: &State, area: ratatui::layout::Rect) {
                         crate::plan::MethodKind::Tar => format!("  →  {}   [tar+zstd]", m.artifact),
                         crate::plan::MethodKind::Borg => format!("  →  <repo>::{}   [borg]", m.artifact),
                         crate::plan::MethodKind::Squashfs => format!("  →  {}   [squashfs]", m.artifact),
+                        crate::plan::MethodKind::Plain => format!("  →  capture dir   [plain files]"),
                     };
                     lines.push(Line::styled(label, Style::default().fg(Color::Green)));
                 }

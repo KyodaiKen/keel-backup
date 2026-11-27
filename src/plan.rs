@@ -67,6 +67,10 @@ pub enum MethodKind {
     Borg,
     Tar,
     Squashfs,
+    /// No packaging at all: the capture dir (plain files) IS the backup.
+    /// Only meaningful for kind sources (gpt/efi/creds/…) whose capture is
+    /// already a small, self-contained set of files.
+    Plain,
 }
 
 #[derive(Debug, Clone)]
@@ -123,8 +127,9 @@ fn parse_methods(i: usize, methods: Option<&Vec<String>>, default: &[MethodKind]
                     "borg" => Ok(MethodKind::Borg),
                     "tar" | "tar-zstd" => Ok(MethodKind::Tar),
                     "squashfs" | "squash" => Ok(MethodKind::Squashfs),
+                    "plain" => Ok(MethodKind::Plain),
                     other => bail!(
-                        "sources[{}]: unknown method {other:?} (valid: btrfs, borg, tar, squashfs)",
+                        "sources[{}]: unknown method {other:?} (valid: btrfs, borg, tar, squashfs, plain)",
                         i
                     ),
                 })
@@ -141,6 +146,8 @@ fn method_artifact(kind: MethodKind, category: &str, name: &str) -> String {
         MethodKind::Borg => crate::borg::archive_name(name),
         MethodKind::Tar => format!("{category}/{name}.tar.zst"),
         MethodKind::Squashfs => format!("{category}/{name}.squashfs"),
+        // No artifact — the capture dir is the backup.
+        MethodKind::Plain => String::new(),
     }
 }
 
@@ -231,6 +238,13 @@ pub fn build_plan(profile_path: &Path, profile: &Profile) -> Result<Plan> {
                 } else {
                     &[MethodKind::Tar]
                 })?;
+
+                if kind_list.contains(&MethodKind::Plain) {
+                    bail!(
+                        "sources[{}]: method `plain` only makes sense for kind sources (gpt/efi/creds/…) \n\na tree's backup must be packaged: methods: [btrfs], [tar], [squashfs] and/or [borg]",
+                        i
+                    );
+                }
 
                 if kind_list.contains(&MethodKind::Btrfs) && fs != "btrfs" {
                     bail!(
@@ -374,7 +388,7 @@ pub fn build_plan(profile_path: &Path, profile: &Profile) -> Result<Plan> {
                     spec: spec.clone(),
                     category: category.clone(),
                     methods: {
-                        let kl = parse_methods(i, methods.as_ref(), &[MethodKind::Tar])?;
+                        let kl = parse_methods(i, methods.as_ref(), &[MethodKind::Plain])?;
                         check_method_bins(i, &kl, borg_cfg)?;
                         kl.into_iter()
                             .map(|k| Method {
@@ -398,7 +412,7 @@ pub fn build_plan(profile_path: &Path, profile: &Profile) -> Result<Plan> {
                     spec: spec.clone(),
                     category: category.clone(),
                     methods: {
-                        let kl = parse_methods(i, methods.as_ref(), &[MethodKind::Tar])?;
+                        let kl = parse_methods(i, methods.as_ref(), &[MethodKind::Plain])?;
                         check_method_bins(i, &kl, borg_cfg)?;
                         kl.into_iter()
                             .map(|k| Method {
@@ -410,9 +424,6 @@ pub fn build_plan(profile_path: &Path, profile: &Profile) -> Result<Plan> {
                 });
             }
             SourceSpec::Creds { include, methods, .. } => {
-                if which("tar").is_none() || which("zstd").is_none() {
-                    bail!("sources[{}]: creds source needs `tar` and `zstd` on PATH", i);
-                }
                 let name = spec.name().unwrap_or_else(|| "creds".into());
                 items.push(PlanItem {
                     idx: i,
@@ -423,7 +434,7 @@ pub fn build_plan(profile_path: &Path, profile: &Profile) -> Result<Plan> {
                     spec: spec.clone(),
                     category: category.clone(),
                     methods: {
-                        let kl = parse_methods(i, methods.as_ref(), &[MethodKind::Tar])?;
+                        let kl = parse_methods(i, methods.as_ref(), &[MethodKind::Plain])?;
                         check_method_bins(i, &kl, borg_cfg)?;
                         kl.into_iter()
                             .map(|k| Method {
@@ -1022,6 +1033,34 @@ pub fn run(plan: &Plan, profile: &Profile, ev: &EventArc, dry_run: bool) -> Resu
 
         for m in &it.methods {
             match m.kind {
+                MethodKind::Plain => {
+                    // No packaging: the capture dir (plain files) is the
+                    // backup. It gets sealed like any artifact at run end.
+                    let snap_label = match &capture {
+                        Capture::Dir { dir, .. } => dir.display().to_string(),
+                        Capture::Tree { read_from, .. } => read_from.display().to_string(),
+                    };
+                    m_entries.push(crate::manifest::MethodEntry {
+                        engine: "plain".into(),
+                        ok: true,
+                        error: None,
+                        snapshot: snap_label,
+                        stream_rel: None,
+                        raw_bytes: None,
+                        size_bytes: None,
+                        archive: None,
+                        repo: None,
+                        extra: base_extra.clone(),
+                    });
+                    emit(
+                        ev,
+                        &RunEvent::SourceOk {
+                            idx: it.idx,
+                            engine: "plain".into(),
+                            note: "capture dir kept as the backup (no packaging, sealed at run end)".into(),
+                        },
+                    );
+                }
                 MethodKind::Btrfs => {
                     // btrfs-send needs a CoW snapshot: the tree's shared one,
                     // or (for a dir capture) a snapshot of the capture dir.
@@ -1473,6 +1512,7 @@ fn engine_label(k: MethodKind) -> String {
         MethodKind::Borg => "borg".into(),
         MethodKind::Tar => "tar".into(),
         MethodKind::Squashfs => "squashfs".into(),
+        MethodKind::Plain => "plain".into(),
     }
 }
 
@@ -1488,6 +1528,7 @@ fn describe_method(m: &Method, profile: &Profile) -> String {
         }
         MethodKind::Tar => "tar+zstd (whole tree, excludes applied)".into(),
         MethodKind::Squashfs => "squashfs image (zstd, excludes expanded per depth)".into(),
+        MethodKind::Plain => "plain files (capture dir is the backup)".into(),
     }
 }
 
