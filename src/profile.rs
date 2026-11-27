@@ -534,6 +534,32 @@ impl Default for Retention {
     }
 }
 
+/// Home dirs to search for profiles: `$HOME` first, then — when running
+/// under sudo (HOME is the target user's, usually /root) — the invoking
+/// user's home, so `sudo keel run` still finds the operator's profiles.
+fn profile_homes() -> Vec<PathBuf> {
+    let mut homes: Vec<PathBuf> = Vec::new();
+    if let Some(h) = std::env::var_os("HOME") {
+        homes.push(PathBuf::from(h));
+    }
+    if let Some(user) = std::env::var("SUDO_USER")
+        .ok()
+        .filter(|u| !u.is_empty() && u != "root")
+    {
+        if let Ok(out) = std::process::Command::new("getent").args(["passwd", &user]).output() {
+            if let Some(line) = String::from_utf8_lossy(&out.stdout).lines().next() {
+                if let Some(home) = line.split(':').nth(5) {
+                    let hb = PathBuf::from(home);
+                    if !homes.contains(&hb) {
+                        homes.push(hb);
+                    }
+                }
+            }
+        }
+    }
+    homes
+}
+
 /// Resolve a profile reference to a file path.
 ///
 /// Order: explicit `--profile` (file path or name) → `$KEEL_PROFILE` (same)
@@ -541,15 +567,16 @@ impl Default for Retention {
 pub fn resolve_path(explicit: Option<&str>) -> Result<PathBuf> {
     let candidates: Vec<PathBuf> = {
         let mut v = Vec::new();
+        let homes = profile_homes();
         for ref_ in [explicit, std::env::var("KEEL_PROFILE").ok().as_deref()].into_iter().flatten()
         {
             let p = PathBuf::from(ref_);
             if p.is_file() {
                 v.push(p);
             } else {
-                if let Some(home) = std::env::var_os("HOME") {
+                for home in &homes {
                     for ext in ["yaml", "yml"] {
-                        let named = PathBuf::from(&home).join(".config/keel/profiles").join(format!("{ref_}.{ext}"));
+                        let named = home.join(".config/keel/profiles").join(format!("{ref_}.{ext}"));
                         if named.is_file() {
                             v.push(named);
                         }
@@ -558,8 +585,8 @@ pub fn resolve_path(explicit: Option<&str>) -> Result<PathBuf> {
             }
         }
         if v.is_empty() {
-            if let Some(home) = std::env::var_os("HOME") {
-                let dflt = PathBuf::from(&home).join(".config/keel/profile.yaml");
+            for home in &homes {
+                let dflt = home.join(".config/keel/profile.yaml");
                 if dflt.is_file() {
                     v.push(dflt);
                 }
