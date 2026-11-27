@@ -763,15 +763,43 @@ fn sys_str(path: &str) -> Option<String> {
     Some(std::fs::read_to_string(path).ok()?.trim().to_string())
 }
 
+/// Run a small read-only helper, returning trimmed stdout on success.
+/// Run a command, return its (trimmed) stdout as a single value — the
+/// first non-empty line. Used for single-value queries like
+/// `findmnt -no FSTYPE <dev>` (one line per mountpoint; the first wins).
+fn cmd_out(prog: &str, args: &[&str]) -> Option<String> {
+    std::process::Command::new(prog)
+        .args(args)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .and_then(|s| {
+            s.lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .map(String::from)
+        })
+}
+
 /// Parse one /proc/self/mountinfo line into (major:minor, mountpoint).
 /// Pure so it is unit-testable; `None` for malformed lines.
-pub fn parse_mountinfo_line(line: &str) -> Option<(String, String)> {
-    let (head, _rest) = line.split_once(" - ").unwrap_or((line, ""));
+/// Parse one /proc/self/mountinfo line → (devpair, mountpoint, source devname).
+///
+/// The source device (e.g. `nvme0n1p3`) is the second field after the ` - `
+/// separator. btrfs subvolume mounts report a pseudo devpair (like `0:38`)
+/// that cannot be resolved through /sys/dev/block — the source field is the
+/// reliable device identity, so prefer it over devpair resolution.
+pub fn parse_mountinfo_line(line: &str) -> Option<(String, String, String)> {
+    let (head, rest) = line.split_once(" - ").unwrap_or((line, ""));
     let fields: Vec<&str> = head.split_whitespace().collect();
     if fields.len() < 5 {
         return None;
     }
-    Some((fields[2].to_string(), fields[4].to_string()))
+    let tfields: Vec<&str> = rest.split_whitespace().collect();
+    let source = tfields.get(1).copied().unwrap_or("");
+    let devname = source.strip_prefix("/dev/").unwrap_or(source).to_string();
+    Some((fields[2].to_string(), fields[4].to_string(), devname))
 }
 
 /// Map of block device name (`nvme0n1p2`) → mountpoint, from mountinfo.
@@ -781,14 +809,26 @@ pub fn mountpoints() -> std::collections::BTreeMap<String, String> {
         return out;
     };
     for line in text.lines() {
-        let Some((devpair, mp)) = parse_mountinfo_line(line) else {
+        let Some((devpair, mp, devname)) = parse_mountinfo_line(line) else {
             continue;
         };
-        let link = std::path::Path::new("/sys/dev/block").join(&devpair);
-        if let Some(target) = std::fs::canonicalize(&link).ok() {
-            if let Some(name) = target.file_name().and_then(|n| n.to_str()) {
-                out.insert(name.to_string(), mp);
-            }
+        let name = if devname.is_empty() {
+            // No source in the line (tmpfs, …) — resolve the devpair via sysfs.
+            let link = std::path::Path::new("/sys/dev/block").join(&devpair);
+            std::fs::canonicalize(&link)
+                .ok()
+                .and_then(|t| t.file_name().and_then(|n| n.to_str().map(String::from)))
+                .unwrap_or_default()
+        } else {
+            devname
+        };
+        if name.is_empty() {
+            continue;
+        }
+        // A device may host several mounts (btrfs subvolumes: / and /home).
+        // The root mount is the one that matters for role detection.
+        if mp == "/" || !out.contains_key(&name) {
+            out.insert(name, mp);
         }
     }
     out
@@ -852,11 +892,20 @@ pub fn partition_info_at(base: &std::path::Path, disk: &str) -> Result<Partition
     let mut partitions = Vec::new();
     for (num, name) in parts {
         let p = format!("{base}/{name}");
-        let fstype = std::fs::canonicalize(Path::new(&p).join("fs/type"))
+        let devname = name.clone();
+        let mut fstype = std::fs::canonicalize(Path::new(&p).join("fs/type"))
             .ok()
             .and_then(|t| t.file_name().map(|f| f.to_string_lossy().into_owned()))
             .unwrap_or_default();
-        let devname = name.clone();
+        // Many kernels don't expose fs/ at all — fall back to findmnt
+        // (mounted partitions, no root needed), then blkid (probes the
+        // superblock, needs root).
+        if fstype.is_empty() {
+            let dev = format!("/dev/{devname}");
+            fstype = cmd_out("findmnt", &["-no", "FSTYPE", &dev])
+                .or_else(|| cmd_out("blkid", &["-o", "value", "-s", "FSTYPE", &dev]))
+                .unwrap_or_default();
+        }
         let role = if fstype.is_empty() && swaps.iter().any(|s| crate::detect::disk_of(s) == devname || s == &devname || s == &format!("/dev/{devname}")) {
             "swap".to_string()
         } else if let Some(mp) = mounts.get(&devname) {
@@ -1250,15 +1299,42 @@ mod tests {
         // real-world shaped line (Fedora btrfs root):
         //   36 35 253:5 / / btrfs rw,relatime,ssd,space_cache,subvolid=253,subvol=/... 0 0
         let line = "36 35 253:5 / / btrfs rw,relatime,ssd 0 0";
-        let (dev, mp) = parse_mountinfo_line(line).expect("should parse");
+        let (dev, mp, src) = parse_mountinfo_line(line).expect("should parse");
         assert_eq!(dev, "253:5");
         assert_eq!(mp, "/");
-        let line2 = "120 119 259:1 / /boot/efi vfat rw 0 0";
-        let (dev2, mp2) = parse_mountinfo_line(line2).expect("should parse");
+        assert_eq!(src, ""); // no " - " separator in this synthetic line
+        let line2 = "120 119 259:1 / /boot/efi - vfat /dev/nvme0n1p1 rw";
+        let (dev2, mp2, src2) = parse_mountinfo_line(line2).expect("should parse");
         assert_eq!(dev2, "259:1");
         assert_eq!(mp2, "/boot/efi");
+        assert_eq!(src2, "nvme0n1p1");
+        // btrfs subvolume mount: pseudo devpair, but the source names the device
+        let line3 = "46 1 0:38 /home /home rw,relatime shared:154 - btrfs /dev/nvme0n1p3 rw,subvol=/home";
+        let (dev3, mp3, src3) = parse_mountinfo_line(line3).expect("should parse");
+        assert_eq!(dev3, "0:38");
+        assert_eq!(mp3, "/home");
+        assert_eq!(src3, "nvme0n1p3");
         // malformed (too few fields)
         assert!(parse_mountinfo_line("1 2 3").is_none());
+    }
+
+    #[test]
+    fn partition_info_live_btrfs_subvolumes() {
+        // Real-host regression: btrfs subvolume mounts report a pseudo
+        // devpair (0:38) in mountinfo — device identity must come from the
+        // source field, and fstype from findmnt when sysfs fs/ is absent.
+        if !std::path::Path::new("/dev/nvme0n1").exists() {
+            eprintln!("skipping: no /dev/nvme0n1 on this host");
+            return;
+        }
+        let info = partition_info("nvme0n1").expect("parse real layout");
+        let p3 = info
+            .partitions
+            .iter()
+            .find(|p| p.num == 3)
+            .expect("third partition");
+        assert_eq!(p3.fstype, "btrfs", "findmnt fallback must fill fstype");
+        assert_eq!(p3.role, "root", "mountpoints must map nvme0n1p3 → /");
     }
 
     #[test]
