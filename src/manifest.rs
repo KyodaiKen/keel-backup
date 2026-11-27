@@ -4,6 +4,7 @@
 //! the profile and runtime detection produced. It is what restore tooling
 //! and human readers rely on.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -43,6 +44,12 @@ pub struct MethodEntry {
     /// Repo the archive lives in.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub repo: Option<String>,
+    // --- engine-specific -------------------------------------------------
+    /// Engine-specific extras, stable string keys only (e.g. gpt: `info_rel`,
+    /// `device`; creds: `present`, `missing`; podman-save: `run_as`, `images`;
+    /// pg-dump: `database`). Empty when the engine has none.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, String>,
 }
 
 /// One backed-up source.
@@ -94,6 +101,9 @@ impl RunManifest {
         }
         if plan.items.iter().any(|i| i.methods.iter().any(|m| m.kind == crate::plan::MethodKind::Borg)) {
             hints.push("borg archives: `cd /target && borg extract <repo>::<archive>` (extracts into the current directory; paths stored root-relative, e.g. home/kyo/...) or `borg mount <repo> /mnt/point` (read-only, all archives)".into());
+        }
+        if plan.items.iter().any(|i| i.methods.iter().any(|m| matches!(m.kind, crate::plan::MethodKind::Gpt | crate::plan::MethodKind::EfiNvram | crate::plan::MethodKind::Creds))) {
+            hints.push("bare-metal set: run the generated RESTORE.sh in the day dir (wipe+layout+restore, or selective state recovery)".into());
         }
         Self {
             format: "keel/2".into(),

@@ -161,6 +161,89 @@ pub fn parse_size(s: &str) -> Option<u64> {
     Some(n * mult)
 }
 
+/// Strip a partition suffix from a block device name: `sda3` → `sda`,
+/// `nvme0n1p2` → `nvme0n1`, `dm-0` → `dm-0` (no suffix), `loop1` → `loop`.
+/// Whole-disk names that merely *end* in a digit (`nvme0n1`) are only
+/// stripped when the result is a real disk in /sys/block — callers that
+/// need the check should use `disk_for_mountpoint`/`disk_of` instead.
+pub fn strip_partition_suffix(name: &str) -> String {
+    // Device-mapper (`dm-0`) and loop (`loop1`) style names: the whole name is
+    // the device; dm- has no partition suffixes at all.
+    if name.starts_with("dm-") {
+        return name.to_string();
+    }
+    if !name.chars().any(|c| c.is_ascii_digit()) {
+        return name.to_string();
+    }
+    // nvme style: partition number follows the last 'p', and the prefix must
+    // end in a digit (nvme0n1p2). Prevents eating `loop1` → `loo`.
+    if let Some(idx) = name.rfind('p') {
+        let tail = &name[idx + 1..];
+        let prefix_ends_in_digit = name.as_bytes().get(idx - 1).is_some_and(|b| b.is_ascii_digit());
+        if !tail.is_empty() && tail.chars().all(|c| c.is_ascii_digit()) && prefix_ends_in_digit {
+            return name[..idx].to_string();
+        }
+    }
+    // scsi style: trailing digit run.
+    let mut end = name.len();
+    while end > 0 && name.as_bytes().get(end - 1).map_or(false, |b| b.is_ascii_digit()) {
+        end -= 1;
+    }
+    if end == 0 || end == name.len() {
+        return name.to_string();
+    }
+    name[..end].to_string()
+}
+
+/// The whole disk containing the given block device name (identity when the
+/// name is already a disk). Pure /sys check, safe for any name.
+pub fn disk_of(name: &str) -> String {
+    let disk = strip_partition_suffix(name);
+    if disk != name && Path::new(&format!("/sys/block/{disk}/{name}")).exists() {
+        return disk;
+    }
+    name.to_string()
+}
+
+/// Resolve the whole disk that holds a mountpoint (e.g. "/").
+///
+/// Two paths, in order:
+///   1. major:minor → /sys/dev/block canonicalize — regular block mounts;
+///   2. the mountinfo *source* field (after " - <fstype> <source> …") —
+///      btrfs reports `0:NN` in field 3 (its internal dev id), so the /sys
+///      link does not exist; the real device is the source (`/dev/nvme0n1p3`).
+pub fn disk_for_mountpoint(mp: &str) -> Option<String> {
+    let text = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
+    for line in text.lines() {
+        if let Some(d) = disk_from_mountinfo(line, mp) {
+            return Some(d);
+        }
+    }
+    None
+}
+
+/// Pure: extract the whole-disk name from one mountinfo line for `mp`.
+fn disk_from_mountinfo(line: &str, mp: &str) -> Option<String> {
+    // fields (1-based): 3=major:minor, 5=mountpoint; optional tags follow ' - '.
+    let (head, tail) = line.split_once(" - ").unwrap_or((line, ""));
+    let fields: Vec<&str> = head.split_whitespace().collect();
+    if fields.len() < 5 || fields[4] != mp {
+        return None;
+    }
+    // 1) block-device path via /sys/dev/block
+    if let Ok(target) = std::fs::canonicalize(Path::new("/sys/dev/block").join(fields[2])) {
+        if let Some(devname) = target.file_name().and_then(|f| f.to_str()) {
+            return Some(disk_of(devname));
+        }
+    }
+    // 2) btrfs (and other 0:NN reporters): use the source field
+    let src = tail.split_whitespace().nth(1)?;
+    std::path::Path::new(src)
+        .file_name()
+        .and_then(|f| f.to_str())
+        .map(|devname| disk_of(devname))
+}
+
 /// The full capability verdict for the current system.
 pub fn registry() -> Vec<Capability> {
     let mut caps = Vec::new();
@@ -291,8 +374,14 @@ pub fn registry() -> Vec<Capability> {
         } else {
             "sfdisk missing".into()
         },
-        evidence: vec![format!("sfdisk = {:?}", sfdisk_bin)],
-        implemented: false,
+        evidence: {
+            let mut v = vec![format!("sfdisk = {:?}", sfdisk_bin)];
+            if let Some(d) = disk_for_mountpoint("/") {
+                v.push(format!("disk holding / = /dev/{}", d));
+            }
+            v
+        },
+        implemented: true,
     });
 
     caps.push(Capability {
@@ -309,8 +398,9 @@ pub fn registry() -> Vec<Capability> {
         evidence: vec![
             format!("/boot/efi = {:?}", Path::new("/boot/efi").is_dir()),
             format!("/boot = {:?}", Path::new("/boot").is_dir()),
+            format!("efibootmgr = {:?}", which("efibootmgr")),
         ],
-        implemented: false,
+        implemented: true,
     });
 
     caps.push(Capability {
@@ -323,7 +413,7 @@ pub fn registry() -> Vec<Capability> {
             "no /etc/shadow found".into()
         },
         evidence: vec![format!("/etc/shadow = {:?}", Path::new("/etc/shadow").exists())],
-        implemented: false,
+        implemented: true,
     });
 
     caps
@@ -370,6 +460,21 @@ mod tests {
     }
 
     #[test]
+    fn disk_from_mountinfo_btrfs_uses_source_field() {
+        // btrfs reports 0:NN in field 3 — /sys/dev/block/0:NN does not exist,
+        // so the device must come from the source field after ' - '.
+        let line = "46 1 0:38 /root / rw,relatime shared:1 - btrfs /dev/nvme0n1p3 rw,seclabel,ssd";
+        let got = disk_from_mountinfo(line, "/").expect("btrfs line must yield a disk");
+        assert!(got.starts_with("nvme0n1"), "got {got}");
+    }
+
+    #[test]
+    fn disk_from_mountinfo_mountpoint_mismatch_is_none() {
+        let line = "46 1 0:38 /root / rw,relatime shared:1 - btrfs /dev/nvme0n1p3 rw";
+        assert_eq!(disk_from_mountinfo(line, "/home"), None);
+    }
+
+    #[test]
     fn fs_type_root() {
         assert!(fs_type(Path::new("/")).is_some());
         assert!(fs_type(Path::new("/definitely/not/mounted")).is_some());
@@ -379,5 +484,16 @@ mod tests {
     fn user_ids_lookup() {
         assert_eq!(user_ids("root"), Some((0, 0)));
         assert_eq!(user_ids("definitely_not_a_user_xyz"), None);
+    }
+
+    #[test]
+    fn strip_partition_suffix_cases() {
+        assert_eq!(strip_partition_suffix("sda3"), "sda");
+        assert_eq!(strip_partition_suffix("sda"), "sda");
+        assert_eq!(strip_partition_suffix("nvme0n1p2"), "nvme0n1");
+        assert_eq!(strip_partition_suffix("nvme10n1p10"), "nvme10n1");
+        assert_eq!(strip_partition_suffix("mmcblk0p1"), "mmcblk0");
+        assert_eq!(strip_partition_suffix("dm-0"), "dm-0");
+        assert_eq!(strip_partition_suffix("loop1"), "loop");
     }
 }

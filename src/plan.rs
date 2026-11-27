@@ -68,6 +68,12 @@ pub enum MethodKind {
     PgDump,
     PodmanSave,
     SystemdState,
+    /// `sfdisk -d` layout dump + partition-info sidecar (bare-metal restore).
+    Gpt,
+    /// `efibootmgr -v` NVRAM boot variables.
+    EfiNvram,
+    /// credentials snapshot (shadow/sudoers.d/machine-id + includes).
+    Creds,
 }
 
 #[derive(Debug, Clone)]
@@ -341,6 +347,64 @@ pub fn build_plan(profile_path: &Path, profile: &Profile) -> Result<Plan> {
                     }],
                 });
             }
+            SourceSpec::Gpt { device, .. } => {
+                if which("sfdisk").is_none() {
+                    bail!("sources[{}]: gpt source but no `sfdisk` binary on PATH (util-linux)", i);
+                }
+                // Resolve the disk: explicit device, else the one holding `/`.
+                let disk = resolve_gpt_disk(i, device.as_deref())?;
+                let name = spec.name().unwrap_or_else(|| format!("gpt-{disk}"));
+                items.push(PlanItem {
+                    idx: i,
+                    name: name.clone(),
+                    source: format!("GPT layout of /dev/{disk}"),
+                    tree: None,
+                    excludes: Vec::new(),
+                    spec: spec.clone(),
+                    category: category.clone(),
+                    methods: vec![Method {
+                        kind: MethodKind::Gpt,
+                        artifact: format!("{category}/{name}.txt"),
+                    }],
+                });
+            }            SourceSpec::Efi { .. } => {
+                if which("efibootmgr").is_none() {
+                    bail!("sources[{}]: efi source but no `efibootmgr` binary on PATH (efibootmgr package; on bare BIOS systems there is no NVRAM to capture)", i);
+                }
+                let name = spec.name().unwrap_or_else(|| "efi-nvram".into());
+                items.push(PlanItem {
+                    idx: i,
+                    name: name.clone(),
+                    source: "UEFI NVRAM boot variables (efibootmgr -v)".into(),
+                    tree: None,
+                    excludes: Vec::new(),
+                    spec: spec.clone(),
+                    category: category.clone(),
+                    methods: vec![Method {
+                        kind: MethodKind::EfiNvram,
+                        artifact: format!("{category}/{name}.txt"),
+                    }],
+                });
+            }
+            SourceSpec::Creds { include, .. } => {
+                if which("tar").is_none() || which("zstd").is_none() {
+                    bail!("sources[{}]: creds source needs `tar` and `zstd` on PATH", i);
+                }
+                let name = spec.name().unwrap_or_else(|| "creds".into());
+                items.push(PlanItem {
+                    idx: i,
+                    name: name.clone(),
+                    source: format!("credentials snapshot ({} include extra{})", include.len(), if include.len() == 1 { "" } else { "s" }),
+                    tree: None,
+                    excludes: Vec::new(),
+                    spec: spec.clone(),
+                    category: category.clone(),
+                    methods: vec![Method {
+                        kind: MethodKind::Creds,
+                        artifact: format!("{category}/{name}.tar.zst"),
+                    }],
+                });
+            }
         }
     }
 
@@ -377,6 +441,24 @@ fn describe_destination(d: &Destination) -> String {
             .map(|m| format!(" (min free {m})"))
             .unwrap_or_default()
     )
+}
+
+/// Resolve the GPT source's disk: explicit `device` from the profile, else
+/// auto-detect the disk holding `/`. Shared by plan build and run dispatch.
+fn resolve_gpt_disk(idx: usize, device: Option<&std::path::Path>) -> Result<String> {
+    let disk = match device {
+        Some(d) => crate::engine::disk_name(d.to_str().unwrap_or("")),
+        None => crate::detect::disk_for_mountpoint("/").ok_or_else(|| {
+            anyhow::anyhow!(
+                "sources[{}]: could not auto-detect the disk holding / (mountinfo → /sys/dev/block failed) — set `device: /dev/…` explicitly",
+                idx
+            )
+        })?,
+    };
+    if disk.is_empty() || !Path::new(&format!("/sys/block/{disk}")).is_dir() {
+        bail!("sources[{}]: disk {disk:?} not found in /sys/block (wrong device name?)", idx);
+    }
+    Ok(disk)
 }
 
 /// Run the whole pipeline. `ev` receives events as they happen.
@@ -551,6 +633,7 @@ pub fn run(plan: &Plan, profile: &Profile, ev: &EventArc, dry_run: bool) -> Resu
                                 size_bytes: None,
                                 archive: None,
                                 repo: None,
+                                extra: Default::default(),
                             });
                             emit(ev, &RunEvent::SourceFail { idx: it.idx, err });
                             continue;
@@ -595,6 +678,7 @@ pub fn run(plan: &Plan, profile: &Profile, ev: &EventArc, dry_run: bool) -> Resu
                                 size_bytes: Some(s.size_bytes),
                                 archive: None,
                                 repo: None,
+                                extra: Default::default(),
                             });
                             emit(
                                 ev,
@@ -622,6 +706,7 @@ pub fn run(plan: &Plan, profile: &Profile, ev: &EventArc, dry_run: bool) -> Resu
                                 size_bytes: None,
                                 archive: None,
                                 repo: None,
+                                extra: Default::default(),
                             });
                             emit(ev, &RunEvent::SourceFail { idx: it.idx, err: format!("{e:#}") });
                         }
@@ -671,6 +756,7 @@ pub fn run(plan: &Plan, profile: &Profile, ev: &EventArc, dry_run: bool) -> Resu
                                 size_bytes: Some(s.size_bytes),
                                 archive: None,
                                 repo: None,
+                                extra: Default::default(),
                             });
                             emit(
                                 ev,
@@ -698,6 +784,7 @@ pub fn run(plan: &Plan, profile: &Profile, ev: &EventArc, dry_run: bool) -> Resu
                                 size_bytes: None,
                                 archive: None,
                                 repo: None,
+                                extra: Default::default(),
                             });
                             emit(ev, &RunEvent::SourceFail { idx: it.idx, err: format!("{e:#}") });
                         }
@@ -747,6 +834,7 @@ pub fn run(plan: &Plan, profile: &Profile, ev: &EventArc, dry_run: bool) -> Resu
                                 size_bytes: None,
                                 archive: Some(m.artifact.clone()),
                                 repo: Some(bc.repo.display().to_string()),
+                                extra: Default::default(),
                             });
                             emit(
                                 ev,
@@ -769,6 +857,7 @@ pub fn run(plan: &Plan, profile: &Profile, ev: &EventArc, dry_run: bool) -> Resu
                                 size_bytes: None,
                                 archive: Some(m.artifact.clone()),
                                 repo: Some(bc.repo.display().to_string()),
+                                extra: Default::default(),
                             });
                             emit(ev, &RunEvent::SourceFail { idx: it.idx, err: format!("{e:#}") });
                         }
@@ -816,6 +905,7 @@ pub fn run(plan: &Plan, profile: &Profile, ev: &EventArc, dry_run: bool) -> Resu
                                 size_bytes: Some(s.size_bytes),
                                 archive: None,
                                 repo: None,
+                                extra: Default::default(),
                             });
                             emit(
                                 ev,
@@ -843,6 +933,7 @@ pub fn run(plan: &Plan, profile: &Profile, ev: &EventArc, dry_run: bool) -> Resu
                                 size_bytes: None,
                                 archive: None,
                                 repo: None,
+                                extra: Default::default(),
                             });
                             emit(ev, &RunEvent::SourceFail { idx: it.idx, err: format!("{e:#}") });
                         }
@@ -885,6 +976,11 @@ pub fn run(plan: &Plan, profile: &Profile, ev: &EventArc, dry_run: bool) -> Resu
                     });
                     match res {
                         Ok(size) => {
+                            let mut extra = std::collections::BTreeMap::new();
+                            extra.insert("database".into(), database.clone());
+                            if let Some(u) = user.as_ref() {
+                                extra.insert("run_as".into(), u.clone());
+                            }
                             m_entries.push(crate::manifest::MethodEntry {
                                 engine: "pg-dump".into(),
                                 ok: true,
@@ -895,6 +991,7 @@ pub fn run(plan: &Plan, profile: &Profile, ev: &EventArc, dry_run: bool) -> Resu
                                 size_bytes: Some(size),
                                 archive: None,
                                 repo: None,
+                                extra,
                             });
                             emit(
                                 ev,
@@ -922,6 +1019,7 @@ pub fn run(plan: &Plan, profile: &Profile, ev: &EventArc, dry_run: bool) -> Resu
                                 size_bytes: None,
                                 archive: None,
                                 repo: None,
+                                extra: Default::default(),
                             });
                             emit(ev, &RunEvent::SourceFail { idx: it.idx, err: format!("{e:#}") });
                         }
@@ -975,6 +1073,17 @@ pub fn run(plan: &Plan, profile: &Profile, ev: &EventArc, dry_run: bool) -> Resu
                                 size_bytes: Some(size),
                                 archive: None,
                                 repo: None,
+                                extra: {
+                                    let mut x = std::collections::BTreeMap::new();
+                                    x.insert("images".into(), images.join(", "));
+                                    if let Some(c) = commit.as_ref() {
+                                        x.insert("commit".into(), format!("{} → {}", c.container, c.tag));
+                                    }
+                                    if let Some(u) = run_as.as_ref() {
+                                        x.insert("run_as".into(), u.clone());
+                                    }
+                                    x
+                                },
                             });
                             emit(
                                 ev,
@@ -1002,6 +1111,7 @@ pub fn run(plan: &Plan, profile: &Profile, ev: &EventArc, dry_run: bool) -> Resu
                                 size_bytes: None,
                                 archive: None,
                                 repo: None,
+                                extra: Default::default(),
                             });
                             emit(ev, &RunEvent::SourceFail { idx: it.idx, err: format!("{e:#}") });
                         }
@@ -1034,6 +1144,7 @@ pub fn run(plan: &Plan, profile: &Profile, ev: &EventArc, dry_run: bool) -> Resu
                                 size_bytes: Some(size),
                                 archive: None,
                                 repo: None,
+                                extra: Default::default(),
                             });
                             emit(
                                 ev,
@@ -1060,6 +1171,213 @@ pub fn run(plan: &Plan, profile: &Profile, ev: &EventArc, dry_run: bool) -> Resu
                                 size_bytes: None,
                                 archive: None,
                                 repo: None,
+                                extra: Default::default(),
+                            });
+                            emit(ev, &RunEvent::SourceFail { idx: it.idx, err: format!("{e:#}") });
+                        }
+                    }
+                }
+                MethodKind::Gpt => {
+                    let device = match &it.spec {
+                        SourceSpec::Gpt { device, .. } => device.clone(),
+                        _ => unreachable!("gpt method without a gpt source"),
+                    };
+                    let disk = resolve_gpt_disk(it.idx, device.as_deref())?;
+                    let out = day.join(&m.artifact);
+                    if let Some(parent) = out.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    // Deterministic sidecar name derived from the artifact name:
+                    //   boot/gpt-FOO.txt  →  boot/gpt-FOO.info.yaml
+                    let base = out.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                    let info_out = out.with_file_name(format!("{base}.info.yaml"));
+                    emit(
+                        ev,
+                        &RunEvent::SourceStart {
+                            idx: it.idx,
+                            label: it.source.clone(),
+                            engine: "gpt".into(),
+                            out_rel: m.artifact.clone(),
+                        },
+                    );
+                    let disk_c = disk.clone();
+                    let out_c = out.clone();
+                    let info_c = info_out.clone();
+                    let res = engine::gpt(&disk_c, &out_c, &info_c);
+                    match res {
+                        Ok(size) => {
+                            let mut extra = std::collections::BTreeMap::new();
+                            extra.insert("device".into(), format!("/dev/{disk}"));
+                            extra.insert("info_rel".into(), info_out.strip_prefix(&day).map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| info_out.display().to_string()));
+                            m_entries.push(crate::manifest::MethodEntry {
+                                engine: "gpt".into(),
+                                ok: true,
+                                error: None,
+                                snapshot: String::new(),
+                                stream_rel: Some(m.artifact.clone()),
+                                raw_bytes: None,
+                                size_bytes: Some(size),
+                                archive: None,
+                                repo: None,
+                                extra,
+                            });
+                            emit(
+                                ev,
+                                &RunEvent::SourceOk {
+                                    idx: it.idx,
+                                    engine: "gpt".into(),
+                                    note: format!(
+                                        "GPT layout of /dev/{disk} + partition info → {} ({})",
+                                        m.artifact,
+                                        engine::human(size)
+                                    ),
+                                },
+                            );
+                        }
+                        Err(e) => {
+                            any_fail = true;
+                            m_entries.push(crate::manifest::MethodEntry {
+                                engine: "gpt".into(),
+                                ok: false,
+                                error: Some(format!("{e:#}")),
+                                snapshot: String::new(),
+                                stream_rel: Some(m.artifact.clone()),
+                                raw_bytes: None,
+                                size_bytes: None,
+                                archive: None,
+                                repo: None,
+                                extra: Default::default(),
+                            });
+                            emit(ev, &RunEvent::SourceFail { idx: it.idx, err: format!("{e:#}") });
+                        }
+                    }
+                }
+                MethodKind::EfiNvram => {
+                    let out = day.join(&m.artifact);
+                    if let Some(parent) = out.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    emit(
+                        ev,
+                        &RunEvent::SourceStart {
+                            idx: it.idx,
+                            label: it.source.clone(),
+                            engine: "efi-nvram".into(),
+                            out_rel: m.artifact.clone(),
+                        },
+                    );
+                    let out_c = out.clone();
+                    let res = engine::efi_nvram(&out_c);
+                    match res {
+                        Ok(size) => {
+                            m_entries.push(crate::manifest::MethodEntry {
+                                engine: "efi-nvram".into(),
+                                ok: true,
+                                error: None,
+                                snapshot: String::new(),
+                                stream_rel: Some(m.artifact.clone()),
+                                raw_bytes: None,
+                                size_bytes: Some(size),
+                                archive: None,
+                                repo: None,
+                                extra: Default::default(),
+                            });
+                            emit(
+                                ev,
+                                &RunEvent::SourceOk {
+                                    idx: it.idx,
+                                    engine: "efi-nvram".into(),
+                                    note: format!("NVRAM boot variables → {} ({})", m.artifact, engine::human(size)),
+                                },
+                            );
+                        }
+                        Err(e) => {
+                            any_fail = true;
+                            m_entries.push(crate::manifest::MethodEntry {
+                                engine: "efi-nvram".into(),
+                                ok: false,
+                                error: Some(format!("{e:#}")),
+                                snapshot: String::new(),
+                                stream_rel: Some(m.artifact.clone()),
+                                raw_bytes: None,
+                                size_bytes: None,
+                                archive: None,
+                                repo: None,
+                                extra: Default::default(),
+                            });
+                            emit(ev, &RunEvent::SourceFail { idx: it.idx, err: format!("{e:#}") });
+                        }
+                    }
+                }
+                MethodKind::Creds => {
+                    let include = match &it.spec {
+                        SourceSpec::Creds { include, .. } => include.clone(),
+                        _ => unreachable!("creds method without a creds source"),
+                    };
+                    let out = day.join(&m.artifact);
+                    if let Some(parent) = out.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    emit(
+                        ev,
+                        &RunEvent::SourceStart {
+                            idx: it.idx,
+                            label: it.source.clone(),
+                            engine: "creds".into(),
+                            out_rel: m.artifact.clone(),
+                        },
+                    );
+                    let include_c = include.clone();
+                    let out_c = out.clone();
+                    let lvl = profile.engines.zstd_level;
+                    let res = engine::creds(&include_c, &out_c, lvl);
+                    match res {
+                        Ok((size, present, missing)) => {
+                            let mut extra = std::collections::BTreeMap::new();
+                            extra.insert("present".into(), present.join(", "));
+                            if !missing.is_empty() {
+                                extra.insert("missing".into(), missing.join(", "));
+                            }
+                            m_entries.push(crate::manifest::MethodEntry {
+                                engine: "creds".into(),
+                                ok: true,
+                                error: None,
+                                snapshot: String::new(),
+                                stream_rel: Some(m.artifact.clone()),
+                                raw_bytes: None,
+                                size_bytes: Some(size),
+                                archive: None,
+                                repo: None,
+                                extra,
+                            });
+                            emit(
+                                ev,
+                                &RunEvent::SourceOk {
+                                    idx: it.idx,
+                                    engine: "creds".into(),
+                                    note: format!(
+                                        "credentials snapshot ({} files, {} missing) → {} ({})",
+                                        present.len(),
+                                        missing.len(),
+                                        m.artifact,
+                                        engine::human(size)
+                                    ),
+                                },
+                            );
+                        }
+                        Err(e) => {
+                            any_fail = true;
+                            m_entries.push(crate::manifest::MethodEntry {
+                                engine: "creds".into(),
+                                ok: false,
+                                error: Some(format!("{e:#}")),
+                                snapshot: String::new(),
+                                stream_rel: Some(m.artifact.clone()),
+                                raw_bytes: None,
+                                size_bytes: None,
+                                archive: None,
+                                repo: None,
+                                extra: Default::default(),
                             });
                             emit(ev, &RunEvent::SourceFail { idx: it.idx, err: format!("{e:#}") });
                         }
@@ -1072,6 +1390,8 @@ pub fn run(plan: &Plan, profile: &Profile, ev: &EventArc, dry_run: bool) -> Resu
         // shared anchor snapshot now (or the guard's Drop will on panic).
         guard.consume();
         drop(guard);
+
+        seal_artifacts(&day, &m_entries, ev);
 
         manifest.entries.push(crate::manifest::SourceEntry {
             name: it.name.clone(),
@@ -1091,6 +1411,9 @@ pub fn run(plan: &Plan, profile: &Profile, ev: &EventArc, dry_run: bool) -> Resu
             .all(|m| m.ok);
     manifest.complete = all_ok && !any_fail;
     manifest.write(&mf)?;
+    if let Some((u, g)) = sudo_owner() {
+        let _ = sh(&["chown".into(), format!("{u}:{g}"), mf.to_string_lossy().into_owned()]);
+    }
     emit(ev, &RunEvent::Manifest(mf.display().to_string()));
 
     // ---- borg retention (whole shared repo, once per run) ----------------
@@ -1158,6 +1481,9 @@ fn engine_label(k: MethodKind) -> String {
         MethodKind::PgDump => "pg-dump".into(),
         MethodKind::PodmanSave => "podman-save".into(),
         MethodKind::SystemdState => "systemd-state".into(),
+        MethodKind::Gpt => "gpt".into(),
+        MethodKind::EfiNvram => "efi-nvram".into(),
+        MethodKind::Creds => "creds".into(),
     }
 }
 
@@ -1176,6 +1502,9 @@ fn describe_method(m: &Method, profile: &Profile) -> String {
         MethodKind::PgDump => "pg_dump -Fc (custom-format dump)".into(),
         MethodKind::PodmanSave => "podman save (commit first if configured)".into(),
         MethodKind::SystemdState => "systemctl list-unit-files snapshot".into(),
+        MethodKind::Gpt => "sfdisk -d layout dump + partition info (bare-metal restore)".into(),
+        MethodKind::EfiNvram => "efibootmgr -v NVRAM snapshot".into(),
+        MethodKind::Creds => "shadow/sudoers.d/machine-id snapshot (tar+zstd)".into(),
     }
 }
 
@@ -1226,6 +1555,84 @@ fn mount_destination(dest: &Destination, ev: &EventArc) -> Result<Option<()>> {
     bail!("could not mount any destination candidate — last error: {last_err}")
 }
 
+/// The uid/gid that invoked us via `sudo` (if any) — used to hand root-made
+/// artifacts back to the owner so they can read, move, or delete them later.
+fn sudo_owner() -> Option<(u32, u32)> {
+    let u = std::env::var("SUDO_UID").ok().and_then(|v| v.parse().ok())?;
+    let g = std::env::var("SUDO_GID").ok().and_then(|v| v.parse().ok())?;
+    Some((u, g))
+}
+
+/// Lock down finished artifacts before the manifest is written:
+///   * `creds` engine output → 0600 (shadow, SSH keys — the crown jewels)
+///   * other artifacts       → 0644
+///   * when run via sudo     → chown files + parent dirs back to the invoking
+///     user (root-owned 0644+ files would otherwise lock the owner out —
+///     he can't even `rm` them).
+/// Never fatal: sealing problems are reported, not escalated.
+fn seal_artifacts(day: &Path, entries: &[crate::manifest::MethodEntry], ev: &EventArc) {
+    let owner = sudo_owner();
+    if let Some((u, g)) = owner {
+        let _ = sh(&["chown".into(), format!("{u}:{g}"), day.to_string_lossy().into_owned()]);
+    }
+    let mut sealed: Vec<String> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+    for e in entries {
+        if !e.ok {
+            continue;
+        }
+        let Some(rel) = e.stream_rel.as_deref() else { continue };
+        let p = day.join(rel);
+        if !p.is_file() {
+            continue; // e.g. borg archive inside the repo — nothing local to seal
+        }
+        let mode = if e.engine == "creds" { 0o600 } else { 0o644 };
+        let mut steps: Vec<Vec<String>> = vec![
+            vec!["chmod".into(), format!("{mode:o}"), p.to_string_lossy().into_owned()],
+        ];
+        if let Some((u, g)) = owner {
+            let spec = format!("{u}:{g}");
+            steps.push(vec!["chown".into(), spec.clone(), p.to_string_lossy().into_owned()]);
+            if let Some(parent) = p.parent() {
+                steps.push(vec!["chown".into(), spec, parent.to_string_lossy().into_owned()]);
+            }
+        }
+        let mut res = Ok(());
+        for args in &steps {
+            if let Err(err) = sh(args) {
+                res = Err(format!("{}: {err}", args[0]));
+                break;
+            }
+        }
+        match res {
+            Ok(()) => sealed.push(format!(
+                "{rel} → {mode:o}{}",
+                if owner.is_some() { " (owner restored)" } else { "" }
+            )),
+            Err(err) => warnings.push(format!("{rel}: {err} (artifact kept as-is)")),
+        }
+    }
+    if !sealed.is_empty() {
+        emit(ev, &RunEvent::Note(format!("sealed: {}", sealed.join("; "))));
+    }
+    for w in warnings {
+        emit(ev, &RunEvent::Note(format!("⚠ seal failed: {w}")));
+    }
+}
+
+/// Small shell helper for the `chmod`/`chown` coreutils (keel's style: shell out).
+fn sh(args: &[String]) -> Result<String, String> {
+    let out = std::process::Command::new(&args[0])
+        .args(&args[1..])
+        .output()
+        .map_err(|e| e.to_string())?;
+    if out.status.success() {
+        Ok(String::new())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
+}
+
 /// Prune old day directories for THIS host, keeping the newest `keep`.
 fn prune_old(plan: &Plan, keep: u32) -> Option<String> {
     // day_dir = <backups_root>/YYYY-MM-DD/<host>
@@ -1274,5 +1681,60 @@ fn prune_old(plan: &Plan, keep: u32) -> Option<String> {
             removed.len(),
             removed.first().map(String::as_str).unwrap_or("")
         ))
+    }
+}
+
+#[cfg(test)]
+mod seal_tests {
+    use super::*;
+
+    fn entry(engine: &str, rel: &str, ok: bool) -> crate::manifest::MethodEntry {
+        crate::manifest::MethodEntry {
+            engine: engine.into(),
+            ok,
+            error: None,
+            snapshot: String::new(),
+            stream_rel: Some(rel.into()),
+            raw_bytes: None,
+            size_bytes: None,
+            archive: None,
+            repo: None,
+            extra: Default::default(),
+        }
+    }
+
+    fn mode_of(p: &Path) -> String {
+        let out = std::process::Command::new("stat")
+            .args(["-c", "%a", p.to_string_lossy().as_ref()])
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    }
+
+    #[test]
+    fn seal_locks_creds_to_600_and_others_to_644() {
+        let day = std::env::temp_dir().join(format!("keel-seal-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&day);
+        std::fs::create_dir_all(day.join("extra")).unwrap();
+        std::fs::create_dir_all(day.join("boot")).unwrap();
+        let creds_f = day.join("extra/creds.tar.zst");
+        let boot_f = day.join("boot/boot.tar.zst");
+        std::fs::write(&creds_f, b"x").unwrap();
+        std::fs::write(&boot_f, b"x").unwrap();
+        // both start loose, as zstd leaves them (0644)
+        std::process::Command::new("chmod").args(["644", creds_f.to_string_lossy().as_ref()])
+            .status().unwrap();
+
+        let ev: EventArc = Arc::new(Mutex::new(|_: &RunEvent| {}));
+        let entries = vec![
+            entry("creds", "extra/creds.tar.zst", true),
+            entry("tar", "boot/boot.tar.zst", true),
+            entry("creds", "extra/never-wrote-this", false), // failed → untouched
+        ];
+        seal_artifacts(&day, &entries, &ev);
+
+        assert_eq!(mode_of(&creds_f), "600", "creds artifact must be locked to 0600");
+        assert_eq!(mode_of(&boot_f), "644", "other artifacts stay 0644");
+        let _ = std::fs::remove_dir_all(&day);
     }
 }

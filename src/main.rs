@@ -6,6 +6,7 @@
 //!   keel suggest         print a starting profile YAML for this host
 //!   keel plan            show the backup plan for the profile (no writes)
 //!   keel run             run the backup (needs root; sudo keel run)
+//!   keel restore         generate the self-contained RESTORE.sh for a day dir
 //!
 //! No machine-specific facts live in this binary: paths, UUIDs, users,
 //! services all come from the profile file (and runtime detection).
@@ -15,6 +16,7 @@ mod engine;
 mod manifest;
 mod plan;
 mod profile;
+mod restore;
 mod tui;
 mod borg;
 
@@ -22,7 +24,7 @@ use std::io::Write as _;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 
@@ -62,6 +64,15 @@ enum Cmd {
     },
     /// Interactive TUI
     Tui,
+    /// Generate the self-contained RESTORE.sh for one backup day
+    Restore {
+        /// Day dir (…/YYYY-MM-DD) — or its manifest.yaml — or any dir inside it
+        #[arg(long)]
+        day: Option<std::path::PathBuf>,
+        /// Output path (default: <daydir>/RESTORE.sh)
+        #[arg(long, short = 'o')]
+        out: Option<std::path::PathBuf>,
+    },
 }
 
 fn main() -> Result<()> {
@@ -72,7 +83,47 @@ fn main() -> Result<()> {
         Some(Cmd::Suggest) => cmd_suggest(),
         Some(Cmd::Plan) => cmd_plan(cli.profile.as_deref()),
         Some(Cmd::Run { dry_run, yes }) => cmd_run(cli.profile.as_deref(), dry_run, yes),
+        Some(Cmd::Restore { day, out }) => cmd_restore(day.as_deref(), out.as_deref()),
     }
+}
+
+fn cmd_restore(day: Option<&std::path::Path>, out: Option<&std::path::Path>) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let mut day: std::path::PathBuf = match day {
+        Some(d) => d.to_path_buf(),
+        None => std::env::current_dir().context("no --day given and no cwd")?,
+    };
+    let in_day = |p: &std::path::Path| p.join("manifest.yaml").is_file();
+    if !in_day(&day) {
+        if day.is_file() {
+            // given the manifest.yaml itself
+            if day.file_name().map(|n| n == "manifest.yaml").unwrap_or(false) {
+                day = day
+                    .parent()
+                    .map(std::path::Path::to_path_buf)
+                    .context("manifest.yaml has no day dir")?;
+            }
+        } else if let Some(parent) = day.parent() {
+            if in_day(parent) {
+                day = parent.to_path_buf();
+            }
+        }
+    }
+    if !in_day(&day) {
+        bail!("{} has no manifest.yaml — is this a keel day dir? (or pass --day)", day.display());
+    }
+
+    let script = restore::generate(&day)?;
+    let out: std::path::PathBuf = out.map(std::path::Path::to_path_buf).unwrap_or_else(|| day.join("RESTORE.sh"));
+    std::fs::write(&out, &script).with_context(|| format!("writing {}", out.display()))?;
+    std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o755)).ok();
+
+    println!("wrote {}", out.display());
+    println!();
+    println!("  sanity check:  bash -n {}", out.display());
+    println!("  on the live image (as root):\n    cd {}\n    ./RESTORE.sh --disk /dev/<target-disk> [--yes]", day.display());
+    Ok(())
 }
 
 fn cmd_doctor() -> Result<()> {
@@ -202,6 +253,9 @@ fn cmd_plan(profile_ref: Option<&str>) -> Result<()> {
                 plan::MethodKind::PgDump => println!("  {}  ←  {}  [pg-dump]", it.name, it.source.as_str()),
                 plan::MethodKind::PodmanSave => println!("  {}  ←  {}  [podman-save]", it.name, it.source.as_str()),
                 plan::MethodKind::SystemdState => println!("  {}  ←  {}  [systemd-state]", it.name, it.source.as_str()),
+                plan::MethodKind::Gpt => println!("  {}  ←  {}  [gpt]", it.name, it.source.as_str()),
+                plan::MethodKind::EfiNvram => println!("  {}  ←  {}  [efi-nvram]", it.name, it.source.as_str()),
+                plan::MethodKind::Creds => println!("  {}  ←  {}  [creds]", it.name, it.source.as_str()),
             }
         }
     }

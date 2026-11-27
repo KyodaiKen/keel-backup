@@ -81,6 +81,10 @@ pub struct PodmanCommit {
     pub tag: String,
 }
 
+fn default_boot_category() -> String {
+    "boot".into()
+}
+
 /// One entry under `sources:` — what to back up and, for trees, how.
 ///
 /// Kinds:
@@ -91,6 +95,15 @@ pub struct PodmanCommit {
 ///   container first (the quadlet case: commit takes a consistent CoW state).
 /// - `systemd_state`: `systemctl list-unit-files` snapshot for bare-metal
 ///   restore (re-enable the same units on a fresh install).
+/// - `gpt` (phase 5): the whole-disk partition table (`sfdisk -d`) plus a
+///   machine-readable partition-info file (roles, UUIDs, fstypes) — the
+///   layout blueprint the generated restore script works from.
+/// - `efi` (phase 5): NVRAM boot variables (`efibootmgr -v`). Back up the
+///   *contents* of the EFI partition with a plain `tree` source (the NVRAM
+///   lives in firmware, not on disk).
+/// - `creds` (phase 5): credentials snapshot — shadow/gshadow, sudoers.d,
+///   machine-id (plus optional `include:` extras) — the identity files a
+///   fresh install must regain to stay you.
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[serde(deny_unknown_fields)]
@@ -169,6 +182,34 @@ pub enum SourceSpec {
         #[serde(default)]
         name: Option<String>,
     },
+    Gpt {
+        /// Whole disk to dump (e.g. `/dev/nvme0n1` or `nvme0n1`).
+        /// Omitted = auto: the disk holding `/`.
+        #[serde(default)]
+        device: Option<PathBuf>,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default = "default_boot_category")]
+        category: String,
+    },
+    Efi {
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default = "default_boot_category")]
+        category: String,
+    },
+    Creds {
+        /// Extra files/directories (absolute) to snapshot beyond the
+        /// baseline set (`shadow`, `gshadow`, `sudoers.d`, `machine-id`).
+        /// Explicitly listed paths that do not exist are an error (typo guard);
+        /// baseline files that are absent are recorded, not fatal.
+        #[serde(default)]
+        include: Vec<PathBuf>,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        category: String,
+    },
 }
 
 impl SourceSpec {
@@ -178,6 +219,9 @@ impl SourceSpec {
             SourceSpec::PgDump { category, .. } => category.clone(),
             SourceSpec::PodmanSave { category, .. } => category.clone(),
             SourceSpec::SystemdState { category, .. } => category.clone(),
+            SourceSpec::Gpt { category, .. } => category.clone(),
+            SourceSpec::Efi { category, .. } => category.clone(),
+            SourceSpec::Creds { category, .. } => category.clone(),
         }
     }
     pub fn name(&self) -> Option<String> {
@@ -186,6 +230,9 @@ impl SourceSpec {
             SourceSpec::PgDump { name, .. } => name.clone(),
             SourceSpec::PodmanSave { name, .. } => name.clone(),
             SourceSpec::SystemdState { name, .. } => name.clone(),
+            SourceSpec::Gpt { name, .. } => name.clone(),
+            SourceSpec::Efi { name, .. } => name.clone(),
+            SourceSpec::Creds { name, .. } => name.clone(),
         }
     }
 }
@@ -215,6 +262,12 @@ impl<'de> Deserialize<'de> for SourceSpec {
             // pg_dump
             #[serde(default)]
             database: Option<String>,
+            // gpt
+            #[serde(default)]
+            device: Option<PathBuf>,
+            // creds
+            #[serde(default)]
+            include: Option<Vec<PathBuf>>,
             #[serde(default)]
             user: Option<String>,
             #[serde(default)]
@@ -230,7 +283,7 @@ impl<'de> Deserialize<'de> for SourceSpec {
             commit: Option<PodmanCommit>,
         }
         let r: Raw = Raw::deserialize(d)?;
-        let cat = r.category.unwrap_or_else(default_category);
+        let cat = r.category.clone().unwrap_or_else(default_category);
         let inf = |what: &str| {
             D::Error::custom(format!(
                 "source has a {what} field but no matching kind — set kind: {} explicitly",
@@ -302,8 +355,49 @@ impl<'de> Deserialize<'de> for SourceSpec {
                 }
                 Ok(SourceSpec::SystemdState { category: cat, name: r.name })
             }
+            "gpt" => {
+                if r.path.is_some() || r.database.is_some() || r.images.is_some() || r.commit.is_some() {
+                    return Err(inf("tree/pg_dump/podman_save"));
+                }
+                let device = r.device.clone();
+                if let Some(d) = &device {
+                    if !d.is_absolute() {
+                        return Err(D::Error::custom(format!(
+                            "kind: gpt `device` must be an absolute path (got {d:?})"
+                        )));
+                    }
+                }
+                Ok(SourceSpec::Gpt {
+                    device,
+                    category: r.category.unwrap_or_else(default_boot_category),
+                    name: r.name,
+                })
+            }
+            "efi" => {
+                if r.path.is_some() || r.database.is_some() || r.images.is_some() || r.commit.is_some() || r.device.is_some() {
+                    return Err(inf("tree/pg_dump/podman_save/gpt"));
+                }
+                Ok(SourceSpec::Efi { category: r.category.unwrap_or_else(default_boot_category), name: r.name })
+            }
+            "creds" => {
+                if r.path.is_some() || r.database.is_some() || r.images.is_some() || r.commit.is_some() || r.device.is_some() {
+                    return Err(inf("tree/pg_dump/podman_save/gpt"));
+                }
+                for p in r.include.iter().flatten() {
+                    if !p.is_absolute() {
+                        return Err(D::Error::custom(format!(
+                            "kind: creds `include` paths must be absolute (got {p:?})"
+                        )));
+                    }
+                }
+                Ok(SourceSpec::Creds {
+                    include: r.include.unwrap_or_default(),
+                    category: cat,
+                    name: r.name,
+                })
+            }
             other => Err(D::Error::custom(format!(
-                "unknown source kind {other:?} (valid: tree, pg_dump, podman_save, systemd_state)"
+                "unknown source kind {other:?} (valid: tree, pg_dump, podman_save, systemd_state, gpt, efi, creds)"
             ))),
         }
     }
@@ -591,6 +685,80 @@ sources:
             }
             _ => panic!("sources[3] must be tree"),
         }
+    }
+
+    #[test]
+    fn phase5_source_kinds_parse() {
+        let yaml = r#"
+name: p5
+destination:
+  mount_point: /mnt/x
+sources:
+  - kind: gpt
+    device: /dev/nvme0n1
+  - kind: gpt
+  - kind: efi
+  - kind: creds
+    include: [/root/.ssh]
+"#;
+        let p: Profile = serde_yaml::from_str(yaml).unwrap();
+        assert_eq!(p.sources.len(), 4);
+        match &p.sources[0] {
+            crate::profile::SourceSpec::Gpt { device, category, .. } => {
+                assert_eq!(device.as_ref().unwrap().to_str().unwrap(), "/dev/nvme0n1");
+                assert_eq!(category, "boot");
+            }
+            _ => panic!("sources[0] must be gpt"),
+        }
+        match &p.sources[1] {
+            crate::profile::SourceSpec::Gpt { device, .. } => assert!(device.is_none()),
+            _ => panic!("sources[1] must be gpt"),
+        }
+        match &p.sources[2] {
+            crate::profile::SourceSpec::Efi { category, .. } => assert_eq!(category, "boot"),
+            _ => panic!("sources[2] must be efi"),
+        }
+        match &p.sources[3] {
+            crate::profile::SourceSpec::Creds { include, category, .. } => {
+                assert_eq!(include, &vec![PathBuf::from("/root/.ssh")]);
+                assert_eq!(category, "extra");
+            }
+            _ => panic!("sources[3] must be creds"),
+        }
+    }
+
+    #[test]
+    fn phase5_kinds_reject_bad_fields() {
+        // relative device
+        let bad = r#"
+name: x
+destination:
+  mount_point: /m
+sources:
+  - kind: gpt
+    device: nvme0n1
+"#;
+        assert!(serde_yaml::from_str::<Profile>(bad).is_err());
+        // relative creds include
+        let bad2 = r#"
+name: x
+destination:
+  mount_point: /m
+sources:
+  - kind: creds
+    include: [root/.ssh]
+"#;
+        assert!(serde_yaml::from_str::<Profile>(bad2).is_err());
+        // efi with a tree field
+        let bad3 = r#"
+name: x
+destination:
+  mount_point: /m
+sources:
+  - kind: efi
+    path: /boot/efi
+"#;
+        assert!(serde_yaml::from_str::<Profile>(bad3).is_err());
     }
 
     #[test]

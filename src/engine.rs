@@ -713,6 +713,368 @@ fn stderr_text(h: &mut std::process::ChildStderr) -> String {
     String::from_utf8_lossy(&b).into_owned()
 }
 
+// ---------------------------------------------------------------------------
+// Phase 5: bare-metal capture — GPT layout, EFI NVRAM, credentials
+// ---------------------------------------------------------------------------
+
+/// Baseline credential files, relative to `/` (always captured when present;
+/// absent baseline entries are recorded, not fatal).
+pub const CREDS_BASELINE: [&str; 6] = [
+    "etc/shadow",
+    "etc/shadow-",
+    "etc/gshadow",
+    "etc/gshadow-",
+    "etc/sudoers.d",
+    "etc/machine-id",
+];
+
+/// One partition of the captured disk (partition-info artifact).
+#[derive(Debug, Clone, Serialize)]
+pub struct PartInfo {
+    pub num: u32,
+    /// First sector.
+    pub start: u64,
+    /// Length in sectors.
+    pub size: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uuid: Option<String>,
+    /// `vfat`, `btrfs`, `ext4`, … ("" when unknown — e.g. raw/swap).
+    pub fstype: String,
+    /// Role derived from live mounts: `efi`, `boot`, `root`, `home`, `swap`,
+    /// the raw mountpoint for anything else, or "" when unmounted.
+    pub role: String,
+}
+
+#[derive(Debug, Serialize)]
+struct PartitionInfoDoc {
+    format: String,
+    captured_utc: String,
+    disk: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sector_size: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    size_bytes: Option<u64>,
+    partitions: Vec<PartInfo>,
+    /// Swap devices active at capture time (e.g. `/dev/nvme0n1p3` or a file).
+    swaps: Vec<String>,
+}
+
+fn sys_str(path: &str) -> Option<String> {
+    Some(std::fs::read_to_string(path).ok()?.trim().to_string())
+}
+
+/// Parse one /proc/self/mountinfo line into (major:minor, mountpoint).
+/// Pure so it is unit-testable; `None` for malformed lines.
+pub fn parse_mountinfo_line(line: &str) -> Option<(String, String)> {
+    let (head, _rest) = line.split_once(" - ").unwrap_or((line, ""));
+    let fields: Vec<&str> = head.split_whitespace().collect();
+    if fields.len() < 5 {
+        return None;
+    }
+    Some((fields[2].to_string(), fields[4].to_string()))
+}
+
+/// Map of block device name (`nvme0n1p2`) → mountpoint, from mountinfo.
+pub fn mountpoints() -> std::collections::BTreeMap<String, String> {
+    let mut out = std::collections::BTreeMap::new();
+    let Ok(text) = std::fs::read_to_string("/proc/self/mountinfo") else {
+        return out;
+    };
+    for line in text.lines() {
+        let Some((devpair, mp)) = parse_mountinfo_line(line) else {
+            continue;
+        };
+        let link = std::path::Path::new("/sys/dev/block").join(&devpair);
+        if let Some(target) = std::fs::canonicalize(&link).ok() {
+            if let Some(name) = target.file_name().and_then(|n| n.to_str()) {
+                out.insert(name.to_string(), mp);
+            }
+        }
+    }
+    out
+}
+
+/// Active swap devices (first field of /proc/swaps), files included.
+pub fn swap_devices() -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string("/proc/swaps") else {
+        return Vec::new();
+    };
+    text.lines()
+        .skip(1)
+        .filter_map(|l| l.split_whitespace().next())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Build the partition-info document for a whole disk, joining live mounts
+/// and swap onto each partition (all reads are /sys + /proc — no mounts,
+/// no probing).
+pub fn partition_info(disk: &str) -> Result<PartitionInfoDoc> {
+    let base = format!("/sys/block/{disk}");
+    if !Path::new(&base).is_dir() {
+        bail!("{base} not found — is '{disk}' a whole disk on this host?");
+    }
+    let mounts = mountpoints();
+    let swaps = swap_devices();
+    let sector_size = sys_str(&format!("{base}/queue/logical_block_size"))
+        .or_else(|| sys_str(&format!("{base}/queue/physical_block_size")))
+        .and_then(|s| s.parse().ok());
+    let size_bytes = sys_str(&format!("{base}/size"))
+        .and_then(|s| s.parse().ok())
+        .map(|sectors: u64| sectors.saturating_mul(sector_size.unwrap_or(512)));
+
+    let mut parts: Vec<(u32, String)> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(&base) {
+        for e in rd.flatten() {
+            let n = e.file_name().to_string_lossy().into_owned();
+            let is_nvme_part = n.starts_with('p') && n[1..].chars().all(|c| c.is_ascii_digit());
+            let is_legacy_part = !n.starts_with('p') && !n.is_empty() && n.chars().all(|c| c.is_ascii_digit());
+            if is_nvme_part || is_legacy_part {
+                parts.push((n[1..].parse().unwrap_or(0), n));
+            }
+        }
+    }
+    parts.sort_by_key(|(num, _)| *num);
+
+    let mut partitions = Vec::new();
+    for (num, name) in parts {
+        let p = format!("{base}/{name}");
+        let fstype = std::fs::canonicalize(Path::new(&p).join("fs/type"))
+            .ok()
+            .and_then(|t| t.file_name().map(|f| f.to_string_lossy().into_owned()))
+            .unwrap_or_default();
+        let devname = format!("{disk}{name}");
+        let role = if fstype.is_empty() && swaps.iter().any(|s| crate::detect::disk_of(s) == devname || s == &devname || s == &format!("/dev/{devname}")) {
+            "swap".to_string()
+        } else if let Some(mp) = mounts.get(&devname) {
+            match mp.as_str() {
+                "/" => "root".to_string(),
+                "/boot/efi" | "/efi" => "efi".to_string(),
+                "/boot" => "boot".to_string(),
+                "/home" => "home".to_string(),
+                other => other.to_string(),
+            }
+        } else if swaps.iter().any(|s| s == &devname || s == &format!("/dev/{devname}")) {
+            "swap".to_string()
+        } else {
+            String::new()
+        };
+        partitions.push(PartInfo {
+            num,
+            start: sys_str(&format!("{p}/start")).and_then(|s| s.parse().ok()).unwrap_or(0),
+            size: sys_str(&format!("{p}/size")).and_then(|s| s.parse().ok()).unwrap_or(0),
+            uuid: sys_str(&format!("{p}/uuid")),
+            fstype,
+            role,
+        });
+    }
+
+    Ok(PartitionInfoDoc {
+        format: "keel/partition-info/1".into(),
+        captured_utc: ts_utc(),
+        disk: disk.to_string(),
+        sector_size,
+        size_bytes,
+        partitions,
+        swaps,
+    })
+}
+
+/// Normalize a disk reference (`nvme0n1`, `/dev/nvme0n1`) to a bare name.
+pub fn disk_name(dev: &str) -> String {
+    dev.trim().trim_start_matches("/dev/").trim().to_string()
+}
+
+/// `sfdisk -d <disk>` → raw layout text + partition-info YAML sidecar.
+/// Both files are plain text, safe to diff, and are what the generated
+/// RESTORE.sh replays onto the target disk. Returns the size of the sfdisk dump.
+pub fn gpt(disk: &str, gpt_out: &Path, info_out: &Path) -> Result<u64> {
+    let disk = disk_name(disk);
+    if disk.is_empty() {
+        bail!("gpt: empty disk name");
+    }
+    let devpath = format!("/dev/{disk}");
+    if !Path::new(&devpath).exists() {
+        bail!("gpt: {devpath} does not exist on this host");
+    }
+    let o = Command::new("sfdisk")
+        .args(["-d", &devpath])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .context("failed to spawn sfdisk")?;
+    if !o.status.success() {
+        bail!(
+            "`sfdisk -d {devpath}` failed ({}): {}",
+            o.status.code().map(|c| c.to_string()).unwrap_or_default(),
+            String::from_utf8_lossy(&o.stderr).trim()
+        );
+    }
+    let stdout = String::from_utf8_lossy(&o.stdout).into_owned();
+    if stdout.trim().is_empty() {
+        bail!("`sfdisk -d {devpath}` produced no output (no partition table?)");
+    }
+    std::fs::write(gpt_out, stdout.as_bytes())
+        .with_context(|| format!("writing GPT dump to {}", gpt_out.display()))?;
+
+    let info = partition_info(&disk)?;
+    let yaml = serde_yaml::to_string(&info).context("serializing partition info")?;
+    std::fs::write(info_out, yaml.as_bytes())
+        .with_context(|| format!("writing partition info to {}", info_out.display()))?;
+
+    let size = std::fs::metadata(gpt_out).map(|m| m.len()).unwrap_or(0);
+    if size == 0 {
+        let _ = std::fs::remove_file(gpt_out);
+        bail!("gpt dump is empty: {}", gpt_out.display());
+    }
+    Ok(size)
+}
+
+/// `efibootmgr -v` → NVRAM boot variables text. Returns the file size.
+pub fn efi_nvram(out: &Path) -> Result<u64> {
+    let o = Command::new("efibootmgr")
+        .arg("-v")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .context("failed to spawn efibootmgr (efibootmgr package missing?)")?;
+    let stdout = String::from_utf8_lossy(&o.stdout).into_owned();
+    if !o.status.success() && stdout.trim().is_empty() {
+        bail!(
+            "`efibootmgr -v` failed ({}): {}",
+            o.status.code().map(|c| c.to_string()).unwrap_or_default(),
+            String::from_utf8_lossy(&o.stderr).trim()
+        );
+    }
+    if stdout.trim().is_empty() {
+        bail!("`efibootmgr -v` produced no output (no UEFI firmware or no variables readable)");
+    }
+    let mut text = String::new();
+    text.push_str("# efibootmgr -v — NVRAM boot variables (captured by keel)\n");
+    text.push_str(&stdout);
+    if !stdout.ends_with('\n') {
+        text.push('\n');
+    }
+    let warn_lossy = String::from_utf8_lossy(&o.stderr);
+    let warn = warn_lossy.trim();
+    if !warn.is_empty() {
+        text.push_str("\n# efibootmgr stderr:\n#");
+        for l in warn.lines() {
+            text.push_str(" ");
+            text.push_str(l);
+            text.push('\n');
+        }
+    }
+    std::fs::write(out, text.as_bytes())
+        .with_context(|| format!("writing EFI NVRAM to {}", out.display()))?;
+    Ok(std::fs::metadata(out).map(|m| m.len()).unwrap_or(0))
+}
+
+/// Credentials snapshot: baseline set (plus explicit `include` extras) as one
+/// `tar` (permissions preserved, `--numeric-owner`) → `zstd`. Baseline files
+/// that are absent are recorded in `missing`; explicit include paths that do
+/// not exist are an error (typo guard). Returns (size, present, missing).
+pub fn creds(include: &[PathBuf], out: &Path, zstd_level: u8) -> Result<(u64, Vec<String>, Vec<String>)> {
+    let mut present: Vec<String> = Vec::new();
+    let mut missing: Vec<String> = Vec::new();
+    let mut paths: Vec<String> = Vec::new();
+    for b in CREDS_BASELINE {
+        if Path::new("/").join(b).exists() {
+            present.push(b.to_string());
+            paths.push(b.to_string());
+        } else {
+            missing.push(b.to_string());
+        }
+    }
+    for inc in include {
+        if !inc.is_absolute() {
+            bail!("creds: include path must be absolute (got {})", inc.display());
+        }
+        let rel = inc.strip_prefix("/").map(|r| r.to_string_lossy().into_owned()).unwrap_or_default();
+        if rel.is_empty() {
+            bail!("creds: refusing to snapshot / itself");
+        }
+        if !Path::new(inc).exists() {
+            bail!("creds: explicitly included path does not exist: {} (typo guard)", inc.display());
+        }
+        if !present.iter().any(|p| p == &rel) && !paths.iter().any(|p| p == &rel) {
+            present.push(rel.clone());
+            paths.push(rel);
+        }
+    }
+    if paths.is_empty() {
+        bail!(
+            "creds: nothing to snapshot — none of the baseline files {} are present (and no include: extras)",
+            CREDS_BASELINE.join(", ")
+        );
+    }
+
+    // tar --numeric-owner -C / <paths…>  →  zstd → out
+    let mut zargs: Vec<String> = Vec::new();
+    zargs.push(format!("-{zstd_level}"));
+    zargs.push("-T0".to_string());
+    zargs.extend(["-q".to_string(), "-f".to_string(), "-o".to_string()]);
+    zargs.push(out.to_string_lossy().to_string());
+    let mut zstd = Command::new("zstd")
+        .args(&zargs)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("failed to spawn zstd")?;
+    let mut tar = Command::new("tar")
+        .args(["-c", "--numeric-owner", "-C", "/"])
+        .args(&paths)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("failed to spawn tar")?;
+    let mut t_out = tar.stdout.take().expect("stdout piped");
+    let mut t_err = tar.stderr.take().expect("stderr piped");
+    let mut z_in = zstd.stdin.take().expect("stdin piped");
+    let pump: Result<(), String> = {
+        let mut buf = [0u8; 1 << 16];
+        loop {
+            match t_out.read(&mut buf) {
+                Ok(0) => break Ok(()),
+                Ok(n) => {
+                    if z_in.write_all(&buf[..n]).is_err() {
+                        break Err("zstd pipe broken (zstd exited?)".to_string());
+                    }
+                }
+                Err(e) => break Err(format!("tar read: {e}")),
+            }
+        }
+    };
+    drop(z_in);
+    if let Err(pe) = pump {
+        let _ = std::fs::remove_file(out);
+        bail!("creds pipe failed: {pe}");
+    }
+    let t_res = tar.wait().context("waiting for tar")?;;
+    let t_err_text = stderr_text(&mut t_err);
+    let z_err = stderr_text(zstd.stderr.as_mut().expect("stderr piped"));
+    let z_res = zstd.wait().context("waiting for zstd")?;
+    if !t_res.success() {
+        let _ = std::fs::remove_file(out);
+        bail!(
+            "creds tar failed ({}): {}",
+            t_res.code().map(|c| c.to_string()).unwrap_or_default(),
+            t_err_text.trim()
+        );
+    }
+    if !z_res.success() {
+        let _ = std::fs::remove_file(out);
+        bail!("creds zstd failed ({}): {}", z_res.code().map(|c| c.to_string()).unwrap_or_default(), z_err);
+    }
+    let size = std::fs::metadata(out).map(|m| m.len()).unwrap_or(0);
+    if size == 0 {
+        let _ = std::fs::remove_file(out);
+        bail!("creds archive is empty: {} (permission problem in source files?)", out.display());
+    }
+    Ok((size, present, missing))
+}
+
 /// Human-readable bytes (binary).
 pub fn human(bytes: u64) -> String {
     const UNITS: [&str; 6] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
@@ -852,5 +1214,36 @@ mod tests {
             assert_eq!(bin, "runuser");
             assert!(args.contains(&"kyo".to_string()));
         }
+    }
+
+    #[test]
+    fn parse_mountinfo_line_cases() {
+        // real-world shaped line (Fedora btrfs root):
+        //   36 35 253:5 / / btrfs rw,relatime,ssd,space_cache,subvolid=253,subvol=/... 0 0
+        let line = "36 35 253:5 / / btrfs rw,relatime,ssd 0 0";
+        let (dev, mp) = parse_mountinfo_line(line).expect("should parse");
+        assert_eq!(dev, "253:5");
+        assert_eq!(mp, "/");
+        let line2 = "120 119 259:1 / /boot/efi vfat rw 0 0";
+        let (dev2, mp2) = parse_mountinfo_line(line2).expect("should parse");
+        assert_eq!(dev2, "259:1");
+        assert_eq!(mp2, "/boot/efi");
+        // malformed (too few fields)
+        assert!(parse_mountinfo_line("1 2 3").is_none());
+    }
+
+    #[test]
+    fn disk_name_normalizes() {
+        assert_eq!(disk_name("nvme0n1"), "nvme0n1");
+        assert_eq!(disk_name("/dev/nvme0n1"), "nvme0n1");
+        assert_eq!(disk_name("  /dev/sda  "), "sda");
+        assert_eq!(disk_name(""), "");
+    }
+
+    #[test]
+    fn creds_baseline_is_stable() {
+        assert!(CREDS_BASELINE.contains(&"etc/shadow"));
+        assert!(CREDS_BASELINE.contains(&"etc/sudoers.d"));
+        assert!(CREDS_BASELINE.contains(&"etc/machine-id"));
     }
 }

@@ -1,0 +1,700 @@
+//! `keel restore` — generate a self-contained `RESTORE.sh` for one backup day.
+//!
+//! The generated script is the deliverable that actually gets run: on a live
+//! USB image, with no keel and no internet. It wipes the chosen disk,
+//! recreates the captured GPT layout (original partition GUIDs via `sfdisk`),
+//! rebuilds the filesystems with their original labels and UUIDs, restores
+//! the captured content (btrfs stream / squashfs / tar), puts back the
+//! credentials snapshot, replays the EFI NVRAM boot entries, and does the
+//! chroot post-provisioning (dracut, grub2, SELinux relabel).
+//!
+//! Everything the script needs is read from the day dir at *generation* time
+//! and inlined (the sfdisk layout as a heredoc, the partition table as
+//! literal `mkfs_one` calls), so the result is one portable bash file that
+//! only needs stock live-image tools (plus the optional `tools-portable`
+//! bundle, per the standing offline requirement).
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use anyhow::{Context, Result};
+use serde::Deserialize;
+
+// ---------------------------------------------------------------------------
+// Read model for manifest.yaml (keel/2) and the gpt info sidecar.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct MMethod {
+    engine: String,
+    #[serde(default)]
+    ok: bool,
+    #[serde(default)]
+    stream_rel: Option<String>,
+    #[serde(default)]
+    extra: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MSource {
+    name: String,
+    source: String,
+    category: String,
+    methods: Vec<MMethod>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MManifest {
+    host: String,
+    completed_utc: String,
+    #[serde(default)]
+    complete: bool,
+    entries: Vec<MSource>,
+}
+
+#[derive(Debug, Deserialize)]
+struct InfoPart {
+    num: u32,
+    #[serde(default)]
+    uuid: Option<String>,
+    #[serde(default)]
+    fstype: String,
+    #[serde(default)]
+    role: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct PartitionInfo {
+    disk: String,
+    #[serde(default)]
+    size_bytes: Option<u64>,
+    partitions: Vec<InfoPart>,
+    #[serde(default)]
+    swaps: Vec<String>,
+}
+
+/// First successful method with artifacts for `engine`.
+fn find_method<'a>(entries: &'a [MSource], engine: &str) -> Option<(&'a MSource, &'a MMethod)> {
+    for s in entries {
+        for m in &s.methods {
+            if m.ok && m.engine == engine && m.stream_rel.is_some() {
+                return Some((s, m));
+            }
+        }
+    }
+    None
+}
+
+/// Pure: extract the boot loader paths (e.g. `EFI/fedora/shimx64.efi`) from
+/// `efibootmgr -v` text. Returns (GPT-partition-uuid-or-None, loader) pairs.
+///
+/// Handles both forms seen in the wild:
+///   Boot0001* x  HD(1,GPT,<uuid>,…)/File(\EFI\FEDORA\GRUBX64.EFI)
+///   Boot0005* Fedora  HD(1,GPT,<uuid>,0x800,0x12c000)/\EFI\fedora\shimx64.efi0000424f
+///   (the trailing hex run is the entry's data blob, whose byte count the
+///   following `data:` line gives — it is not part of the path)
+pub fn nvram_loaders(text: &str) -> Vec<(Option<String>, String)> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let t = lines[i].trim_start();
+        if t.starts_with("Boot") && lines[i].contains("HD(") {
+            // trailing hex blob length from this entry's `data:` line
+            let mut hex_chars = 0usize;
+            for j in i + 1..lines.len().min(i + 4) {
+                let dt = lines[j].trim_start();
+                if dt.starts_with("Boot") {
+                    break;
+                }
+                if let Some(rest) = dt.strip_prefix("data:") {
+                    hex_chars = rest.split_whitespace().count() * 2;
+                }
+            }
+            if let Some((gpt, loader)) = nvram_loader_line(t, hex_chars) {
+                out.push((gpt, loader));
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Pure: one `efibootmgr -v` Boot line → (GPT uuid, normalized loader).
+fn nvram_loader_line(line: &str, trailing_hex: usize) -> Option<(Option<String>, String)> {
+    // GPT partition uuid: HD(1,GPT,<uuid>,…)
+    let gpt = line
+        .find("HD(1,GPT,")
+        .and_then(|i| {
+            let rest = &line[i + "HD(1,GPT,".len()..];
+            let j = rest.find(',')?;
+            Some(rest[..j].to_ascii_lowercase())
+        });
+
+    // 1) File(…) node form
+    if let Some(i) = line.find("File(") {
+        if let Some(j) = line[i + 5..].find(')') {
+            let raw = &line[i + 5..i + 5 + j];
+            let norm: String = raw
+                .trim_start_matches('\\')
+                .chars()
+                .map(|c| if c == '\\' { '/' } else { c })
+                .collect();
+            let norm = norm.trim_matches('/');
+            if !norm.is_empty() {
+                return Some((gpt, norm.to_string()));
+            }
+        }
+    }
+    // 2) bare path after the last HD(…) device node
+    let last_hd = line.rfind("HD(")?;
+    let close = line[last_hd..].find(')')?;
+    let after = line[last_hd + close + 1..].to_string();
+    let after = if after.len() > trailing_hex {
+        after[..after.len() - trailing_hex].to_string()
+    } else {
+        String::new()
+    };
+    let norm: String = after
+        .trim()
+        .chars()
+        .map(|c| if c == '\\' { '/' } else { c })
+        .collect();
+    let norm = norm.trim_matches('/');
+    if norm.is_empty() {
+        None
+    } else {
+        Some((gpt, norm.to_string()))
+    }
+}
+
+/// Pure: pick the partition for a role (fallback: fstype scan).
+fn pick_role<'a>(parts: &'a [InfoPart], role: &str, fallback_fs: &[&str]) -> Option<&'a InfoPart> {
+    parts
+        .iter()
+        .find(|p| p.role == role)
+        .or_else(|| parts.iter().find(|p| fallback_fs.iter().any(|fs| p.fstype == *fs)))
+}
+
+/// Build the RESTORE.sh text for the day directory.
+pub fn generate(day_dir: &Path) -> Result<String> {
+    let manifest_path = day_dir.join("manifest.yaml");
+    let mtext = std::fs::read_to_string(&manifest_path)
+        .with_context(|| format!("reading {}", manifest_path.display()))?;
+    let m: MManifest =
+        serde_yaml::from_str(&mtext).context("parsing manifest.yaml (not a keel day dir?)")?;
+
+    // --- bare-metal set (required) ------------------------------------------
+    let (_gpt_src, gpt_m) = find_method(&m.entries, "gpt")
+        .context("no successful `gpt` capture in this day — re-run the backup with a gpt source before generating a restore script")?;
+    let layout_rel = gpt_m.stream_rel.clone().unwrap();
+    let info_rel = gpt_m.extra.get("info_rel").cloned().unwrap_or_else(|| {
+        layout_rel
+            .strip_suffix(".txt")
+            .unwrap_or(&layout_rel)
+            .to_string()
+            + ".info.yaml"
+    });
+    let layout_path = day_dir.join(&layout_rel);
+    let layout = std::fs::read_to_string(&layout_path)
+        .with_context(|| format!("reading GPT layout {}", layout_path.display()))?;
+    let info_path = day_dir.join(&info_rel);
+    let info: PartitionInfo = serde_yaml::from_str(
+        &std::fs::read_to_string(&info_path)
+            .with_context(|| format!("reading partition info {}", info_path.display()))?,
+    )
+    .with_context(|| format!("parsing {}", info_path.display()))?;
+
+    let nvram_rel = find_method(&m.entries, "efi-nvram").and_then(|(_, m2)| m2.stream_rel.clone());
+    let nvram = match &nvram_rel {
+        Some(rel) => Some(
+            std::fs::read_to_string(day_dir.join(rel)).context("reading captured NVRAM")?,
+        ),
+        None => None,
+    };
+
+    let creds_rel = find_method(&m.entries, "creds").and_then(|(_, m2)| m2.stream_rel.clone());
+
+    // --- OS content (the thing this restore actually saves a life with) -----
+    let os = m.entries.iter().find(|s| s.source == "/").and_then(|s| {
+        for e in ["btrfs-send", "squashfs", "tar"] {
+            if let Some(m2) = s
+                .methods
+                .iter()
+                .find(|m2| m2.ok && m2.engine == e && m2.stream_rel.is_some())
+            {
+                return Some((e.to_string(), m2.stream_rel.clone().unwrap()));
+            }
+        }
+        None
+    });
+    let (os_engine, os_rel) = os.context("no restorable OS capture (source `/` with btrfs-send, squashfs or tar) in this day")?;
+
+    // boot/efi content trees (captured under /boot)
+    let mut boot_blocks = String::new();
+    for s in m.entries.iter().filter(|s| s.source.starts_with("/boot") && s.source != "/") {
+        for e in ["squashfs", "tar"] {
+            if let Some(m2) = s
+                .methods
+                .iter()
+                .find(|m2| m2.ok && m2.engine == e && m2.stream_rel.is_some())
+            {
+                let rel = m2.stream_rel.clone().unwrap();
+                let target = format!("$MROOT/{}", s.source.trim_start_matches('/'));
+                let cmd = match e {
+                    "squashfs" => format!("unsquashfs -d \"{target}\" \"{rel}\" -quiet"),
+                    _ => format!("zstd -dc \"{rel}\" | tar -x -C \"{target}\" --numeric-owner"),
+                };
+                boot_blocks.push_str(&format!(
+                    "if [ -f \"{rel}\" ]; then\n    step \"restoring {src} → {target}\"\n    {cmd}\nelse\n    echo \"  (no {e} capture for {src} — skipped)\"\nfi\n",
+                    rel = rel,
+                    src = s.source,
+                    target = target,
+                    cmd = cmd,
+                    e = e,
+                ));
+            }
+        }
+    }
+
+    // --- partition roles ------------------------------------------------------
+    let root = pick_role(&info.partitions, "root", &["btrfs", "ext4", "xfs"])
+        .context("no root partition in the captured layout (add role hints to the gpt source?)")?;
+    let efi = pick_role(&info.partitions, "efi", &["vfat"]);
+    let boot = pick_role(&info.partitions, "boot", &["ext4", "xfs"])
+        .filter(|p| p.num != root.num);
+    let _swap: Vec<&InfoPart> = info
+        .partitions
+        .iter()
+        .filter(|p| {
+            p.role == "swap"
+                || info.swaps.iter().any(|d| d.ends_with(&format!("p{}", p.num)))
+        })
+        .collect();
+
+    let dev = |n: u32| format!("/dev/{}p{}", info.disk, n);
+    let disk_dev = format!("/dev/{}", info.disk);
+    let size_str = info
+        .size_bytes
+        .map(|b| crate::engine::human(b))
+        .unwrap_or_else(|| "?".into());
+
+    // --- assemble -------------------------------------------------------------
+    let mut s = String::new();
+    s.push_str("#!/usr/bin/env bash\n");
+    s.push_str(&format!(
+        "# RESTORE.sh — generated by `keel restore` (day: {}, host: {}, captured: {})\n",
+        day_dir.display(),
+        m.host,
+        m.completed_utc
+    ));
+    s.push_str("# Restores the captured system onto a target disk. Run as root on any\n");
+    s.push_str("# Fedora live image. No keel, no network — just this script + the day dir.\n\n");
+    s.push_str("#   ./RESTORE.sh --disk /dev/nvme0n2 [--yes]\n");
+    s.push_str("#\n");
+    s.push_str("# --yes   skip the typed WIPE confirmation (mounted-disk guard still applies)\n");
+    s.push_str("set -euo pipefail\n\n");
+    s.push_str("# work from the day dir this script lives in (artifacts are relative)\n");
+    s.push_str("cd \"$(dirname \"$0\")\"\n\n");
+    s.push_str("[ -d tools-portable/bin ] && export PATH=\"$PWD/tools-portable/bin:$PATH\" \\\n                           LD_LIBRARY_PATH=\"$PWD/tools-portable/bin:${LD_LIBRARY_PATH:-}\"\n\n");
+
+    // --- args -----------------------------------------------------------------
+    s.push_str(r#"
+DISK=""
+YES=0
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --disk) [ $# -ge 2 ] || { echo "error: --disk needs a value" >&2; exit 2; }
+                DISK="$2"; shift 2 ;;
+        --yes)  YES=1; shift ;;
+        -h|--help) sed -n '2,10p' "$0"; exit 0 ;;
+        *) echo "error: unknown argument: $1 (see --help)" >&2; exit 2 ;;
+    esac
+done
+DISK="${DISK:-${TARGET_DISK:-}}"
+[ -n "$DISK" ] || { echo "error: no target disk — pass --disk /dev/<disk> (or TARGET_DISK=/dev/<disk>)" >&2; exit 2; }
+case "$DISK" in /dev/*) ;; *) DISK="/dev/$DISK" ;; esac
+NAME="${DISK#/dev/}"
+
+die()  { echo; echo "FATAL: $*" >&2; exit 1; }
+say()  { echo; echo "── $*"; }
+step() { echo "  $*"; }
+"#);
+
+    // --- safety ----------------------------------------------------------------
+    s.push_str(r#"
+[ "$(id -u)" = 0 ] || die "must run as root (sudo ./RESTORE.sh …)"
+[ -e "/sys/block/$NAME" ] || die "$NAME is not a whole disk (no /sys/block/$NAME)"
+
+# never touch a disk that is in use
+for d in "$DISK"p*; do
+    [ -b "$d" ] || continue
+    findmnt -rn "$d" >/dev/null && die "$d is mounted — unmount it first"
+done
+findmnt -rn "$DISK" >/dev/null && die "$DISK is mounted — unmount it first"
+
+# never the disk this machine is booted from (live-USB booted from the target
+# would be an instant brick; guard it)
+ROOTDEV="$(findmnt -no SOURCE / 2>/dev/null || true)"
+ROOTDISK="$(lsblk -n -o PKNAME "$ROOTDEV" 2>/dev/null | head -n1 || true)"
+if [ -z "$ROOTDISK" ]; then
+    SYSROOT="$(readlink -f "$ROOTDEV" 2>/dev/null || true)"
+    case "$SYSROOT" in
+        */block/*) ROOTDISK="$(basename "$(dirname "$SYSROOT")" 2>/dev/null)" ;;
+    esac
+fi
+if [ -n "$ROOTDISK" ] && [ "$ROOTDISK" = "$NAME" ]; then
+    die "refusing: $NAME is the disk this machine is booted from"
+fi
+"#);
+
+    // --- big red confirmation ---------------------------------------------------
+    s.push_str(&format!(
+        "\n# --- THE BIG RED CONFIRMATION ---------------------------------------------\n",
+    ));
+    s.push_str(
+        &r#"
+echo
+echo "==============================================================="
+echo "  ⚠  THIS WILL DESTROY EVERYTHING ON  $DISK ($NAME)  ⚠"
+echo "  The captured layout came from /dev/{disk} ({size})."
+echo "==============================================================="
+echo
+if [ "$YES" -ne 1 ]; then
+    printf "Type the target disk name (%s) to continue — anything else aborts: " "$NAME"
+    read -r CONFIRM || CONFIRM="__no-tty__"
+    [ "$CONFIRM" = "$NAME" ] || die "confirmation did not match $NAME — aborted"
+fi
+"#
+        .replace("{disk}", &info.disk)
+        .replace("{size}", &size_str),
+    );
+
+    // --- wipe + layout -------------------------------------------------------------
+    s.push_str(
+        &r#"
+# --- WIPE + LAYOUT (original GPT partition GUIDs) ---------------------------------
+say "wiping {disk} and recreating the captured GPT layout"
+wipefs -a "{disk}"
+sfdisk "{disk}" <<'SFDISK_LAYOUT'
+{layout}
+SFDISK_LAYOUT
+partprobe "{disk}" 2>/dev/null || true
+sleep 2
+"#
+        .replace("{disk}", &disk_dev)
+        .replace("{layout}", &layout),
+    );
+
+    // --- filesystems ----------------------------------------------------------------
+    s.push_str(r#"
+# --- FILESYSTEMS (original labels + UUIDs) -----------------------------------------
+say "creating filesystems with the captured labels and UUIDs"
+mkfs_one() {
+    # $1=dev  $2=fstype  $3=label (may be empty)  $4=uuid (may be empty)
+    dev="$1"; fs="$2"; label="$3"; uuid="$4"
+    LFLAG=""
+    [ -n "$label" ] && LFLAG="-L $label"
+    case "$fs" in
+        btrfs)
+            step "mkfs.btrfs $dev $LFLAG"
+            # shellcheck disable=SC2086
+            mkfs.btrfs -f -q $LFLAG "$dev"
+            [ -n "$uuid" ] && btrfstune -U "$uuid" "$dev" || true
+            ;;
+        ext4)
+            step "mkfs.ext4 $dev $LFLAG"
+            # shellcheck disable=SC2086
+            mkfs.ext4 -F -q $LFLAG "$dev"
+            [ -n "$uuid" ] && tune2fs -q -U "$uuid" "$dev" || true
+            ;;
+        xfs)
+            step "mkfs.xfs $dev $LFLAG"
+            # shellcheck disable=SC2086
+            mkfs.xfs -f -q $LFLAG "$dev"
+            [ -n "$uuid" ] && xfs_admin -U "$uuid" "$dev" || true
+            ;;
+        vfat)
+            step "mkfs.vfat $dev (vfat has no real UUID — the GPT partition GUID is what boots)"
+            # shellcheck disable=SC2086
+            mkfs.vfat -F 32 -q $LFLAG "$dev"
+            ;;
+        swap)
+            step "mkswap $dev"
+            if [ -n "$uuid" ]; then mkswap -U "$uuid" "$dev"; else mkswap "$dev"; fi
+            ;;
+        *)
+            step "skipping $dev (fstype '$fs' — not restorable by this script)"
+            ;;
+    esac
+}
+"#);
+    for p in &info.partitions {
+        let fs = if p.fstype.is_empty() { "swap" } else { p.fstype.as_str() };
+        let label = match p.role.as_str() {
+            "efi" => "EFI-SYSTEM",
+            "boot" => "boot",
+            "root" => "root",
+            _ => "",
+        };
+        s.push_str(&format!(
+            "mkfs_one \"/dev/{dev}p{num}\" \"{fs}\" \"{label}\" \"{uuid}\"\n",
+            dev = info.disk,
+            num = p.num,
+            fs = fs,
+            label = label,
+            uuid = p.uuid.as_deref().unwrap_or(""),
+        ));
+    }
+
+    // --- mount + OS -----------------------------------------------------------------
+    let mut mount_extra = String::new();
+    if let Some(b) = boot {
+        mount_extra.push_str(&format!(
+            "mkdir -p \"$MROOT/boot\"\nmount {dev} \"$MROOT/boot\"\n",
+            dev = dev(b.num)
+        ));
+    }
+    if let Some(e) = efi {
+        mount_extra.push_str(&format!(
+            "mkdir -p \"$MROOT/boot/efi\"\nmount {dev} \"$MROOT/boot/efi\"\n",
+            dev = dev(e.num)
+        ));
+    }
+
+    let mount_os = match os_engine.as_str() {
+        "btrfs-send" => format!(
+            "zstd -dc \"{rel}\" | btrfs receive \"$MROOT\"\n\
+             # btrfs receive created the subvolume as a subdirectory; flatten to /\n\
+             RECV=$(find \"$MROOT\" -maxdepth 1 -mindepth 1 -type d | head -n1)\n\
+             if [ -n \"$RECV\" ]; then cp -aT \"$RECV\" \"$MROOT\"; rm -rf \"$RECV\"; fi",
+            rel = os_rel
+        ),
+        "squashfs" => format!("unsquashfs -d \"$MROOT\" \"{rel}\" -quiet", rel = os_rel),
+        _ => format!(
+            "zstd -dc \"{rel}\" | tar -x -C \"$MROOT\" --numeric-owner",
+            rel = os_rel
+        ),
+    };
+
+    s.push_str(&format!(
+        "
+# --- MOUNT + RESTORE OS -------------------------------------------------------------
+MROOT=/mnt/keel-root
+say \"restoring the operating system onto {rootdev} ({engine})\"
+mkdir -p \"$MROOT\"
+mount {rootdev} \"$MROOT\"
+{mount_os}
+{mount_extra}
+",
+        rootdev = dev(root.num),
+        engine = os_engine,
+        mount_os = mount_os,
+        mount_extra = mount_extra,
+    ));
+
+    // --- boot/efi content ---------------------------------------------------------------
+    if !boot_blocks.is_empty() {
+        s.push_str("\n# --- /boot + /boot/efi content (captured trees) ------------------------------\n");
+        s.push_str(&boot_blocks);
+    }
+
+    // --- creds ----------------------------------------------------------------------------
+    if let Some(rel) = &creds_rel {
+        s.push_str(
+            &r#"
+# --- CREDENTIALS (shadow, gshadow, sudoers.d, machine-id, …) -------------------------
+if [ -f "{rel}" ]; then
+    say "restoring the credentials snapshot"
+    mkdir -p "$MROOT/etc"
+    zstd -dc "{rel}" | tar -x -C "$MROOT" --numeric-owner
+else
+    echo "  (no credentials snapshot in this day — skipped)"
+fi
+"#
+            .replace("{rel}", rel),
+        );
+    }
+
+    // --- chroot provisioning ----------------------------------------------------------------
+    s.push_str(r#"
+# --- POST-PROVISIONING (chroot of the restored system) -------------------------------
+say "post-provisioning (dracut, grub2, SELinux relabel)"
+cp -f /etc/resolv.conf "$MROOT/etc/resolv.conf" 2>/dev/null || true
+mkdir -p "$MROOT/dev" "$MROOT/proc" "$MROOT/sys" "$MROOT/run" "$MROOT/tmp"
+mount --bind /dev "$MROOT/dev"
+mount -t proc proc "$MROOT/proc"
+mount -t sysfs sysfs "$MROOT/sys"
+mount -t tmpfs none "$MROOT/run"
+
+chroot "$MROOT" /usr/bin/sh -c '
+    dracut --regenerate-all --force || echo "WARN: dracut regenerate failed (initramfs may be stale)"
+    if [ -d /boot/efi/EFI/fedora ]; then
+        grub2-mkconfig -o /boot/efi/EFI/fedora/grub.cfg || echo "WARN: UEFI grub2-mkconfig failed"
+    fi
+    if [ -d /boot/grub2 ]; then
+        grub2-mkconfig -o /boot/grub2/grub.cfg || echo "WARN: BIOS grub2-mkconfig failed"
+    fi
+    touch /.autorelabel && echo "SELinux: full relabel queued for first boot (/.autorelabel)"
+' || echo "WARN: chroot provisioning hit an error — inspect $MROOT"
+
+if mountpoint -q "$MROOT/run"; then umount "$MROOT/run"; fi
+if mountpoint -q "$MROOT/sys"; then umount "$MROOT/sys"; fi
+if mountpoint -q "$MROOT/proc"; then umount "$MROOT/proc"; fi
+if mountpoint -q "$MROOT/dev"; then umount "$MROOT/dev"; fi
+"#);
+
+    // --- NVRAM replay -----------------------------------------------------------------------
+    if let Some(nv) = &nvram {
+        let loaders = nvram_loaders(nv);
+        // map each loader's GPT partition uuid to the captured partition number
+        let gpt_to_num: std::collections::HashMap<String, u32> = info
+            .partitions
+            .iter()
+            .filter_map(|p| {
+                p.uuid
+                    .clone()
+                    .map(|u| (u.to_ascii_lowercase(), p.num))
+            })
+            .collect();
+        let default_efi_part = efi.map(|e| e.num).unwrap_or(1);
+        let mut creates = String::new();
+        if loaders.is_empty() {
+            creates.push_str("    echo \"  (no boot entries found in the capture)\"\n");
+        }
+        for (gpt, l) in &loaders {
+            let part = gpt
+                .as_ref()
+                .and_then(|g| gpt_to_num.get(g))
+                .copied()
+                .unwrap_or(default_efi_part);
+            creates.push_str(&format!(
+                "    efibootmgr -c -d {disk} -p {part} -l \"{l}\" --file-dev-path 2>/dev/null \\\n        && echo \"  + boot entry: {l}\" || echo \"  (could not create entry for {l})\"\n",
+                disk = disk_dev,
+                part = part,
+            ));
+        }
+        let bootorder = nv
+            .lines()
+            .find(|l| l.trim_start().starts_with("BootOrder"))
+            .map(|l| {
+                let t = l.trim();
+                let rest = t.trim_start_matches("BootOrder");
+                let rest = rest.trim_start_matches(':').trim();
+                rest.split_whitespace().collect::<Vec<_>>().join(",")
+            })
+            .unwrap_or_default();
+        let order = if bootorder.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "    efibootmgr -o {bootorder} 2>/dev/null && echo \"  + boot order restored: {bootorder}\" || echo \"  (boot order not restored)\"\n"
+            )
+        };
+        s.push_str(
+            &r#"
+# --- EFI NVRAM (best effort — firmware-dependent) ------------------------------------
+if [ -d /sys/firmware/efi ] && command -v efibootmgr >/dev/null 2>&1; then
+    say "replaying the captured EFI NVRAM boot entries (best effort)"
+{creates}{order}else
+    echo "  (no UEFI firmware or no efibootmgr — NVRAM replay skipped; the ESP layout itself was restored)"
+fi
+"#
+            .replace("{creates}", &creates)
+            .replace("{order}", &order),
+        );
+    } else {
+        s.push_str("\n# (no EFI NVRAM capture in this day — nothing to replay)\n");
+    }
+
+    // --- finish --------------------------------------------------------------------------------
+    s.push_str(
+        &r#"
+# --- FINISH ----------------------------------------------------------------------------
+partprobe "{disk}" 2>/dev/null || true
+sync
+umount -R "$MROOT" 2>/dev/null || true
+rm -rf "$MROOT" 2>/dev/null || true
+say 'restore complete — reboot into the restored system'
+echo
+echo "SELinux relabels on first boot (/.autorelabel) — that boot is slow, wait it out.\n"
+echo "If it does not boot: boot the live image, re-run the restore, and check\n"
+echo "the ESP layout and the restored /boot/grub2/grub.cfg.\n"
+exit 0
+"#
+        .replace("{disk}", &disk_dev),
+    );
+
+    Ok(s)
+}
+
+// ---------------------------------------------------------------------------
+// Tests (pure parts only — the generator reads the day dir).
+// ---------------------------------------------------------------------------
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nvram_loaders_file_node_form() {
+        let text = "BootOrder: 0001,0000\n\
+                    Boot0001* fedora    HD(1,10240,512000,5a3a-1b2c-3d4e-5f60-718293a4b5c6)/File(\\EFI\\FEDORA\\GRUBX64.EFI)\n";
+        let out = nvram_loaders(text);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].1, "EFI/FEDORA/GRUBX64.EFI");
+    }
+
+    #[test]
+    fn nvram_loaders_bare_path_with_data_blob() {
+        // real efibootmgr -v capture (FELINE): bare path after HD(), plus the
+        // trailing hex blob whose byte count the `data:` line gives.
+        let text = "BootCurrent: 0005\n\
+                    Timeout: 1 seconds\n\
+                    BootOrder: 0005,0006\n\
+                    Boot0005* Fedora\tHD(1,GPT,378aa539-675b-4631-a021-856a0d12943f,0x800,0x12c000)/\\EFI\\fedora\\shimx64.efi0000424f\n\
+                      dp: 04 01 2a 00\n\
+                    data: 00 00 42 4f\n\
+                    Boot0006* UEFI: SanDisk\tPciRoot(0x0)/Pci(0x1d,0x0)/USB(7,0)/HD(1,MBR,0x959f14d0,0x800,0xf0f000)0000424f\n\
+                    data: 00 00 42 4f\n";
+        let out = nvram_loaders(text);
+        // Boot0006 has no file path after HD() → only Boot0005 counts
+        assert_eq!(out.len(), 1, "got: {out:?}");
+        assert_eq!(out[0].0.as_deref(), Some("378aa539-675b-4631-a021-856a0d12943f"));
+        assert_eq!(out[0].1, "EFI/fedora/shimx64.efi");
+    }
+
+    #[test]
+    fn nvram_loaders_ignores_non_boot_lines() {
+        let text = "BootOrder: 0001\nBootCurrent: 0001\nTimeout: 0 seconds\n";
+        assert!(nvram_loaders(text).is_empty());
+    }
+
+    #[test]
+    fn pick_role_prefers_role_then_fstype() {
+        let parts = vec![
+            InfoPart { num: 1, uuid: None, fstype: "vfat".into(), role: "efi".into() },
+            InfoPart { num: 2, uuid: None, fstype: "ext4".into(), role: "".into() },
+            InfoPart { num: 3, uuid: None, fstype: "btrfs".into(), role: "root".into() },
+        ];
+        assert_eq!(pick_role(&parts, "efi", &["vfat"]).unwrap().num, 1);
+        assert_eq!(pick_role(&parts, "boot", &["ext4", "xfs"]).unwrap().num, 2);
+        assert_eq!(pick_role(&parts, "root", &["btrfs"]).unwrap().num, 3);
+    }
+
+    #[test]
+    fn find_method_picks_first_ok_with_artifact() {
+        let m = MSource {
+            name: "x".into(),
+            source: "/".into(),
+            category: "os".into(),
+            methods: vec![
+                MMethod { engine: "tar".into(), ok: false, stream_rel: None, extra: Default::default() },
+                MMethod { engine: "btrfs-send".into(), ok: true, stream_rel: Some("os/rootfs.zst".into()), extra: Default::default() },
+            ],
+        };
+        let entries = vec![m];
+        assert!(find_method(&entries, "tar").is_none());
+        let (_, m2) = find_method(&entries, "btrfs-send").unwrap();
+        assert_eq!(m2.stream_rel.as_deref(), Some("os/rootfs.zst"));
+    }
+}
