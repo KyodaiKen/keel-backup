@@ -1597,6 +1597,58 @@ fn seal_artifacts(day: &Path, entries: &[crate::manifest::MethodEntry], ev: &Eve
             Err(err) => warnings.push(format!("{rel}: {err} (artifact kept as-is)")),
         }
     }
+    // Capture dirs (keel/3 plain-file captures) carry the same secrets as
+    // the artifacts — the creds capture holds shadow & friends. `go-rwx`
+    // strips group/other bits without loosening stricter owner modes
+    // (a 0000 shadow stays 0000; 644 → 600).
+    let mut caps: Vec<String> = Vec::new();
+    for e in entries {
+        if let Some(rel) = e.extra.get("capture_rel").cloned() {
+            if !caps.contains(&rel) {
+                caps.push(rel);
+            }
+        }
+    }
+    for rel in caps {
+        let p = day.join(&rel);
+        if !p.is_dir() {
+            continue;
+        }
+        let mut steps: Vec<Vec<String>> = vec![
+            vec!["chmod".into(), "go-rwx".into(), p.to_string_lossy().into_owned()],
+            vec![
+                "find".into(),
+                p.to_string_lossy().into_owned(),
+                "-exec".into(),
+                "chmod".into(),
+                "go-rwx".into(),
+                "{}".into(),
+                "+".into(),
+            ],
+        ];
+        if let Some((u, g)) = owner {
+            steps.push(vec![
+                "chown".into(),
+                "-R".into(),
+                format!("{u}:{g}"),
+                p.to_string_lossy().into_owned(),
+            ]);
+        }
+        let mut res = Ok(());
+        for args in &steps {
+            if let Err(err) = sh(args) {
+                res = Err(format!("{}: {err}", args[0]));
+                break;
+            }
+        }
+        match res {
+            Ok(()) => sealed.push(format!(
+                "{rel}/ (capture dir → 700){}",
+                if owner.is_some() { " (owner restored)" } else { "" }
+            )),
+            Err(err) => warnings.push(format!("{rel}: {err} (capture dir kept as-is)")),
+        }
+    }
     if !sealed.is_empty() {
         emit(ev, &RunEvent::Note(format!("sealed: {}", sealed.join("; "))));
     }
