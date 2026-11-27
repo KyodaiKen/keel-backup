@@ -37,6 +37,28 @@ pub fn date_utc(secs: i64) -> String {
     format!("{y:04}-{mo:02}-{d:02}")
 }
 
+/// Local calendar date `YYYY-MM-DD` — the "today" a human means when they
+/// look at backups (a run at 00:30 local time belongs to the new day, not
+/// the old UTC one). Asks the system `date` (coreutils), which honors the
+/// local timezone; falls back to UTC when it is unavailable.
+pub fn date_local() -> String {
+    std::process::Command::new("date")
+        .arg("+%F")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| s.len() == 10 && s.chars().filter(|c| *c == '-').count() == 2)
+        .unwrap_or_else(|| {
+            let secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            date_utc(secs)
+        })
+}
+
 fn civil(secs: i64) -> (i64, i64, i64, i64, i64, i64) {
     let days = secs.div_euclid(86400);
     let rem = secs.rem_euclid(86400);
@@ -1316,6 +1338,15 @@ mod tests {
         assert_eq!(src3, "nvme0n1p3");
         // malformed (too few fields)
         assert!(parse_mountinfo_line("1 2 3").is_none());
+    }
+
+    #[test]
+    fn date_local_format() {
+        let d = date_local();
+        assert_eq!(d.len(), 10, "YYYY-MM-DD, got {d}");
+        assert_eq!(d.chars().filter(|c| *c == '-').count(), 2);
+        let y: i64 = d[..4].parse().unwrap();
+        assert!((2024..2035).contains(&y), "sane year, got {d}");
     }
 
     #[test]

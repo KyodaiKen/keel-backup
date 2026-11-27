@@ -148,12 +148,7 @@ fn cmd_doctor() -> Result<()> {
 
 fn cmd_suggest() -> Result<()> {
     let host = detect::hostname();
-    let date = engine::date_utc(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0),
-    );
+    let date = engine::date_local();
     let root_fs = detect::fs_type(std::path::Path::new("/"));
     let subs = detect::find_nested_subvolumes(&["/"]);
 

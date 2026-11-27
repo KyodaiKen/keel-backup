@@ -194,11 +194,7 @@ pub fn build_plan(profile_path: &Path, profile: &Profile) -> Result<Plan> {
         );
     }
     let host = hostname();
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    let date = engine::date_utc(now);
+    let date = engine::date_local();
     let backups_dir = if profile.destination.backups_dir.is_empty() {
         "backups"
     } else {
@@ -1450,6 +1446,22 @@ pub fn run(plan: &Plan, profile: &Profile, ev: &EventArc, dry_run: bool) -> Resu
     }
     emit(ev, &RunEvent::Manifest(mf.display().to_string()));
 
+    // ---- RESTORE.sh — part of the session, not a separate step ------------
+    // A dead machine cannot run `keel restore` — the offline script must be
+    // generated here, while the day dir is complete and the source is alive.
+    match write_restore_script(
+        &day,
+        manifest.complete,
+        manifest.entries.iter().any(|e| e.kind == "gpt"),
+        ev,
+    ) {
+        Ok(_) => {}
+        Err(e) => {
+            any_fail = true;
+            emit(ev, &RunEvent::Note(format!("⚠ RESTORE.sh FAILED: {e}")));
+        }
+    }
+
     // ---- borg retention (whole shared repo, once per run) ----------------
     if any_borg_ok {
         if let Some(bc) = &profile.methods.borg {
@@ -1504,6 +1516,47 @@ pub fn run(plan: &Plan, profile: &Profile, ev: &EventArc, dry_run: bool) -> Resu
         bail!("one or more methods failed — see log (manifest marked incomplete)");
     }
     Ok(())
+}
+
+/// Generate RESTORE.sh for a finished day dir. Part of the backup session:
+/// a dead machine cannot run `keel restore`, so the offline script is made
+/// while the source still works. Ok(true) = written, Ok(false) = skipped
+/// (legitimately: incomplete run, or a profile without a bare-metal gpt
+/// source — e.g. borg-only offsite, where there is nothing to restore
+/// offline), Err = generation/write failed (the run must be marked failed).
+fn write_restore_script(day: &Path, complete: bool, has_gpt: bool, ev: &EventArc) -> Result<bool, String> {
+    if !complete {
+        emit(
+            ev,
+            &RunEvent::Note("run incomplete — no RESTORE.sh (a partial restore script would be worse than none)".into()),
+        );
+        return Ok(false);
+    }
+    if !has_gpt {
+        emit(
+            ev,
+            &RunEvent::Note("no bare-metal (gpt) source in this profile — no RESTORE.sh (nothing to restore offline)".into()),
+        );
+        return Ok(false);
+    }
+    let script = crate::restore::generate(day).map_err(|e| format!("{e:#}"))?;
+    let rs = day.join("RESTORE.sh");
+    let lines = script.lines().count();
+    std::fs::write(&rs, &script).map_err(|e| e.to_string())?;
+    sh(&[
+        "chmod".into(),
+        "600".into(),
+        rs.to_string_lossy().into_owned(),
+    ])
+    .map(|_| ())
+    .map_err(|e| format!("sealing RESTORE.sh: {e}"))?;
+    emit(
+        ev,
+        &RunEvent::Note(format!(
+            "RESTORE.sh generated ({lines} lines) — the offline restore for this day"
+        )),
+    );
+    Ok(true)
 }
 
 fn engine_label(k: MethodKind) -> String {
@@ -1813,6 +1866,69 @@ mod seal_tests {
 
         assert_eq!(mode_of(&creds_f), "600", "creds artifact must be locked to 0600");
         assert_eq!(mode_of(&boot_f), "600", "all artifacts are private by default");
+        let _ = std::fs::remove_dir_all(&day);
+    }
+
+    #[test]
+    fn write_restore_script_synthetic_day() {
+        // completed day dir with a gpt capture → RESTORE.sh is written as
+        // part of the session (not an optional follow-up step)
+        let day = std::env::temp_dir().join(format!("keel-rst-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&day);
+        std::fs::create_dir_all(day.join("boot/gpt-test")).unwrap();
+        std::fs::write(day.join("boot/gpt-test/gpt.txt"), "label: gpt\n").unwrap();
+        std::fs::write(
+            day.join("boot/gpt-test/gpt.info.yaml"),
+            r#"disk: test
+partitions:
+- num: 1
+  start: 2048
+  size: 1000000
+  fstype: vfat
+  role: efi
+- num: 3
+  start: 1024000
+  size: 100000000
+  fstype: btrfs
+  role: root
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            day.join("manifest.yaml"),
+            r#"host: test
+completed_utc: 2026-01-01T00:00:00Z
+complete: true
+entries:
+- name: rootfs
+  source: /
+  category: os
+  kind: tree
+  methods:
+  - engine: btrfs-send
+    ok: true
+    stream_rel: os/rootfs.zst
+- name: gpt
+  source: gpt
+  category: boot
+  kind: gpt
+  methods:
+  - engine: plain
+    ok: true
+    extra:
+      capture_rel: boot/gpt-test
+"#,
+        )
+        .unwrap();
+
+        let ev: EventArc = Arc::new(Mutex::new(|_: &RunEvent| {}));
+        assert!(write_restore_script(&day, true, true, &ev).unwrap(), "must be written");
+        let rs = std::fs::read_to_string(day.join("RESTORE.sh")).unwrap();
+        assert!(rs.starts_with("#!"), "must be a shell script, got: {}…", &rs[..20.min(rs.len())]);
+        assert_eq!(mode_of(&day.join("RESTORE.sh")), "600", "sealed like any artifact");
+        // legit skips: no gpt source (borg-only offsite), or an incomplete run
+        assert!(!write_restore_script(&day, true, false, &ev).unwrap(), "must skip (no gpt)");
+        assert!(!write_restore_script(&day, false, true, &ev).unwrap(), "must skip (incomplete)");
         let _ = std::fs::remove_dir_all(&day);
     }
 }
