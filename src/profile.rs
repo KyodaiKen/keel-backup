@@ -153,6 +153,11 @@ pub enum SourceSpec {
         /// keel itself runs as root.
         #[serde(default)]
         run_as: Option<String>,
+        /// How to package the dump: any subset of `btrfs`, `borg`, `tar`,
+        /// `squashfs` (same names as tree sources). The dump runs once;
+        /// each method packages it. Omitted → `tar`.
+        #[serde(default)]
+        methods: Option<Vec<String>>,
         #[serde(default = "default_category")]
         category: String,
         #[serde(default)]
@@ -171,12 +176,21 @@ pub enum SourceSpec {
         /// OS user to run podman as (e.g. `dns`) via `runuser`.
         #[serde(default)]
         run_as: Option<String>,
+        /// How to package the saved image(s): any subset of `btrfs`, `borg`,
+        /// `tar`, `squashfs`. The save runs once; each method packages it.
+        /// Omitted → `tar`.
+        #[serde(default)]
+        methods: Option<Vec<String>>,
         #[serde(default = "default_category")]
         category: String,
         #[serde(default)]
         name: Option<String>,
     },
     SystemdState {
+        /// How to package the unit-state snapshot: any subset of `btrfs`,
+        /// `borg`, `tar`, `squashfs`. Omitted → `tar`.
+        #[serde(default)]
+        methods: Option<Vec<String>>,
         #[serde(default = "default_category")]
         category: String,
         #[serde(default)]
@@ -187,12 +201,20 @@ pub enum SourceSpec {
         /// Omitted = auto: the disk holding `/`.
         #[serde(default)]
         device: Option<PathBuf>,
+        /// How to package the layout dump: any subset of `btrfs`, `borg`,
+        /// `tar`, `squashfs`. Omitted → `tar`.
+        #[serde(default)]
+        methods: Option<Vec<String>>,
         #[serde(default)]
         name: Option<String>,
         #[serde(default = "default_boot_category")]
         category: String,
     },
     Efi {
+        /// How to package the NVRAM snapshot: any subset of `btrfs`, `borg`,
+        /// `tar`, `squashfs`. Omitted → `tar`.
+        #[serde(default)]
+        methods: Option<Vec<String>>,
         #[serde(default)]
         name: Option<String>,
         #[serde(default = "default_boot_category")]
@@ -205,6 +227,10 @@ pub enum SourceSpec {
         /// baseline files that are absent are recorded, not fatal.
         #[serde(default)]
         include: Vec<PathBuf>,
+        /// How to package the credential snapshot: any subset of `btrfs`,
+        /// `borg`, `tar`, `squashfs`. Omitted → `tar`.
+        #[serde(default)]
+        methods: Option<Vec<String>>,
         #[serde(default)]
         name: Option<String>,
         #[serde(default)]
@@ -333,6 +359,7 @@ impl<'de> Deserialize<'de> for SourceSpec {
                     host: r.host,
                     port: r.port,
                     run_as: r.run_as,
+                    methods: r.methods,
                     category: cat,
                     name: r.name,
                 })
@@ -345,6 +372,7 @@ impl<'de> Deserialize<'de> for SourceSpec {
                     images: r.images.unwrap_or_default(),
                     commit: r.commit,
                     run_as: r.run_as,
+                    methods: r.methods,
                     category: cat,
                     name: r.name,
                 })
@@ -353,7 +381,11 @@ impl<'de> Deserialize<'de> for SourceSpec {
                 if r.path.is_some() || r.database.is_some() || r.images.is_some() || r.commit.is_some() {
                     return Err(inf("tree/pg_dump/podman_save"));
                 }
-                Ok(SourceSpec::SystemdState { category: cat, name: r.name })
+                Ok(SourceSpec::SystemdState {
+                    category: cat,
+                    name: r.name,
+                    methods: r.methods,
+                })
             }
             "gpt" => {
                 if r.path.is_some() || r.database.is_some() || r.images.is_some() || r.commit.is_some() {
@@ -371,13 +403,18 @@ impl<'de> Deserialize<'de> for SourceSpec {
                     device,
                     category: r.category.unwrap_or_else(default_boot_category),
                     name: r.name,
+                    methods: r.methods,
                 })
             }
             "efi" => {
                 if r.path.is_some() || r.database.is_some() || r.images.is_some() || r.commit.is_some() || r.device.is_some() {
                     return Err(inf("tree/pg_dump/podman_save/gpt"));
                 }
-                Ok(SourceSpec::Efi { category: r.category.unwrap_or_else(default_boot_category), name: r.name })
+                Ok(SourceSpec::Efi {
+                    category: r.category.unwrap_or_else(default_boot_category),
+                    name: r.name,
+                    methods: r.methods,
+                })
             }
             "creds" => {
                 if r.path.is_some() || r.database.is_some() || r.images.is_some() || r.commit.is_some() || r.device.is_some() {
@@ -394,6 +431,7 @@ impl<'de> Deserialize<'de> for SourceSpec {
                     include: r.include.unwrap_or_default(),
                     category: cat,
                     name: r.name,
+                    methods: r.methods,
                 })
             }
             other => Err(D::Error::custom(format!(

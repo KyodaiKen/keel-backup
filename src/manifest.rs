@@ -61,6 +61,11 @@ pub struct SourceEntry {
     pub source: String,
     /// Category: `os` | `home` | `extra` (day-dir subdirectory).
     pub category: String,
+    /// Source kind: `tree` | `pg_dump` | `podman_save` | `systemd_state`
+    /// | `gpt` | `efi` | `creds`. (The *methods* are the packagers —
+    /// btrfs-send / borg / tar / squashfs — and can be any subset of those
+    /// for any kind.)
+    pub kind: String,
     /// Per-method results, in run order.
     pub methods: Vec<MethodEntry>,
 }
@@ -102,11 +107,11 @@ impl RunManifest {
         if plan.items.iter().any(|i| i.methods.iter().any(|m| m.kind == crate::plan::MethodKind::Borg)) {
             hints.push("borg archives: `cd /target && borg extract <repo>::<archive>` (extracts into the current directory; paths stored root-relative, e.g. home/kyo/...) or `borg mount <repo> /mnt/point` (read-only, all archives)".into());
         }
-        if plan.items.iter().any(|i| i.methods.iter().any(|m| matches!(m.kind, crate::plan::MethodKind::Gpt | crate::plan::MethodKind::EfiNvram | crate::plan::MethodKind::Creds))) {
+        if plan.items.iter().any(|i| matches!(i.spec, crate::profile::SourceSpec::Gpt { .. } | crate::profile::SourceSpec::Efi { .. } | crate::profile::SourceSpec::Creds { .. })) {
             hints.push("bare-metal set: run the generated RESTORE.sh in the day dir (wipe+layout+restore, or selective state recovery)".into());
         }
         Self {
-            format: "keel/2".into(),
+            format: "keel/3".into(),
             host: hostname(),
             completed_utc: engine::ts_utc(),
             profile: plan.profile_path.display().to_string(),

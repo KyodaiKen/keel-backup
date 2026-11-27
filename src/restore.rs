@@ -17,7 +17,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 
 // ---------------------------------------------------------------------------
@@ -40,6 +40,11 @@ struct MSource {
     name: String,
     source: String,
     category: String,
+    /// keel/3: source kind (`gpt`, `efi`, `creds`, `tree`, …). keel/2
+    /// manifests lack it (default "") — the legacy lookup then falls back to
+    /// the engine name in the method entries.
+    #[serde(default)]
+    kind: String,
     methods: Vec<MMethod>,
 }
 
@@ -73,7 +78,9 @@ struct PartitionInfo {
     swaps: Vec<String>,
 }
 
-/// First successful method with artifacts for `engine`.
+/// First successful method with artifacts for `engine` (keel/2 manifests,
+/// where gpt/efi/creds were engine names; in keel/3 the engines are the
+/// packagers — use `find_kind` for the source kind).
 fn find_method<'a>(entries: &'a [MSource], engine: &str) -> Option<(&'a MSource, &'a MMethod)> {
     for s in entries {
         for m in &s.methods {
@@ -83,6 +90,60 @@ fn find_method<'a>(entries: &'a [MSource], engine: &str) -> Option<(&'a MSource,
         }
     }
     None
+}
+
+/// First source entry of `kind` with at least one successful method (keel/3).
+fn find_kind<'a>(entries: &'a [MSource], kind: &str) -> Option<&'a MSource> {
+    entries
+        .iter()
+        .find(|s| s.kind == kind && s.methods.iter().any(|m| m.ok))
+}
+
+/// Capture dir (day-dir relative) recorded on any successful method's extras.
+fn capture_rel_of(s: &MSource) -> Option<String> {
+    s.methods
+        .iter()
+        .find(|m| m.ok)
+        .and_then(|m| m.extra.get("capture_rel").cloned())
+}
+
+/// (engine, artifact-rel) of the first successful packaged method.
+fn first_ok_artifact(s: &MSource) -> Option<(String, String)> {
+    s.methods
+        .iter()
+        .find(|m| m.ok && m.stream_rel.is_some())
+        .map(|m| (m.engine.clone(), m.stream_rel.clone().unwrap()))
+}
+
+/// Unpack a packaged artifact into `tmp` (tar / btrfs-stream / squashfs).
+/// Borg archives are offsite by design — the generator refuses them with a
+/// clear message instead.
+fn unpack_artifact(engine: &str, art: &Path, tmp: &Path) -> Result<()> {
+    std::fs::create_dir_all(tmp)
+        .with_context(|| format!("creating {}", tmp.display()))?;
+    let a = art.to_string_lossy().to_string();
+    let t = tmp.to_string_lossy().to_string();
+    let sh = match engine {
+        "tar" => format!("zstd -dc \"{a}\" | tar -x -C \"{t}\""),
+        "btrfs-send" => format!("zstd -dc \"{a}\" | btrfs receive \"{t}\""),
+        "squashfs" => format!("unsquashfs -d \"{t}\" \"{a}\" -quiet"),
+        other => bail!(
+            "cannot unpack a `{other}` artifact offline — the RESTORE.sh generator needs a tar, squashfs or btrfs-stream artifact"
+        ),
+    };
+    let out = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(&sh)
+        .output()
+        .with_context(|| format!("unpacking {a} ({engine})"))?;
+    if !out.status.success() {
+        bail!(
+            "unpacking {} failed: {}",
+            a,
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(())
 }
 
 /// Pure: extract the boot loader paths (e.g. `EFI/fedora/shimx64.efi`) from
@@ -185,35 +246,178 @@ pub fn generate(day_dir: &Path) -> Result<String> {
         serde_yaml::from_str(&mtext).context("parsing manifest.yaml (not a keel day dir?)")?;
 
     // --- bare-metal set (required) ------------------------------------------
-    let (_gpt_src, gpt_m) = find_method(&m.entries, "gpt")
-        .context("no successful `gpt` capture in this day — re-run the backup with a gpt source before generating a restore script")?;
-    let layout_rel = gpt_m.stream_rel.clone().unwrap();
-    let info_rel = gpt_m.extra.get("info_rel").cloned().unwrap_or_else(|| {
-        layout_rel
-            .strip_suffix(".txt")
-            .unwrap_or(&layout_rel)
-            .to_string()
-            + ".info.yaml"
-    });
-    let layout_path = day_dir.join(&layout_rel);
-    let layout = std::fs::read_to_string(&layout_path)
-        .with_context(|| format!("reading GPT layout {}", layout_path.display()))?;
-    let info_path = day_dir.join(&info_rel);
-    let info: PartitionInfo = serde_yaml::from_str(
-        &std::fs::read_to_string(&info_path)
-            .with_context(|| format!("reading partition info {}", info_path.display()))?,
-    )
-    .with_context(|| format!("parsing {}", info_path.display()))?;
-
-    let nvram_rel = find_method(&m.entries, "efi-nvram").and_then(|(_, m2)| m2.stream_rel.clone());
-    let nvram = match &nvram_rel {
-        Some(rel) => Some(
-            std::fs::read_to_string(day_dir.join(rel)).context("reading captured NVRAM")?,
-        ),
-        None => None,
+    // keel/3: the capture dir holds the flat files (gpt.txt, gpt.info.yaml,
+    // nvram.txt, etc/shadow, …); the methods are packagers around it.
+    // keel/2: the artifact itself was the file (engine names gpt/efi-nvram/
+    // creds). Both are supported below.
+    let gpt_entry: &MSource = if let Some(s) = find_kind(&m.entries, "gpt") {
+        s
+    } else {
+        find_method(&m.entries, "gpt").map(|(s, _)| s).context(
+            "no successful `gpt` capture in this day — re-run the backup with a gpt source before generating a restore script",
+        )?
     };
 
-    let creds_rel = find_method(&m.entries, "creds").and_then(|(_, m2)| m2.stream_rel.clone());
+    let mut layout: Option<String> = None;
+    let mut info: Option<PartitionInfo> = None;
+
+    // 1) keel/3 capture dir — the plain files, no unpacking needed.
+    if let Some(cap) = capture_rel_of(gpt_entry) {
+        let lp = day_dir.join(&cap).join("gpt.txt");
+        let ip = day_dir.join(&cap).join("gpt.info.yaml");
+        if lp.exists() && ip.exists() {
+            layout = Some(
+                std::fs::read_to_string(&lp)
+                    .with_context(|| format!("reading GPT layout {}", lp.display()))?,
+            );
+            info = Some(
+                serde_yaml::from_str(
+                    &std::fs::read_to_string(&ip)
+                        .with_context(|| format!("reading partition info {}", ip.display()))?,
+                )
+                .with_context(|| format!("parsing {}", ip.display()))?,
+            );
+        }
+    }
+    // 2) keel/2 legacy: the artifact itself was the layout file.
+    if layout.is_none() {
+        if let Some((_, m2)) = find_method(&m.entries, "gpt") {
+            let layout_rel = m2.stream_rel.clone().unwrap();
+            let info_rel = m2.extra.get("info_rel").cloned().unwrap_or_else(|| {
+                layout_rel
+                    .strip_suffix(".txt")
+                    .unwrap_or(&layout_rel)
+                    .to_string()
+                    + ".info.yaml"
+            });
+            let lp = day_dir.join(&layout_rel);
+            let ip = day_dir.join(&info_rel);
+            layout = Some(
+                std::fs::read_to_string(&lp)
+                    .with_context(|| format!("reading GPT layout {}", lp.display()))?,
+            );
+            info = Some(
+                serde_yaml::from_str(
+                    &std::fs::read_to_string(&ip)
+                        .with_context(|| format!("reading partition info {}", ip.display()))?,
+                )
+                .with_context(|| format!("parsing {}", ip.display()))?,
+            );
+        }
+    }
+    // 3) capture dir was pruned — unpack the packaged artifact.
+    if layout.is_none() {
+        let (eng, art) = first_ok_artifact(gpt_entry)
+            .context("no gpt layout available (capture dir gone and no restorable artifact)")?;
+        if eng == "borg" {
+            bail!(
+                "gpt capture only exists as a borg archive — the offline RESTORE.sh cannot reach borg. Extract it first (`borg extract <repo>::<archive> <dir>`) or re-run the backup with methods: [tar]"
+            );
+        }
+        let tmp = day_dir.join(format!(".keel-unpack-{}", gpt_entry.name));
+        let _ = std::fs::remove_dir_all(&tmp);
+        unpack_artifact(&eng, &day_dir.join(&art), &tmp)?;
+        layout = Some(
+            std::fs::read_to_string(tmp.join("gpt.txt"))
+                .context("reading gpt.txt from the unpacked artifact")?,
+        );
+        info = Some(
+            serde_yaml::from_str(
+                &std::fs::read_to_string(tmp.join("gpt.info.yaml"))
+                    .context("reading gpt.info.yaml from the unpacked artifact")?,
+            )
+            .context("parsing gpt.info.yaml from the unpacked artifact")?,
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+    let layout = layout.context("no GPT layout found in this day")?;
+    let info = info.context("no partition info found in this day")?;
+
+    // EFI NVRAM (best effort — optional) — same three-tier lookup.
+    let efi_entry: Option<&MSource> = find_kind(&m.entries, "efi").or_else(|| {
+        find_method(&m.entries, "efi-nvram").map(|(s, _)| s)
+    });
+    let nvram: Option<String> = if let Some(s) = efi_entry {
+        let mut out = None;
+        if let Some(cap) = capture_rel_of(s) {
+            let p = day_dir.join(&cap).join("nvram.txt");
+            if p.exists() {
+                out = Some(
+                    std::fs::read_to_string(&p)
+                        .with_context(|| format!("reading captured NVRAM {}", p.display()))?,
+                );
+            }
+        }
+        if out.is_none() {
+            if let Some((_, m2)) = find_method(&m.entries, "efi-nvram") {
+                if let Some(rel) = &m2.stream_rel {
+                    out = Some(
+                        std::fs::read_to_string(day_dir.join(rel)).context("reading captured NVRAM")?,
+                    );
+                }
+            }
+        }
+        if out.is_none() {
+            if let Some((eng, art)) = first_ok_artifact(s) {
+                if eng != "borg" {
+                    let tmp = day_dir.join(format!(".keel-unpack-efi-{}", s.name));
+                    let _ = std::fs::remove_dir_all(&tmp);
+                    if unpack_artifact(&eng, &day_dir.join(&art), &tmp).is_ok() {
+                        out = std::fs::read_to_string(tmp.join("nvram.txt")).ok();
+                    }
+                    let _ = std::fs::remove_dir_all(&tmp);
+                }
+            }
+        }
+        out
+    } else {
+        None
+    };
+
+    // Credentials: the restore command depends on the artifact's engine.
+    let creds_entry: Option<&MSource> = find_kind(&m.entries, "creds").or_else(|| {
+        find_method(&m.entries, "creds").map(|(s, _)| s)
+    });
+    let creds_restore: Option<(String, String)> = if let Some(s) = creds_entry {
+        // keel/2 legacy: the artifact itself is the creds tar.zst.
+        if let Some((_, m2)) = find_method(&m.entries, "creds") {
+            let rel = m2.stream_rel.clone().unwrap();
+            Some((
+                rel.clone(),
+                format!("zstd -dc \"{rel}\" | tar -x -C \"$MROOT\" --numeric-owner"),
+            ))
+        } else if let Some((eng, art)) = first_ok_artifact(s) {
+            match eng.as_str() {
+                "tar" => Some((
+                    art.clone(),
+                    format!("zstd -dc \"{art}\" | tar -x -C \"$MROOT\" --numeric-owner"),
+                )),
+                "squashfs" => Some((art.clone(), format!("unsquashfs -d \"$MROOT\" \"{art}\" -quiet"))),
+                "btrfs-send" => Some((art.clone(), format!(
+                    "if command -v btrfs >/dev/null 2&1; then\n\
+                     BTRFS_CAP=\"$MROOT/.keel-creds-cap\"\n\
+                     mkdir -p \"$BTRFS_CAP\"\n\
+                     zstd -dc \"{art}\" | btrfs receive \"$BTRFS_CAP\"\n\
+                     CAPDIR=$(find \"$BTRFS_CAP\" -maxdepth 1 -mindepth 1 -type d | head -n1)\n\
+                     [ -n \"$CAPDIR\" ] && cp -aT \"$CAPDIR/.\" \"$MROOT/\"\n\
+                     rm -rf \"$BTRFS_CAP\"\n\
+                     else\n\
+                     echo \"  (btrfs tools missing — the creds capture is a btrfs stream; extract it on a btrfs host and copy etc/shadow etc. into $MROOT)\"\n\
+                     fi"
+                ))),
+                other => {
+                    eprintln!(
+                        "note: the creds capture is only a `{other}` archive — the offline RESTORE.sh cannot extract it; re-run the backup with methods: [tar] for the creds source"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
 
     // --- OS content (the thing this restore actually saves a life with) -----
     let os = m.entries.iter().find(|s| s.source == "/").and_then(|s| {
@@ -272,8 +476,9 @@ pub fn generate(day_dir: &Path) -> Result<String> {
         })
         .collect();
 
-    let dev = |n: u32| format!("/dev/{}p{}", info.disk, n);
-    let disk_dev = format!("/dev/{}", info.disk);
+    let disk_base = info.disk.strip_prefix("/dev/").unwrap_or(&info.disk);
+    let dev = |n: u32| format!("/dev/{}p{}", disk_base, n);
+    let disk_dev = format!("/dev/{}", disk_base);
     let size_str = info
         .size_bytes
         .map(|b| crate::engine::human(b))
@@ -500,19 +705,20 @@ mount {rootdev} \"$MROOT\"
     }
 
     // --- creds ----------------------------------------------------------------------------
-    if let Some(rel) = &creds_rel {
+    if let Some((art, cmd)) = &creds_restore {
         s.push_str(
             &r#"
 # --- CREDENTIALS (shadow, gshadow, sudoers.d, machine-id, …) -------------------------
-if [ -f "{rel}" ]; then
+if [ -f "{art}" ]; then
     say "restoring the credentials snapshot"
     mkdir -p "$MROOT/etc"
-    zstd -dc "{rel}" | tar -x -C "$MROOT" --numeric-owner
+    {cmd}
 else
-    echo "  (no credentials snapshot in this day — skipped)"
+    echo "  (credentials snapshot missing in this day — skipped)"
 fi
 "#
-            .replace("{rel}", rel),
+            .replace("{art}", art)
+            .replace("{cmd}", cmd),
         );
     }
 
@@ -687,6 +893,7 @@ mod tests {
             name: "x".into(),
             source: "/".into(),
             category: "os".into(),
+            kind: "tree".into(),
             methods: vec![
                 MMethod { engine: "tar".into(), ok: false, stream_rel: None, extra: Default::default() },
                 MMethod { engine: "btrfs-send".into(), ok: true, stream_rel: Some("os/rootfs.zst".into()), extra: Default::default() },

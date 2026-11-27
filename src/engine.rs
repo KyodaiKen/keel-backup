@@ -970,11 +970,13 @@ pub fn efi_nvram(out: &Path) -> Result<u64> {
     Ok(std::fs::metadata(out).map(|m| m.len()).unwrap_or(0))
 }
 
-/// Credentials snapshot: baseline set (plus explicit `include` extras) as one
-/// `tar` (permissions preserved, `--numeric-owner`) → `zstd`. Baseline files
-/// that are absent are recorded in `missing`; explicit include paths that do
-/// not exist are an error (typo guard). Returns (size, present, missing).
-pub fn creds(include: &[PathBuf], out: &Path, zstd_level: u8) -> Result<(u64, Vec<String>, Vec<String>)> {
+/// Credentials snapshot: baseline set (plus explicit `include` extras)
+/// copied as *flat files* into `dir` (tar preserves permissions and
+/// ownership; the packager methods then archive `dir` like any capture).
+/// Baseline files that are absent are recorded in `missing`; explicit
+/// include paths that do not exist are an error (typo guard).
+/// Returns (bytes captured, present, missing).
+pub fn creds(include: &[PathBuf], dir: &Path) -> Result<(u64, Vec<String>, Vec<String>)> {
     let mut present: Vec<String> = Vec::new();
     let mut missing: Vec<String> = Vec::new();
     let mut paths: Vec<String> = Vec::new();
@@ -1009,68 +1011,82 @@ pub fn creds(include: &[PathBuf], out: &Path, zstd_level: u8) -> Result<(u64, Ve
         );
     }
 
-    // tar --numeric-owner -C / <paths…>  →  zstd → out
-    let mut zargs: Vec<String> = Vec::new();
-    zargs.push(format!("-{zstd_level}"));
-    zargs.push("-T0".to_string());
-    zargs.extend(["-q".to_string(), "-f".to_string(), "-o".to_string()]);
-    zargs.push(out.to_string_lossy().to_string());
-    let mut zstd = Command::new("zstd")
-        .args(&zargs)
+    // tar --numeric-owner -C / <paths…>  |  tar -x --numeric-owner -C dir
+    let mut targs: Vec<String> = vec![
+        "-c".to_string(),
+        "--numeric-owner".to_string(),
+        "-C".to_string(),
+        "/".to_string(),
+    ];
+    targs.extend(paths.iter().cloned());
+    let mut tar_c = Command::new("tar")
+        .args(&targs)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("failed to spawn `tar` (creds)")?;
+    let mut tar_x = Command::new("tar")
+        .args(["-x", "--numeric-owner", "-C"])
+        .arg(dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
-        .context("failed to spawn zstd")?;
-    let mut tar = Command::new("tar")
-        .args(["-c", "--numeric-owner", "-C", "/"])
-        .args(&paths)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("failed to spawn tar")?;
-    let mut t_out = tar.stdout.take().expect("stdout piped");
-    let mut t_err = tar.stderr.take().expect("stderr piped");
-    let mut z_in = zstd.stdin.take().expect("stdin piped");
+        .context("failed to spawn `tar` (creds extract)")?;
+    let mut t_out = tar_c.stdout.take().expect("stdout piped");
+    let mut x_in = tar_x.stdin.take().expect("stdin piped");
     let pump: Result<(), String> = {
         let mut buf = [0u8; 1 << 16];
         loop {
             match t_out.read(&mut buf) {
                 Ok(0) => break Ok(()),
                 Ok(n) => {
-                    if z_in.write_all(&buf[..n]).is_err() {
-                        break Err("zstd pipe broken (zstd exited?)".to_string());
+                    if x_in.write_all(&buf[..n]).is_err() {
+                        break Err("extract pipe broken (extractor exited?)".to_string());
                     }
                 }
                 Err(e) => break Err(format!("tar read: {e}")),
             }
         }
     };
-    drop(z_in);
+    drop(x_in);
     if let Err(pe) = pump {
-        let _ = std::fs::remove_file(out);
-        bail!("creds pipe failed: {pe}");
+        bail!("creds copy pipe failed: {pe}");
     }
-    let t_res = tar.wait().context("waiting for tar")?;;
-    let t_err_text = stderr_text(&mut t_err);
-    let z_err = stderr_text(zstd.stderr.as_mut().expect("stderr piped"));
-    let z_res = zstd.wait().context("waiting for zstd")?;
+    let mut t_c_err = tar_c.stderr.take().expect("stderr piped");
+    let mut t_x_err = tar_x.stderr.take().expect("stderr piped");
+    let t_res = tar_c.wait().context("waiting for tar (creds)")?;
+    let x_res = tar_x.wait().context("waiting for tar (creds extract)")?;
     if !t_res.success() {
-        let _ = std::fs::remove_file(out);
         bail!(
             "creds tar failed ({}): {}",
             t_res.code().map(|c| c.to_string()).unwrap_or_default(),
-            t_err_text.trim()
+            stderr_text(&mut t_c_err).trim()
         );
     }
-    if !z_res.success() {
-        let _ = std::fs::remove_file(out);
-        bail!("creds zstd failed ({}): {}", z_res.code().map(|c| c.to_string()).unwrap_or_default(), z_err);
+    if !x_res.success() {
+        bail!(
+            "creds extract failed ({}): {}",
+            x_res.code().map(|c| c.to_string()).unwrap_or_default(),
+            stderr_text(&mut t_x_err).trim()
+        );
     }
-    let size = std::fs::metadata(out).map(|m| m.len()).unwrap_or(0);
+
+    let mut size: u64 = 0;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(p) = stack.pop() {
+        for e in std::fs::read_dir(&p).with_context(|| format!("scanning {}", p.display()))? {
+            let e = e.with_context(|| format!("scanning {}", p.display()))?;
+            let ft = e.file_type().with_context(|| format!("scanning {}", p.display()))?;
+            if ft.is_dir() {
+                stack.push(e.path());
+            } else if ft.is_file() {
+                size += e.metadata().with_context(|| format!("stat {}", e.path().display()))?.len();
+            }
+        }
+    }
     if size == 0 {
-        let _ = std::fs::remove_file(out);
-        bail!("creds archive is empty: {} (permission problem in source files?)", out.display());
+        bail!("creds capture is empty (permission problem in source files?)");
     }
     Ok((size, present, missing))
 }

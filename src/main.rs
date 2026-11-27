@@ -249,13 +249,7 @@ fn cmd_plan(profile_ref: Option<&str>) -> Result<()> {
                         .unwrap_or_else(|| "<repo>".into());
                     println!("  {}  ←  {}  [borg → {}::{}]", it.name, it.source.as_str(), repo, m.artifact);
                 }
-                plan::MethodKind::Squashfs => println!("  {}  ←  {}  [squashfs]", it.name, it.source.as_str()),
-                plan::MethodKind::PgDump => println!("  {}  ←  {}  [pg-dump]", it.name, it.source.as_str()),
-                plan::MethodKind::PodmanSave => println!("  {}  ←  {}  [podman-save]", it.name, it.source.as_str()),
-                plan::MethodKind::SystemdState => println!("  {}  ←  {}  [systemd-state]", it.name, it.source.as_str()),
-                plan::MethodKind::Gpt => println!("  {}  ←  {}  [gpt]", it.name, it.source.as_str()),
-                plan::MethodKind::EfiNvram => println!("  {}  ←  {}  [efi-nvram]", it.name, it.source.as_str()),
-                plan::MethodKind::Creds => println!("  {}  ←  {}  [creds]", it.name, it.source.as_str()),
+                plan::MethodKind::Squashfs => println!("  {}/{}  ←  {}  [squashfs]", it.category, it.name, it.source.as_str()),
             }
         }
     }

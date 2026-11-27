@@ -385,12 +385,6 @@ fn render_plan(f: &mut Frame, st: &State, area: ratatui::layout::Rect) {
                         crate::plan::MethodKind::Tar => format!("  →  {}   [tar+zstd]", m.artifact),
                         crate::plan::MethodKind::Borg => format!("  →  <repo>::{}   [borg]", m.artifact),
                         crate::plan::MethodKind::Squashfs => format!("  →  {}   [squashfs]", m.artifact),
-                        crate::plan::MethodKind::PgDump => format!("  →  {}   [pg-dump]", m.artifact),
-                        crate::plan::MethodKind::PodmanSave => format!("  →  {}   [podman-save]", m.artifact),
-                        crate::plan::MethodKind::SystemdState => format!("  →  {}   [systemd-state]", m.artifact),
-                        crate::plan::MethodKind::Gpt => format!("  →  {}   [gpt]", m.artifact),
-                        crate::plan::MethodKind::EfiNvram => format!("  →  {}   [efi-nvram]", m.artifact),
-                        crate::plan::MethodKind::Creds => format!("  →  {}   [creds]", m.artifact),
                     };
                     lines.push(Line::styled(label, Style::default().fg(Color::Green)));
                 }
