@@ -810,7 +810,16 @@ pub fn swap_devices() -> Vec<String> {
 /// and swap onto each partition (all reads are /sys + /proc — no mounts,
 /// no probing).
 pub fn partition_info(disk: &str) -> Result<PartitionInfoDoc> {
-    let base = format!("/sys/block/{disk}");
+    partition_info_at(
+        &std::path::PathBuf::from(format!("/sys/block/{disk}")),
+        disk,
+    )
+}
+
+/// Testable core of [`partition_info`]: same, but with the sysfs base
+/// (`/sys/block/<disk>`) injected.
+pub fn partition_info_at(base: &std::path::Path, disk: &str) -> Result<PartitionInfoDoc> {
+    let base = base.to_string_lossy().into_owned();
     if !Path::new(&base).is_dir() {
         bail!("{base} not found — is '{disk}' a whole disk on this host?");
     }
@@ -827,10 +836,14 @@ pub fn partition_info(disk: &str) -> Result<PartitionInfoDoc> {
     if let Ok(rd) = std::fs::read_dir(&base) {
         for e in rd.flatten() {
             let n = e.file_name().to_string_lossy().into_owned();
-            let is_nvme_part = n.starts_with('p') && n[1..].chars().all(|c| c.is_ascii_digit());
-            let is_legacy_part = !n.starts_with('p') && !n.is_empty() && n.chars().all(|c| c.is_ascii_digit());
-            if is_nvme_part || is_legacy_part {
-                parts.push((n[1..].parse().unwrap_or(0), n));
+            // /sys/block/<disk>/ entries are the FULL device names:
+            // nvme0n1p1… for NVMe, sda1… for legacy.
+            let Some(suffix) = n.strip_prefix(disk) else {
+                continue;
+            };
+            let digits = suffix.strip_prefix('p').unwrap_or(suffix);
+            if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) {
+                parts.push((digits.parse().unwrap_or(0), n));
             }
         }
     }
@@ -843,7 +856,7 @@ pub fn partition_info(disk: &str) -> Result<PartitionInfoDoc> {
             .ok()
             .and_then(|t| t.file_name().map(|f| f.to_string_lossy().into_owned()))
             .unwrap_or_default();
-        let devname = format!("{disk}{name}");
+        let devname = name.clone();
         let role = if fstype.is_empty() && swaps.iter().any(|s| crate::detect::disk_of(s) == devname || s == &devname || s == &format!("/dev/{devname}")) {
             "swap".to_string()
         } else if let Some(mp) = mounts.get(&devname) {
@@ -1261,5 +1274,45 @@ mod tests {
         assert!(CREDS_BASELINE.contains(&"etc/shadow"));
         assert!(CREDS_BASELINE.contains(&"etc/sudoers.d"));
         assert!(CREDS_BASELINE.contains(&"etc/machine-id"));
+    }
+
+    /// Regression: /sys/block/<nvme>/ entries are FULL names (nvme0n1p1…),
+    /// not bare "p1". The old code matched none of them → `partitions: []`
+    /// → restore couldn't find a root partition on any NVMe host.
+    #[test]
+    fn partition_info_nvme_full_names() {
+        use std::fs;
+        let base = std::env::temp_dir().join(format!("keel-pinfo-nvme-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("nvme0n1");
+        let mk = |part: &str, fstype: &str| {
+            let d = root.join(part);
+            fs::create_dir_all(d.join("fs")).unwrap();
+            let target = base.join(fstype);
+            fs::write(&target, b"").unwrap();
+            let _ = fs::remove_file(d.join("fs/type"));
+            std::os::unix::fs::symlink(&target, d.join("fs/type")).unwrap();
+            fs::write(d.join("start"), b"2048").unwrap();
+            fs::write(d.join("size"), b"1048576").unwrap();
+            fs::write(d.join("uuid"), format!("uuid-{part}")).unwrap();
+        };
+        mk("nvme0n1p1", "vfat");
+        mk("nvme0n1p2", "ext4");
+        mk("nvme0n1p3", "btrfs");
+        fs::write(root.join("size"), b"1953525168").unwrap();
+        fs::create_dir_all(root.join("queue")).unwrap();
+        fs::write(root.join("queue/logical_block_size"), b"512").unwrap();
+
+        let doc = partition_info_at(&base.join("nvme0n1"), "nvme0n1").expect("should parse");
+        let _ = fs::remove_dir_all(&base);
+
+        assert_eq!(doc.partitions.len(), 3, "all three NVMe partitions must be found: {:?}", doc.partitions);
+        assert_eq!(doc.partitions[0].num, 1);
+        assert_eq!(doc.partitions[2].num, 3);
+        assert_eq!(doc.partitions[0].fstype, "vfat");
+        assert_eq!(doc.partitions[2].fstype, "btrfs");
+        assert_eq!(doc.partitions[0].start, 2048);
+        assert_eq!(doc.partitions[0].size, 1048576);
+        assert_eq!(doc.sector_size, Some(512));
     }
 }
