@@ -1586,7 +1586,9 @@ fn seal_artifacts(day: &Path, entries: &[crate::manifest::MethodEntry], ev: &Eve
         if !p.is_file() {
             continue; // e.g. borg archive inside the repo — nothing local to seal
         }
-        let mode = if e.engine == "creds" { 0o600 } else { 0o644 };
+        // Backups are private by default: /etc tars carry private keys
+        // (trusted-key.key), rootfs streams carry everything. 0600 for all.
+        let mode = 0o600;
         let mut steps: Vec<Vec<String>> = vec![
             vec!["chmod".into(), format!("{mode:o}"), p.to_string_lossy().into_owned()],
         ];
@@ -1712,7 +1714,7 @@ mod seal_tests {
     }
 
     #[test]
-    fn seal_locks_creds_to_600_and_others_to_644() {
+    fn seal_locks_all_artifacts_to_600() {
         let day = std::env::temp_dir().join(format!("keel-seal-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&day);
         std::fs::create_dir_all(day.join("extra")).unwrap();
@@ -1734,7 +1736,7 @@ mod seal_tests {
         seal_artifacts(&day, &entries, &ev);
 
         assert_eq!(mode_of(&creds_f), "600", "creds artifact must be locked to 0600");
-        assert_eq!(mode_of(&boot_f), "644", "other artifacts stay 0644");
+        assert_eq!(mode_of(&boot_f), "600", "all artifacts are private by default");
         let _ = std::fs::remove_dir_all(&day);
     }
 }
