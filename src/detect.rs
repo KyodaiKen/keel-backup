@@ -7,6 +7,8 @@
 
 use std::path::Path;
 
+use anyhow::{Context, Result};
+
 /// One backup capability as seen by the current system.
 #[derive(Debug, Clone)]
 pub struct Capability {
@@ -445,6 +447,169 @@ pub fn find_nested_subvolumes(roots: &[&str]) -> Vec<String> {
         .collect()
 }
 
+/// Resolve the stable, filesystem-agnostic identity of the filesystem holding
+/// `path` (or the mount containing it).
+///
+/// Root-free: `findmnt` (source/fstype/uuid), `btrfs filesystem show`/`df`
+/// (via the mountpoint) for btrfs member + RAID topology, and sysfs for member
+/// serials. `findmnt` reports essentially every Linux/BSD filesystem, so this
+/// is portable across ext4, xfs, btrfs, f2fs, zfs, ufs, …
+pub fn fs_identity(path: &Path) -> Result<crate::manifest::FsIdentity> {
+    use crate::manifest::{FsIdentity, FsMember};
+
+    // 1) findmnt: SOURCE FSTYPE UUID OPTIONS
+    let out = std::process::Command::new("findmnt")
+        .args(["-n", "-o", "SOURCE,FSTYPE,UUID,OPTIONS"])
+        .arg(path)
+        .output()
+        .context("spawning findmnt")?;
+    if !out.status.success() {
+        anyhow::bail!(
+            "findmnt failed for {}: {}",
+            path.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    let line = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let (source, fstype, uuid, options) = parse_findmnt(&line)
+        .with_context(|| format!("unparseable findmnt output for {path:?}: {line:?}"))?;
+    let device = strip_subvol(&source);
+    let mut label = label_from_options(&options);
+
+    // Non-btrfs: single device, no array topology.
+    if fstype != "btrfs" {
+        return Ok(FsIdentity {
+            fstype,
+            uuid,
+            label,
+            members: vec![FsMember { device: device.clone(), serial: member_serial(&device) }],
+            data_raid: None,
+            meta_raid: None,
+        });
+    }
+
+    // btrfs: enumerate members + RAID topology + (possibly) the label.
+    let p = path.to_string_lossy().to_string();
+    let show = stdout_of("btrfs", &["filesystem", "show", &p]);
+    let df = stdout_of("btrfs", &["filesystem", "df", &p]);
+    let mut members = btrfs_members_from_show(&show);
+    if members.is_empty() {
+        members.push(device.clone());
+    }
+    let (data_raid, meta_raid) = btrfs_raid_from_df(&df);
+    label = label.or_else(|| btrfs_label_from_show(&show).filter(|s| !s.is_empty()));
+    let members = members
+        .into_iter()
+        .map(|d| FsMember { device: d.clone(), serial: member_serial(&d) })
+        .collect();
+    Ok(FsIdentity { fstype, uuid, label, members, data_raid, meta_raid })
+}
+
+/// Parse one `findmnt -n -o SOURCE,FSTYPE,UUID,OPTIONS` line.
+fn parse_findmnt(line: &str) -> Option<(String, String, String, String)> {
+    let mut it = line.split_whitespace();
+    let source = it.next()?.to_string();
+    let fstype = it.next()?.to_string();
+    let uuid = it.next()?.to_string();
+    let options = it.collect::<Vec<_>>().join(" ");
+    Some((source, fstype, uuid, options))
+}
+
+/// Strip a btrfs subvolume suffix: `/dev/nvme1n1p3[/root]` → `/dev/nvme1n1p3`.
+fn strip_subvol(source: &str) -> String {
+    source.split('[').next().unwrap_or(source).to_string()
+}
+
+/// Extract `label=…` from a findmnt OPTIONS string, if present.
+fn label_from_options(options: &str) -> Option<String> {
+    options
+        .split(',')
+        .find_map(|kv| kv.strip_prefix("label=").map(|l| l.to_string()))
+}
+
+/// Parse `btrfs filesystem show` output into member device paths.
+///
+/// Member lines look like `devid    1 size 0 used 0 path /dev/nvme0n1 MISSING`
+/// — `path` is a mid-line token, so scan for it and take the following token.
+fn btrfs_members_from_show(out: &str) -> Vec<String> {
+    out.lines()
+        .filter_map(|l| {
+            let mut it = l.split_whitespace();
+            let mut dev = None;
+            while let Some(tok) = it.next() {
+                if tok == "path" {
+                    dev = it.next();
+                    break;
+                }
+            }
+            dev.filter(|d| d.starts_with("/dev/")).map(|d| d.to_string())
+        })
+        .collect()
+}
+
+/// Parse `btrfs filesystem df` output into (data_raid, meta_raid).
+fn btrfs_raid_from_df(out: &str) -> (Option<String>, Option<String>) {
+    let mut data = None;
+    let mut meta = None;
+    for l in out.lines() {
+        let t = l.trim();
+        if let Some(rest) = t.strip_prefix("Data,") {
+            data = Some(raid_token(rest));
+        } else if let Some(rest) = t.strip_prefix("Metadata,") {
+            meta = Some(raid_token(rest));
+        }
+    }
+    (data, meta)
+}
+
+/// ` RAID0:` → `raid0`, ` single:` → `single`.
+fn raid_token(rest: &str) -> String {
+    rest.trim()
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_lowercase()
+}
+
+/// Parse the `Label: '…'` value from `btrfs filesystem show` output.
+fn btrfs_label_from_show(out: &str) -> Option<String> {
+    for l in out.lines() {
+        let t = l.trim();
+        if let Some(rest) = t.strip_prefix("Label:") {
+            let rest = rest.trim();
+            if let Some(start) = rest.find('\'') {
+                let after = &rest[start + 1..];
+                if let Some(end) = after.find('\'') {
+                    return Some(after[..end].to_string());
+                }
+            }
+            return rest.split_whitespace().next().map(|s| s.to_string());
+        }
+    }
+    None
+}
+
+/// Vendor serial of a block device via sysfs (world-readable).
+fn member_serial(device: &str) -> Option<String> {
+    let name = device.strip_prefix("/dev/")?;
+    let p = format!("/sys/block/{name}/device/serial");
+    std::fs::read_to_string(&p)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// stdout of a command as a String (empty on error) — for best-effort
+/// topology probing.
+fn stdout_of(prog: &str, args: &[&str]) -> String {
+    std::process::Command::new(prog)
+        .args(args)
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -495,5 +660,121 @@ mod tests {
         assert_eq!(strip_partition_suffix("mmcblk0p1"), "mmcblk0");
         assert_eq!(strip_partition_suffix("dm-0"), "dm-0");
         assert_eq!(strip_partition_suffix("loop1"), "loop");
+    }
+
+    // ---- FsIdentity: pure parsers ---------------------------------------
+
+    #[test]
+    fn parse_findmnt_btrfs_subvol() {
+        let line = "/dev/nvme1n1p3[/root] btrfs c9128c9a-51e9-42fd-aaaa-7874cff6d0f3 rw,relatime,seclabel,subvol=/root";
+        let (source, fstype, uuid, options) = parse_findmnt(line).expect("parse");
+        assert_eq!(source, "/dev/nvme1n1p3[/root]");
+        assert_eq!(fstype, "btrfs");
+        assert_eq!(uuid, "c9128c9a-51e9-42fd-aaaa-7874cff6d0f3");
+        assert!(options.contains("subvol=/root"));
+        assert_eq!(strip_subvol(&source), "/dev/nvme1n1p3");
+    }
+
+    #[test]
+    fn parse_findmnt_ext4_plain() {
+        let line = "/dev/nvme1n1p2 ext4 ea2c1065-a1bd-4d01-a5e9-da0b9f74e9ce rw,relatime,seclabel";
+        let (source, fstype, uuid, _options) = parse_findmnt(line).expect("parse");
+        assert_eq!(source, "/dev/nvme1n1p2");
+        assert_eq!(fstype, "ext4");
+        assert_eq!(uuid, "ea2c1065-a1bd-4d01-a5e9-da0b9f74e9ce");
+        assert_eq!(strip_subvol(&source), "/dev/nvme1n1p2");
+    }
+
+    #[test]
+    fn parse_findmnt_short_line_is_none() {
+        assert_eq!(parse_findmnt("only-two"), None);
+    }
+
+    #[test]
+    fn label_from_options_found_and_absent() {
+        assert_eq!(label_from_options("rw,label=data,seclabel"), Some("data".into()));
+        assert_eq!(label_from_options("rw,relatime,seclabel"), None);
+    }
+
+    #[test]
+    fn btrfs_members_from_show_two_devices() {
+        let out = "Label: 'Data'  uuid: 4e9169ee-0de2-4cb8-bab9-a1b109ea26cc\n\
+                   \tTotal devices 2 FS bytes used 106.98GiB\n\
+                   \tdevid    1 size 0 used 0 path /dev/nvme0n1 MISSING\n\
+                   \tdevid    2 size 0 used 0 path /dev/nvme2n1 MISSING\n";
+        assert_eq!(btrfs_members_from_show(out), vec!["/dev/nvme0n1", "/dev/nvme2n1"]);
+    }
+
+    #[test]
+    fn btrfs_members_from_show_single_device() {
+        let out = "Label: ''  uuid: c9128c9a-51e9-42fd-aaaa-7874cff6d0f3\n\
+                   \tTotal devices 1\n\
+                   \tdevid    1 size 931G used 215G path /dev/nvme1n1p3\n";
+        assert_eq!(btrfs_members_from_show(out), vec!["/dev/nvme1n1p3"]);
+    }
+
+    #[test]
+    fn btrfs_raid_from_df_raid0() {
+        let out = "Data, RAID0: total=112.00GiB, used=106.79GiB\n\
+                   System, RAID1: total=32.00MiB, used=16.00KiB\n\
+                   Metadata, RAID1: total=1.00GiB, used=192.95MiB\n";
+        let (data, meta) = btrfs_raid_from_df(out);
+        assert_eq!(data, Some("raid0".into()));
+        assert_eq!(meta, Some("raid1".into()));
+    }
+
+    #[test]
+    fn btrfs_raid_from_df_single_dup() {
+        let out = "Data, single: total=215.00GiB, used=208.43GiB\n\
+                   System, DUP: total=32.00MiB, used=48.00KiB\n\
+                   Metadata, DUP: total=2.00GiB, used=1.48GiB\n";
+        let (data, meta) = btrfs_raid_from_df(out);
+        assert_eq!(data, Some("single".into()));
+        assert_eq!(meta, Some("dup".into()));
+    }
+
+    #[test]
+    fn btrfs_label_from_show_quoted_and_empty() {
+        assert_eq!(btrfs_label_from_show("Label: 'Data'  uuid: x\n"), Some("Data".into()));
+        assert_eq!(btrfs_label_from_show("Label: ''  uuid: x\n"), Some("".into()));
+        assert_eq!(btrfs_label_from_show("uuid: x\n"), None);
+    }
+
+    // ---- FsIdentity: live host (this box: btrfs /, ext4 /boot, RAID0 /mnt/data) ----
+
+    #[test]
+    fn fs_identity_live_root_btrfs_single() {
+        let id = fs_identity(Path::new("/")).expect("fs_identity(/)");
+        assert_eq!(id.fstype, "btrfs");
+        assert!(!id.uuid.is_empty());
+        assert_eq!(id.members.len(), 1, "single-device btrfs has one member");
+        assert!(id.data_raid.is_some(), "btrfs carries a data raid level");
+    }
+
+    #[test]
+    fn fs_identity_live_data_array_raid0() {
+        if !Path::new("/mnt/data").is_dir() {
+            eprintln!("skipping: /mnt/data not mounted");
+            return;
+        }
+        let id = fs_identity(Path::new("/mnt/data")).expect("fs_identity(/mnt/data)");
+        assert_eq!(id.fstype, "btrfs");
+        assert_eq!(id.members.len(), 2, "two-member array");
+        assert_eq!(id.data_raid.as_deref(), Some("raid0"));
+        assert!(id.members[0].serial.is_some(), "member serial captured");
+    }
+
+    #[test]
+    fn fs_identity_live_boot_ext4() {
+        if !Path::new("/boot").is_dir() {
+            eprintln!("skipping: /boot not present");
+            return;
+        }
+        let id = fs_identity(Path::new("/boot")).expect("fs_identity(/boot)");
+        assert_eq!(id.fstype, "ext4");
+        assert!(!id.uuid.is_empty());
+        assert_eq!(id.members.len(), 1);
+        assert!(id.data_raid.is_none(), "non-btrfs has no raid level");
+        assert!(id.meta_raid.is_none());
     }
 }

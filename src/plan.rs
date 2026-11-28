@@ -665,6 +665,16 @@ pub fn run(plan: &Plan, profile: &Profile, ev: &EventArc, dry_run: bool) -> Resu
         let mut m_entries: Vec<crate::manifest::MethodEntry> = Vec::new();
         let mut guard = SnapGuard::new();
 
+        // Stable filesystem identity (UUID + members + btrfs topology) for tree
+        // sources — the key restore tooling uses to map this source onto a
+        // user-chosen target disk (including a blank one). Best-effort: a
+        // resolution failure never blocks the backup, it just leaves `fs` None.
+        let fs = match &it.spec {
+            SourceSpec::Tree { .. } =>
+                crate::detect::fs_identity(std::path::Path::new(&it.source)).ok(),
+            _ => None,
+        };
+
         // ---- phase 1: capture (once, shared by all methods) -----------------
         // Tree source: the CoW snapshot of the subvolume is the capture; all
         // methods read from it (btrfs-send requires it).
@@ -1002,6 +1012,7 @@ pub fn run(plan: &Plan, profile: &Profile, ev: &EventArc, dry_run: bool) -> Resu
                     source: it.source.clone(),
                     category: it.category.clone(),
                     kind: spec_kind(&it.spec).into(),
+                    fs: fs.clone(),
                     methods: m_entries,
                 });
                 continue;
@@ -1426,6 +1437,7 @@ pub fn run(plan: &Plan, profile: &Profile, ev: &EventArc, dry_run: bool) -> Resu
             source: it.source.clone(),
             category: it.category.clone(),
             kind: spec_kind(&it.spec).into(),
+            fs: fs.clone(),
             methods: m_entries,
         });
     }

@@ -52,6 +52,46 @@ pub struct MethodEntry {
     pub extra: BTreeMap<String, String>,
 }
 
+/// One member device of a filesystem (a btrfs/zfs array lists all of its
+/// members; a single-disk filesystem lists its one device).
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct FsMember {
+    /// Block device path, e.g. `/dev/nvme0n1`.
+    pub device: String,
+    /// Vendor serial, for provenance (None when unavailable).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub serial: Option<String>,
+}
+
+/// Stable, filesystem-agnostic identity of the filesystem holding a source.
+///
+/// Device *names* (`nvme0n1`) are not stable across reboots; the filesystem
+/// **UUID** is. This is the key restore tooling uses to map a backed-up
+/// source onto a user-chosen target disk — including a blank one (restore from
+/// scratch). It works for any Linux/BSD filesystem `findmnt` reports (ext4,
+/// xfs, btrfs, f2fs, zfs, ufs, …); the btrfs-only fields (`members`,
+/// `data_raid`, `meta_raid`) carry the array topology needed to rebuild a
+/// scratch restore (e.g. a two-disk RAID0).
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct FsIdentity {
+    /// Filesystem type (`btrfs`, `ext4`, `xfs`, …).
+    pub fstype: String,
+    /// Filesystem UUID — the stable identity.
+    pub uuid: String,
+    /// Label, when set and discoverable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// Member devices: all members for a btrfs/zfs array, the single device
+    /// for a single-disk filesystem.
+    pub members: Vec<FsMember>,
+    /// btrfs data RAID level (`raid0`, `raid1`, `single`, `dup`, …).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data_raid: Option<String>,
+    /// btrfs metadata RAID level.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub meta_raid: Option<String>,
+}
+
 /// One backed-up source.
 #[derive(Debug, Clone, Serialize)]
 pub struct SourceEntry {
@@ -66,6 +106,10 @@ pub struct SourceEntry {
     /// btrfs-send / borg / tar / squashfs — and can be any subset of those
     /// for any kind.)
     pub kind: String,
+    /// Stable filesystem identity of the source (UUID + members + btrfs
+    /// topology). None for non-filesystem sources, or when resolution failed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fs: Option<FsIdentity>,
     /// Per-method results, in run order.
     pub methods: Vec<MethodEntry>,
 }
