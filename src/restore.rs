@@ -477,7 +477,6 @@ pub fn generate(day_dir: &Path) -> Result<String> {
         .collect();
 
     let disk_base = info.disk.strip_prefix("/dev/").unwrap_or(&info.disk);
-    let dev = |n: u32| format!("/dev/{}p{}", disk_base, n);
     let disk_dev = format!("/dev/{}", disk_base);
     let size_str = info
         .size_bytes
@@ -575,20 +574,37 @@ fi
         .replace("{size}", &size_str),
     );
 
-    // --- wipe + layout -------------------------------------------------------------
+    // --- size guard + wipe + layout -------------------------------------------------
+    let src_bytes = info.size_bytes.map(|b| b.to_string()).unwrap_or_default();
     s.push_str(
         &r#"
+# the target must fit the captured layout (a smaller disk bricks the copy)
+SRC_BYTES="{src_bytes}"
+if [ -n "$SRC_BYTES" ]; then
+    TGT_BYTES="$(blockdev --getsize64 "$DISK" 2>/dev/null || echo 0)"
+    if [ "$TGT_BYTES" -lt "$SRC_BYTES" ]; then
+        die "target disk is smaller than the captured source (need $SRC_BYTES bytes, have $TGT_BYTES) — the layout will not fit"
+    fi
+fi
+
 # --- WIPE + LAYOUT (original GPT partition GUIDs) ---------------------------------
-say "wiping {disk} and recreating the captured GPT layout"
-wipefs -a "{disk}"
-sfdisk "{disk}" <<'SFDISK_LAYOUT'
+"#
+        .replace("{src_bytes}", &src_bytes),
+    );
+    s.push_str(
+        &r#"
+say "wiping $DISK and recreating the captured GPT layout"
+wipefs -a "$DISK"
+LAYOUT="$(mktemp)"
+sed "s|/dev/KEELTARGET|${DISK}|g" <<'SFDISK_LAYOUT' > "$LAYOUT"
 {layout}
 SFDISK_LAYOUT
-partprobe "{disk}" 2>/dev/null || true
+sfdisk "$DISK" < "$LAYOUT"
+rm -f "$LAYOUT"
+partprobe "$DISK" 2>/dev/null || true
 sleep 2
 "#
-        .replace("{disk}", &disk_dev)
-        .replace("{layout}", &layout),
+        .replace("{layout}", &layout.replace(&disk_dev, "/dev/KEELTARGET")),
     );
 
     // --- filesystems ----------------------------------------------------------------
@@ -643,8 +659,7 @@ mkfs_one() {
             _ => "",
         };
         s.push_str(&format!(
-            "mkfs_one \"/dev/{dev}p{num}\" \"{fs}\" \"{label}\" \"{uuid}\"\n",
-            dev = info.disk,
+            "mkfs_one \"${{DISK}}p{num}\" \"{fs}\" \"{label}\" \"{uuid}\"\n",
             num = p.num,
             fs = fs,
             label = label,
@@ -656,14 +671,14 @@ mkfs_one() {
     let mut mount_extra = String::new();
     if let Some(b) = boot {
         mount_extra.push_str(&format!(
-            "mkdir -p \"$MROOT/boot\"\nmount {dev} \"$MROOT/boot\"\n",
-            dev = dev(b.num)
+            "mkdir -p \"$MROOT/boot\"\nmount \"${{DISK}}p{num}\" \"$MROOT/boot\"\n",
+            num = b.num
         ));
     }
     if let Some(e) = efi {
         mount_extra.push_str(&format!(
-            "mkdir -p \"$MROOT/boot/efi\"\nmount {dev} \"$MROOT/boot/efi\"\n",
-            dev = dev(e.num)
+            "mkdir -p \"$MROOT/boot/efi\"\nmount \"${{DISK}}p{num}\" \"$MROOT/boot/efi\"\n",
+            num = e.num
         ));
     }
 
@@ -686,13 +701,13 @@ mkfs_one() {
         "
 # --- MOUNT + RESTORE OS -------------------------------------------------------------
 MROOT=/mnt/keel-root
-say \"restoring the operating system onto {rootdev} ({engine})\"
+say \"restoring the operating system onto ${{DISK}}p{rootnum} ({engine})\"
 mkdir -p \"$MROOT\"
-mount {rootdev} \"$MROOT\"
+mount \"${{DISK}}p{rootnum}\" \"$MROOT\"
 {mount_os}
 {mount_extra}
 ",
-        rootdev = dev(root.num),
+        rootnum = root.num,
         engine = os_engine,
         mount_os = mount_os,
         mount_extra = mount_extra,
@@ -775,8 +790,7 @@ if mountpoint -q "$MROOT/dev"; then umount "$MROOT/dev"; fi
                 .copied()
                 .unwrap_or(default_efi_part);
             creates.push_str(&format!(
-                "    efibootmgr -c -d {disk} -p {part} -l \"{l}\" --file-dev-path 2>/dev/null \\\n        && echo \"  + boot entry: {l}\" || echo \"  (could not create entry for {l})\"\n",
-                disk = disk_dev,
+                "    efibootmgr -c -d \"$DISK\" -p {part} -l \"{l}\" --file-dev-path 2>/dev/null \\\n        && echo \"  + boot entry: {l}\" || echo \"  (could not create entry for {l})\"\n",
                 part = part,
             ));
         }
@@ -817,7 +831,7 @@ fi
     s.push_str(
         &r#"
 # --- FINISH ----------------------------------------------------------------------------
-partprobe "{disk}" 2>/dev/null || true
+partprobe "$DISK" 2>/dev/null || true
 sync
 umount -R "$MROOT" 2>/dev/null || true
 rm -rf "$MROOT" 2>/dev/null || true
@@ -827,8 +841,7 @@ echo "SELinux relabels on first boot (/.autorelabel) — that boot is slow, wait
 echo "If it does not boot: boot the live image, re-run the restore, and check\n"
 echo "the ESP layout and the restored /boot/grub2/grub.cfg.\n"
 exit 0
-"#
-        .replace("{disk}", &disk_dev),
+"#,
     );
 
     Ok(s)

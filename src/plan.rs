@@ -1543,17 +1543,23 @@ fn write_restore_script(day: &Path, complete: bool, has_gpt: bool, ev: &EventArc
     let rs = day.join("RESTORE.sh");
     let lines = script.lines().count();
     std::fs::write(&rs, &script).map_err(|e| e.to_string())?;
-    sh(&[
-        "chmod".into(),
-        "600".into(),
-        rs.to_string_lossy().into_owned(),
-    ])
-    .map(|_| ())
-    .map_err(|e| format!("sealing RESTORE.sh: {e}"))?;
+    // sealed like every other artifact: 0600 + ownership restored to the
+    // invoking user (a root:root script is useless to the person holding
+    // the USB stick)
+    let owner = sudo_owner();
+    sh(&["chmod".into(), "600".into(), rs.to_string_lossy().into_owned()])
+        .map(|_| ())
+        .map_err(|e| e)?;
+    if let Some((u, g)) = owner {
+        sh(&["chown".into(), format!("{u}:{g}"), rs.to_string_lossy().into_owned()])
+            .map(|_| ())
+            .map_err(|e| e)?;
+    }
     emit(
         ev,
         &RunEvent::Note(format!(
-            "RESTORE.sh generated ({lines} lines) — the offline restore for this day"
+            "RESTORE.sh generated ({lines} lines) — the offline restore for this day (sealed 600{})",
+            if owner.is_some() { " + owner restored" } else { "" }
         )),
     );
     Ok(true)
