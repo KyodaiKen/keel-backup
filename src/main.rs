@@ -17,6 +17,7 @@ mod manifest;
 mod plan;
 mod profile;
 mod restore;
+mod subvol;
 mod tui;
 mod borg;
 
