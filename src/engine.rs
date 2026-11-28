@@ -1354,18 +1354,22 @@ mod tests {
         // Real-host regression: btrfs subvolume mounts report a pseudo
         // devpair (0:38) in mountinfo — device identity must come from the
         // source field, and fstype from findmnt when sysfs fs/ is absent.
-        if !std::path::Path::new("/dev/nvme0n1").exists() {
-            eprintln!("skipping: no /dev/nvme0n1 on this host");
+        //
+        // Target the disk that actually holds `/` (the same auto-detect keel
+        // uses for the gpt source) — NVMe device names are NOT stable across
+        // reboots, so a hardcoded name goes stale (nvme0n1 ↔ nvme1n1 swap,
+        // observed 2026-11-28).
+        let Some(disk) = crate::detect::disk_for_mountpoint("/") else {
+            eprintln!("skipping: could not detect the disk holding /");
             return;
-        }
-        let info = partition_info("nvme0n1").expect("parse real layout");
-        let p3 = info
+        };
+        let info = partition_info(&disk).expect("parse real layout");
+        let root_part = info
             .partitions
             .iter()
-            .find(|p| p.num == 3)
-            .expect("third partition");
-        assert_eq!(p3.fstype, "btrfs", "findmnt fallback must fill fstype");
-        assert_eq!(p3.role, "root", "mountpoints must map nvme0n1p3 → /");
+            .find(|p| p.role == "root")
+            .expect("a partition mounted at / must exist");
+        assert_eq!(root_part.fstype, "btrfs", "findmnt fallback must fill fstype");
     }
 
     #[test]

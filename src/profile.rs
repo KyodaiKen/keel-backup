@@ -104,6 +104,71 @@ fn default_boot_category() -> String {
 /// - `creds` (phase 5): credentials snapshot — shadow/gshadow, sudoers.d,
 ///   machine-id (plus optional `include:` extras) — the identity files a
 ///   fresh install must regain to stay you.
+
+/// Which subvolumes of a btrfs device a btrfs source backs up.
+///
+/// `all` (the default) = every subvolume on the device — safest for a backup
+/// tool, nothing is silently skipped. An explicit list = only the named
+/// subvolumes; names are relative to the device's top-level
+/// (e.g. `home`, `var/lib/machines`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum SubvolumeSelection {
+    /// Every subvolume on the device (default).
+    #[default]
+    All,
+    /// Only the named subvolumes.
+    List(Vec<String>),
+}
+
+impl Serialize for SubvolumeSelection {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::All => s.serialize_str("all"),
+            Self::List(names) => names.serialize(s),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for SubvolumeSelection {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::de::Error as _;
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Form {
+            Value(String),
+            Names(Vec<String>),
+        }
+        match Form::deserialize(d)? {
+            Form::Value(v) if v == "all" => Ok(Self::All),
+            Form::Value(v) => Err(D::Error::custom(format!(
+                "`subvolumes` must be `all` or a list of subvolume names (got {v:?})"
+            ))),
+            Form::Names(names) => {
+                if names.iter().any(|n| n.trim().is_empty()) {
+                    return Err(D::Error::custom(
+                        "`subvolumes` list entries must be non-empty subvolume names",
+                    ));
+                }
+                Ok(Self::List(names))
+            }
+        }
+    }
+}
+
+/// Per-subvolume override for a btrfs source — applies to one subvolume's
+/// stream within the same source (e.g. a heavier zstd level for `home`).
+/// btrfs send is whole-subvolume, so only stream-level settings can be
+/// overridden here; file-level exclusion stays with `excludes` (tar/borg/squashfs).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SubvolumeOverride {
+    /// Subvolume name the override applies to (same name space as `subvolumes` list entries).
+    pub subvolume: String,
+    /// zstd level for this subvolume's stream (1–22); omitted = profile default.
+    #[serde(default)]
+    pub zstd_level: Option<u8>,
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[serde(deny_unknown_fields)]
@@ -136,6 +201,16 @@ pub enum SourceSpec {
         /// excludes do not apply to them.
         #[serde(default)]
         excludes: Vec<String>,
+        /// Which subvolumes of a btrfs device to send (btrfs sources only).
+        /// Omitted or `all` → every subvolume on the device (default —
+        /// nothing silently skipped). A list → only the named subvolumes
+        /// (names relative to the device top-level, e.g. `home`).
+        #[serde(default)]
+        subvolumes: SubvolumeSelection,
+        /// Per-subvolume overrides (e.g. `{subvolume: home, zstd_level: 9}`).
+        /// btrfs sources only.
+        #[serde(default)]
+        per: Vec<SubvolumeOverride>,
     },
     PgDump {
         /// Database name to dump.
@@ -280,6 +355,11 @@ impl<'de> Deserialize<'de> for SourceSpec {
             methods: Option<Vec<String>>,
             #[serde(default)]
             excludes: Option<Vec<String>>,
+            // tree (btrfs granularity)
+            #[serde(default)]
+            subvolumes: Option<SubvolumeSelection>,
+            #[serde(default)]
+            per: Option<Vec<SubvolumeOverride>>,
             // shared
             #[serde(default)]
             category: Option<String>,
@@ -338,12 +418,44 @@ impl<'de> Deserialize<'de> for SourceSpec {
         match kind.as_str() {
             "tree" => {
                 let path = r.path.ok_or_else(|| D::Error::custom("kind: tree needs `path`"))?;
+                let subvolumes = r.subvolumes.unwrap_or_default();
+                let per = r.per.unwrap_or_default();
+                let granular = subvolumes != SubvolumeSelection::All || !per.is_empty();
+                // Granularity fields are btrfs-only. If the source pins a
+                // method list without btrfs they cannot apply — fail now
+                // instead of silently ignoring them.
+                if granular {
+                    if let Some(methods) = &r.methods {
+                        if !methods.iter().any(|m| m == "btrfs") {
+                            return Err(D::Error::custom(
+                                "kind: tree `subvolumes`/`per` are btrfs-only — this source's `methods` list has no `btrfs`",
+                            ));
+                        }
+                    }
+                    for o in &per {
+                        if o.subvolume.trim().is_empty() {
+                            return Err(D::Error::custom(
+                                "per-subvolume override needs a non-empty `subvolume` name",
+                            ));
+                        }
+                        if let Some(level) = o.zstd_level {
+                            if !(1..=22).contains(&level) {
+                                let name = o.subvolume.clone();
+                                return Err(D::Error::custom(format!(
+                                    "per-subvolume zstd_level for {name:?} must be 1–22 (got {level})"
+                                )));
+                            }
+                        }
+                    }
+                }
                 Ok(SourceSpec::Tree {
                     path,
                     category: cat,
                     name: r.name,
                     methods: r.methods,
                     excludes: r.excludes.unwrap_or_default(),
+                    subvolumes,
+                    per,
                 })
             }
             "pg_dump" => {
@@ -663,6 +775,135 @@ retention:
             _ => panic!("legacy `path:` source must parse as a tree"),
         }
         assert_eq!(p.engines.zstd_level, 6);
+    }
+
+    #[test]
+    fn subvolumes_default_is_all() {
+        let yaml = r#"
+name: s
+destination:
+  mount_point: /mnt/x
+sources:
+  - path: /
+    name: rootfs
+"#;
+        let p: Profile = serde_yaml::from_str(yaml).unwrap();
+        match &p.sources[0] {
+            crate::profile::SourceSpec::Tree { subvolumes, per, .. } => {
+                assert_eq!(*subvolumes, SubvolumeSelection::All);
+                assert!(per.is_empty());
+            }
+            _ => panic!("expected tree"),
+        }
+    }
+
+    #[test]
+    fn subvolumes_explicit_list_parses() {
+        let yaml = r#"
+name: s
+destination:
+  mount_point: /mnt/x
+sources:
+  - path: /
+    name: rootfs
+    subvolumes: [root, home, var/lib/machines]
+    per:
+      - subvolume: home
+        zstd_level: 9
+"#;
+        let p: Profile = serde_yaml::from_str(yaml).unwrap();
+        match &p.sources[0] {
+            crate::profile::SourceSpec::Tree { subvolumes, per, .. } => {
+                assert_eq!(
+                    *subvolumes,
+                    SubvolumeSelection::List(vec![
+                        "root".into(),
+                        "home".into(),
+                        "var/lib/machines".into()
+                    ])
+                );
+                assert_eq!(per.len(), 1);
+                assert_eq!(per[0].subvolume, "home");
+                assert_eq!(per[0].zstd_level, Some(9));
+            }
+            _ => panic!("expected tree"),
+        }
+    }
+
+    #[test]
+    fn subvolumes_round_trips_through_yaml() {
+        let yaml = r#"
+name: s
+destination:
+  mount_point: /mnt/x
+sources:
+  - path: /
+    name: rootfs
+    subvolumes: all
+"#;
+        let p: Profile = serde_yaml::from_str(yaml).unwrap();
+        let out = serde_yaml::to_string(&p).unwrap();
+        let p2: Profile = serde_yaml::from_str(&out).unwrap();
+        assert_eq!(p.sources, p2.sources);
+    }
+
+    #[test]
+    fn subvolumes_rejects_unknown_keyword() {
+        let yaml = r#"
+name: s
+destination:
+  mount_point: /mnt/x
+sources:
+  - path: /
+    subvolumes: everything
+"#;
+        let err = serde_yaml::from_str::<Profile>(yaml).unwrap_err().to_string();
+        assert!(err.contains("subvolumes"), "error should name the field: {err}");
+    }
+
+    #[test]
+    fn subvolumes_reject_empty_list_entries() {
+        let yaml = r#"
+name: s
+destination:
+  mount_point: /mnt/x
+sources:
+  - path: /
+    subvolumes: [home, ""]
+"#;
+        let err = serde_yaml::from_str::<Profile>(yaml).unwrap_err().to_string();
+        assert!(err.contains("non-empty"), "{err}");
+    }
+
+    #[test]
+    fn subvolumes_on_non_btrfs_methods_rejected() {
+        let yaml = r#"
+name: s
+destination:
+  mount_point: /mnt/x
+sources:
+  - path: /boot
+    methods: [tar]
+    subvolumes: [home]
+"#;
+        let err = serde_yaml::from_str::<Profile>(yaml).unwrap_err().to_string();
+        assert!(err.contains("btrfs-only"), "{err}");
+    }
+
+    #[test]
+    fn per_override_rejects_bad_zstd_level() {
+        let yaml = r#"
+name: s
+destination:
+  mount_point: /mnt/x
+sources:
+  - path: /
+    per:
+      - subvolume: home
+        zstd_level: 99
+"#;
+        let err = serde_yaml::from_str::<Profile>(yaml).unwrap_err().to_string();
+        assert!(err.contains("1–22"), "{err}");
     }
 
     #[test]
