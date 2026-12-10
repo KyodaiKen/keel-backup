@@ -520,6 +520,30 @@ fn strip_subvol(source: &str) -> String {
     source.split('[').next().unwrap_or(source).to_string()
 }
 
+/// Resolve the block device backing the filesystem that contains `path`
+/// (e.g. `/dev/nvme0n1p3`), stripping any btrfs subvolume suffix.
+///
+/// Used to tell nested subvolumes on the SAME filesystem apart from separate
+/// disks/filesystems that `find -xdev` happens to stat (btrfs gives each
+/// subvolume a distinct st_dev, so st_dev comparison is unreliable here).
+/// Root-free: `findmnt` works unprivileged. Returns `None` when the path
+/// can't be resolved.
+pub fn device_of(path: &str) -> Option<String> {
+    // `--target` resolves to the mount CONTAINING `path` (walking up); the
+    // positional form only matches exact mount targets, which would miss
+    // nested subvolume paths that are not separate mounts (e.g. /swap).
+    let out = std::process::Command::new("findmnt")
+        .args(["-n", "-o", "SOURCE", "--target", path])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let line = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let source = line.split_whitespace().next()?;
+    Some(strip_subvol(source))
+}
+
 /// Extract `label=…` from a findmnt OPTIONS string, if present.
 fn label_from_options(options: &str) -> Option<String> {
     options
@@ -673,6 +697,16 @@ mod tests {
         assert_eq!(uuid, "c9128c9a-51e9-42fd-aaaa-7874cff6d0f3");
         assert!(options.contains("subvol=/root"));
         assert_eq!(strip_subvol(&source), "/dev/nvme1n1p3");
+    }
+
+    #[test]
+    fn strip_subvol_plain_and_nested() {
+        // device_of() relies on this to compare filesystems: the subvolume
+        // suffix must be stripped so two subvolumes of one device compare equal.
+        assert_eq!(strip_subvol("/dev/nvme1n1"), "/dev/nvme1n1");
+        assert_eq!(strip_subvol("/dev/nvme0n1p3[/root]"), "/dev/nvme0n1p3");
+        assert_eq!(strip_subvol("/dev/nvme0n1p3[/home]"), "/dev/nvme0n1p3");
+        assert_eq!(strip_subvol("/dev/mapper/luks-abc[root]"), "/dev/mapper/luks-abc");
     }
 
     #[test]

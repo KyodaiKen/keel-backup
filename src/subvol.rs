@@ -113,12 +113,166 @@ pub fn send_plan(
         .collect()
 }
 
+/// A nested subvolume resolved to everything the engine needs to send it:
+/// its relative name, its absolute on-disk path, the zstd level for its
+/// stream, and the artifact path (relative to the day dir).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SendTargetResolved {
+    /// Name relative to the source root (e.g. `home`, `var/lib/machines`).
+    pub name: String,
+    /// Absolute path of the subvolume on disk (what we snapshot + send).
+    pub abs_path: String,
+    /// zstd level for this subvolume's stream (override, else default).
+    pub zstd_level: u8,
+    /// Artifact path relative to the day dir (e.g. `os/rootfs--home.zst`).
+    pub artifact: String,
+}
+
+/// Convert an absolute subvolume path to a name relative to `root`.
+///
+/// `root` "/" + abs "/home" → `Some("home")`; "/var/lib/machines" →
+/// `Some("var/lib/machines")`. Returns `None` when `abs` *is* `root` (the
+/// root itself is not a nested subvolume) or is not under it.
+pub fn relativize(root: &str, abs: &str) -> Option<String> {
+    let abs_norm = abs.trim_end_matches('/');
+    let root_norm = root.trim_end_matches('/');
+    // The root itself is not a nested subvolume.
+    if abs_norm == root_norm || (root_norm.is_empty() && abs_norm.is_empty()) {
+        return None;
+    }
+    let prefix = if root_norm.is_empty() { "/".to_string() } else { format!("{root_norm}/") };
+    abs_norm.strip_prefix(&prefix).map(|s| s.to_string())
+}
+
+/// Artifact path (relative to the day dir) for one subvolume's stream.
+/// Flat, collision-free against the base `{category}/{name}.zst`: the
+/// subvolume name is appended after a `--` separator, `/` → `_`.
+pub fn subvol_artifact(category: &str, source_name: &str, subvol: &str) -> String {
+    let slug = subvol.replace('/', "_");
+    format!("{category}/{source_name}--{slug}.zst")
+}
+
+/// Resolve discovered absolute subvolume paths into the full send plan:
+/// relativize each against `source`, run [`send_plan`] (selection + ancestor
+/// auto-include + ordering + zstd), and attach each target's absolute path
+/// and artifact name.
+pub fn send_targets_for(
+    source: &str,
+    discovered_abs: &[String],
+    selection: &SubvolumeSelection,
+    per: &[SubvolumeOverride],
+    default_zstd: u8,
+    category: &str,
+    source_name: &str,
+) -> Vec<SendTargetResolved> {
+    // Map each discovered absolute path to its relative name.
+    let mut rel_to_abs: Vec<(String, String)> = Vec::new();
+    for abs in discovered_abs {
+        if let Some(rel) = relativize(source, abs) {
+            rel_to_abs.push((rel, abs.clone()));
+        }
+    }
+    let discovered_relatives: Vec<String> =
+        rel_to_abs.iter().map(|(r, _)| r.clone()).collect();
+
+    let plan = send_plan(&discovered_relatives, selection, per, default_zstd);
+    plan.into_iter()
+        .map(|t| {
+            let abs_path = rel_to_abs
+                .iter()
+                .find(|(r, _)| *r == t.name)
+                .map(|(_, a)| a.clone())
+                .unwrap_or_else(|| {
+                    format!("{}/{}", source.trim_end_matches('/'), t.name)
+                });
+            let artifact = subvol_artifact(category, source_name, &t.name);
+            SendTargetResolved {
+                name: t.name,
+                abs_path,
+                zstd_level: t.zstd_level,
+                artifact,
+            }
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn names(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn relativize_strips_root_prefix() {
+        assert_eq!(relativize("/", "/home").as_deref(), Some("home"));
+        assert_eq!(relativize("/", "/var/lib/machines").as_deref(), Some("var/lib/machines"));
+        assert_eq!(relativize("/mnt/data", "/mnt/data/foo").as_deref(), Some("foo"));
+    }
+
+    #[test]
+    fn relativize_rejects_root_and_foreign() {
+        assert_eq!(relativize("/", "/"), None); // the root itself is not nested
+        // A path on a different filesystem (not under the root) is rejected:
+        assert_eq!(relativize("/mnt/data", "/home"), None);
+        assert_eq!(relativize("/mnt/data", "/mnt/data"), None); // the root itself
+    }
+
+    #[test]
+    fn subvol_artifact_is_flat_and_collision_free() {
+        assert_eq!(subvol_artifact("os", "rootfs", "home"), "os/rootfs--home.zst");
+        assert_eq!(
+            subvol_artifact("os", "rootfs", "var/lib/machines"),
+            "os/rootfs--var_lib_machines.zst"
+        );
+    }
+
+    #[test]
+    fn send_targets_for_maps_names_paths_and_zstd() {
+        let discovered = names(&["/home", "/var", "/var/lib", "/var/lib/machines"]);
+        let per = vec![SubvolumeOverride {
+            subvolume: "home".into(),
+            zstd_level: Some(9),
+        }];
+        let targets = send_targets_for(
+            "/", &discovered, &SubvolumeSelection::All, &per, 3, "os", "rootfs",
+        );
+        let got: Vec<(&str, &str, u8, &str)> = targets
+            .iter()
+            .map(|t| (t.name.as_str(), t.abs_path.as_str(), t.zstd_level, t.artifact.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("home", "/home", 9, "os/rootfs--home.zst"),
+                ("var", "/var", 3, "os/rootfs--var.zst"),
+                ("var/lib", "/var/lib", 3, "os/rootfs--var_lib.zst"),
+                (
+                    "var/lib/machines",
+                    "/var/lib/machines",
+                    3,
+                    "os/rootfs--var_lib_machines.zst"
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn send_targets_for_list_respects_selection_and_ancestors() {
+        let discovered = names(&["/home", "/var", "/var/lib", "/var/lib/machines"]);
+        let targets = send_targets_for(
+            "/",
+            &discovered,
+            &SubvolumeSelection::List(names(&["var/lib/machines"])),
+            &[],
+            3,
+            "os",
+            "rootfs",
+        );
+        let got: Vec<&str> = targets.iter().map(|t| t.name.as_str()).collect();
+        // Ancestors auto-included, ancestors-first order.
+        assert_eq!(got, vec!["var", "var/lib", "var/lib/machines"]);
     }
 
     #[test]

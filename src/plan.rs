@@ -1196,6 +1196,157 @@ pub fn run(plan: &Plan, profile: &Profile, ev: &EventArc, dry_run: bool) -> Resu
                             emit(ev, &RunEvent::SourceFail { idx: it.idx, err: format!("{e:#}") });
                         }
                     }
+                    // ---- multi-subvolume: each selected nested subvolume ----
+                    // gets its own send stream (the source's own stream above is
+                    // the base). Order: ancestors first (receive-safe); zstd
+                    // level: per-subvolume override else profile default. A
+                    // failure on one subvolume is recorded and isolated — the
+                    // rest still run.
+                    if let SourceSpec::Tree { subvolumes, per, .. } = &it.spec {
+                        let source_str = it
+                            .tree
+                            .as_ref()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_default();
+                        if !source_str.is_empty() {
+                            // Only subvolumes on the SAME filesystem as the
+                            // source: engine::snapshot anchors snapshots at the
+                            // source's filesystem, and separate disks (e.g. the
+                            // destination) must not be swept into this source.
+                            // btrfs gives each subvolume a distinct st_dev, so
+                            // the filesystem is compared via findmnt's device.
+                            let src_dev = crate::detect::device_of(&source_str);
+                            let discovered: Vec<String> = crate::detect::find_nested_subvolumes(
+                                &[source_str.as_str()],
+                            )
+                            .into_iter()
+                            .filter(|subvol| {
+                                match (
+                                    src_dev.as_deref(),
+                                    crate::detect::device_of(subvol).as_deref(),
+                                ) {
+                                    (Some(a), Some(b)) => a == b,
+                                    _ => true, // unresolvable → best effort, keep
+                                }
+                            })
+                            .collect();
+                            let targets = crate::subvol::send_targets_for(
+                                &source_str,
+                                &discovered,
+                                subvolumes,
+                                per,
+                                profile.engines.zstd_level,
+                                &it.category,
+                                &it.name,
+                            );
+                            for t in &targets {
+                                let sub_snap =
+                                    match engine::snapshot(std::path::Path::new(&t.abs_path)) {
+                                        Ok(s) => {
+                                            guard.add(s.clone());
+                                            s
+                                        }
+                                        Err(e) => {
+                                            any_fail = true;
+                                            m_entries.push(crate::manifest::MethodEntry {
+                                                engine: "btrfs-send".into(),
+                                                ok: false,
+                                                error: Some(format!("{e:#} (subvolume {})", t.name)),
+                                                snapshot: String::new(),
+                                                stream_rel: Some(t.artifact.clone()),
+                                                raw_bytes: None,
+                                                size_bytes: None,
+                                                archive: None,
+                                                repo: None,
+                                                extra: base_extra.clone(),
+                                            });
+                                            emit(ev, &RunEvent::SourceFail {
+                                                idx: it.idx,
+                                                err: format!("subvolume {}: {e:#}", t.name),
+                                            });
+                                            continue;
+                                        }
+                                    };
+                                let out = day.join(&t.artifact);
+                                if let Some(parent) = out.parent() {
+                                    std::fs::create_dir_all(parent)?;
+                                }
+                                emit(
+                                    ev,
+                                    &RunEvent::SourceStart {
+                                        idx: it.idx,
+                                        label: format!("{} (subvolume {})", it.source, t.name),
+                                        engine: "btrfs-send".into(),
+                                        out_rel: t.artifact.clone(),
+                                    },
+                                );
+                                let name = format!("{}--{}", it.name, t.name.replace('/', "_"));
+                                let out_c = out.clone();
+                                let zstd_level = t.zstd_level;
+                                let res = (|| -> anyhow::Result<engine::SentStream> {
+                                    engine::send_stream(&engine::SendStreamConfig {
+                                        name: &name,
+                                        snapshot: &sub_snap,
+                                        out: &out_c,
+                                        zstd_level,
+                                        zstd_threads: profile.engines.zstd_threads,
+                                        on_progress: &|raw, written| {
+                                            emit(ev, &RunEvent::Progress { idx: it.idx, raw, written });
+                                        },
+                                    })
+                                })();
+                                match res {
+                                    Ok(s) => {
+                                        m_entries.push(crate::manifest::MethodEntry {
+                                            engine: "btrfs-send".into(),
+                                            ok: true,
+                                            error: None,
+                                            snapshot: s.snapshot.display().to_string(),
+                                            stream_rel: Some(t.artifact.clone()),
+                                            raw_bytes: Some(s.raw_bytes),
+                                            size_bytes: Some(s.size_bytes),
+                                            archive: None,
+                                            repo: None,
+                                            extra: base_extra.clone(),
+                                        });
+                                        emit(
+                                            ev,
+                                            &RunEvent::SourceOk {
+                                                idx: it.idx,
+                                                engine: "btrfs-send".into(),
+                                                note: format!(
+                                                    "subvolume {}: {} raw → {} compressed ({})",
+                                                    t.name,
+                                                    engine::human(s.raw_bytes),
+                                                    engine::human(s.size_bytes),
+                                                    t.artifact
+                                                ),
+                                            },
+                                        );
+                                    }
+                                    Err(e) => {
+                                        any_fail = true;
+                                        m_entries.push(crate::manifest::MethodEntry {
+                                            engine: "btrfs-send".into(),
+                                            ok: false,
+                                            error: Some(format!("{e:#}")),
+                                            snapshot: sub_snap.display().to_string(),
+                                            stream_rel: Some(t.artifact.clone()),
+                                            raw_bytes: None,
+                                            size_bytes: None,
+                                            archive: None,
+                                            repo: None,
+                                            extra: base_extra.clone(),
+                                        });
+                                        emit(ev, &RunEvent::SourceFail {
+                                            idx: it.idx,
+                                            err: format!("subvolume {}: {e:#}", t.name),
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
                 MethodKind::Tar => {
                     let out = day.join(&m.artifact);
