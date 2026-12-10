@@ -120,7 +120,14 @@ pub struct SentStream {
 /// `t`. Returns the snapshot path. Caller owns cleanup via [`SnapGuard`].
 pub fn snapshot(source: &Path) -> Result<PathBuf> {
     let name = name_for(source);
-    let snap = PathBuf::from(format!("/.keel-{name}-{}", ts_utc()));
+    // The snapshot MUST live on the same btrfs filesystem as the source —
+    // the kernel rejects cross-device snapshots with EXDEV. Sibling of the
+    // source keeps that invariant for any mount point: `/home` →
+    // `/.keel-home-…` (unchanged), `/mnt/data/x` → `/mnt/data/.keel-x-…`.
+    // (detect.rs already excludes `.keel-*` names from subvolume discovery,
+    // and SnapGuard deletes them on drop — so a sibling never pollutes a
+    // later run.)
+    let snap = snapshot_dest(source, &name, &ts_utc());
     let so = Command::new("btrfs")
         .args(["subvolume", "snapshot", "-r"])
         .arg(source)
@@ -132,6 +139,19 @@ pub fn snapshot(source: &Path) -> Result<PathBuf> {
         bail!("snapshot of {} failed: {}", source.display(), err.trim());
     }
     Ok(snap)
+}
+
+/// Where a send snapshot for `source` lands: a sibling in the source's own
+/// parent directory. The kernel rejects cross-device snapshots (EXDEV), so
+/// the destination MUST share the source's filesystem — a sibling always
+/// does. `/home` → `/.keel-home-…`; `/mnt/data/x` → `/mnt/data/.keel-x-…`;
+/// `/` (no usable parent) → `/.keel-…` at the root, as before.
+fn snapshot_dest(source: &Path, name: &str, ts: &str) -> PathBuf {
+    let parent = source
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("/"));
+    parent.join(format!(".keel-{name}-{ts}"))
 }
 
 pub struct SendStreamConfig<'a> {
@@ -1429,5 +1449,28 @@ mod tests {
         assert_eq!(doc.partitions[0].start, 2048);
         assert_eq!(doc.partitions[0].size, 1048576);
         assert_eq!(doc.sector_size, Some(512));
+    }
+
+    #[test]
+    fn snapshot_dest_is_sibling_on_source_filesystem() {
+        // Regression: snapshots were hardcoded at `/.keel-*` on the ROOT fs.
+        // A source on another btrfs filesystem (e.g. /mnt/data on a separate
+        // disk) then failed with EXDEV "Invalid cross-device link" — btrfs
+        // requires snapshot destination and source on the SAME filesystem.
+        // Sibling placement keeps that invariant for any mount point.
+        use std::path::{Path, PathBuf};
+        let d = snapshot_dest(Path::new("/mnt/data/keel-smoke/src"), "src", "TS");
+        assert_eq!(d, PathBuf::from("/mnt/data/keel-smoke/.keel-src-TS"));
+        // Root-fs sources keep the historical location.
+        let d = snapshot_dest(Path::new("/home"), "home", "TS");
+        assert_eq!(d, PathBuf::from("/.keel-home-TS"));
+        // Nested subvolume: parent sits inside the source — still same fs,
+        // and the send loop snapshots each target just before its own send
+        // (ancestors first), so it never pollutes the parent's stream.
+        let d = snapshot_dest(Path::new("/mnt/data/x/nested"), "nested", "TS");
+        assert_eq!(d, PathBuf::from("/mnt/data/x/.keel-nested-TS"));
+        // `/` has no usable parent → fall back to root, as before.
+        let d = snapshot_dest(Path::new("/"), "root", "TS");
+        assert_eq!(d, PathBuf::from("/.keel-root-TS"));
     }
 }
