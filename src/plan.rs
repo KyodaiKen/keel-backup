@@ -1763,6 +1763,25 @@ fn expand_home(p: &Path) -> PathBuf {
     p.to_path_buf()
 }
 
+/// Decide a `kind: path` destination candidate. An existing directory is
+/// used as-is; a missing one is created (keel runs under `sudo`, and a path
+/// candidate points at a directory the user already chose — creating it is
+/// the friendly reading, not a surprise). `Ok(())` = usable; `Err(msg)` =
+/// caller falls through to the next candidate.
+fn path_candidate(path: &Path, ev: &EventArc) -> Result<(), String> {
+    if path.is_dir() {
+        emit(ev, &RunEvent::Destination(format!("using pre-mounted path {}", path.display())));
+        return Ok(());
+    }
+    match std::fs::create_dir_all(path) {
+        Ok(()) => {
+            emit(ev, &RunEvent::Destination(format!("created path {}", path.display())));
+            Ok(())
+        }
+        Err(e) => Err(format!("path {} not usable: {e}", path.display())),
+    }
+}
+
 /// Mount the first candidate that works. Returns `Some(())` when keel
 /// mounted something (and must unmount it later), `None` when we used an
 /// already-mounted `path` candidate (or no candidates at all).
@@ -1775,12 +1794,15 @@ fn mount_destination(dest: &Destination, ev: &EventArc) -> Result<Option<()>> {
     for c in &dest.candidates {
         let spec_desc: Option<(String, String)> = match c {
             DestinationCandidate::Path { path } => {
-                if path.is_dir() {
-                    emit(ev, &RunEvent::Destination(format!("using pre-mounted path {}", path.display())));
-                    return Ok(None);
+                match path_candidate(path, ev) {
+                    // Usable: nothing was mounted, nothing to unmount later.
+                    Ok(()) => return Ok(None),
+                    // Not usable: fall through to the next candidate.
+                    Err(msg) => {
+                        last_err = msg;
+                        None
+                    }
                 }
-                last_err = format!("path {} not found", path.display());
-                None
             }
             DestinationCandidate::Uuid { uuid } => Some((format!("UUID={uuid}"), format!("uuid {uuid}"))),
             DestinationCandidate::Label { label } => Some((format!("LABEL={label}"), format!("label {label}"))),
@@ -2009,6 +2031,28 @@ mod seal_tests {
             .output()
             .unwrap();
         String::from_utf8(out.stdout).unwrap().trim().to_string()
+    }
+
+    #[test]
+    fn path_candidate_creates_missing_destination() {
+        // Regression (smoke 2026-12-10): a `kind: path` destination that did
+        // not exist yet was a hard failure ("path … not found"); keel now
+        // creates it — the user already chose the directory, and keel runs
+        // under sudo anyway.
+        let ev: EventArc = Arc::new(Mutex::new(|_: &RunEvent| {}));
+        let base = std::env::temp_dir().join(format!("keel-pathcand-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        // missing → created
+        let missing = base.join("keel-test");
+        assert!(path_candidate(&missing, &ev).is_ok());
+        assert!(missing.is_dir());
+        // nested-missing → created with parents
+        let nested = base.join("a/b/c");
+        assert!(path_candidate(&nested, &ev).is_ok());
+        assert!(nested.is_dir());
+        // existing → still ok (idempotent)
+        assert!(path_candidate(&missing, &ev).is_ok());
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
