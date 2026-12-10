@@ -520,6 +520,14 @@ fn strip_subvol(source: &str) -> String {
     source.split('[').next().unwrap_or(source).to_string()
 }
 
+/// True when running inside a container: podman/docker drop this marker file.
+/// Live host-topology tests use it to skip gracefully in containers, where
+/// findmnt/mountinfo show the container's overlay instead of the host's real
+/// filesystems (the tests assert the host's btrfs/ext4/RAID layout).
+pub fn running_in_container() -> bool {
+    std::path::Path::new("/run/.containerenv").exists()
+}
+
 /// Resolve the block device backing the filesystem that contains `path`
 /// (e.g. `/dev/nvme0n1p3`), stripping any btrfs subvolume suffix.
 ///
@@ -778,6 +786,10 @@ mod tests {
 
     #[test]
     fn fs_identity_live_root_btrfs_single() {
+        if running_in_container() {
+            eprintln!("skipping: live host test (inside a container)");
+            return;
+        }
         let id = fs_identity(Path::new("/")).expect("fs_identity(/)");
         assert_eq!(id.fstype, "btrfs");
         assert!(!id.uuid.is_empty());
@@ -787,6 +799,10 @@ mod tests {
 
     #[test]
     fn fs_identity_live_data_array_raid0() {
+        if running_in_container() {
+            eprintln!("skipping: live host test (inside a container)");
+            return;
+        }
         if !Path::new("/mnt/data").is_dir() {
             eprintln!("skipping: /mnt/data not mounted");
             return;
@@ -800,6 +816,10 @@ mod tests {
 
     #[test]
     fn fs_identity_live_boot_ext4() {
+        if running_in_container() {
+            eprintln!("skipping: live host test (inside a container)");
+            return;
+        }
         if !Path::new("/boot").is_dir() {
             eprintln!("skipping: /boot not present");
             return;

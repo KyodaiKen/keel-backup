@@ -1355,6 +1355,10 @@ mod tests {
         // devpair (0:38) in mountinfo — device identity must come from the
         // source field, and fstype from findmnt when sysfs fs/ is absent.
         //
+        if crate::detect::running_in_container() {
+            eprintln!("skipping: live host test (inside a container)");
+            return;
+        }
         // Target the disk that actually holds `/` (the same auto-detect keel
         // uses for the gpt source) — NVMe device names are NOT stable across
         // reboots, so a hardcoded name goes stale (nvme0n1 ↔ nvme1n1 swap,
