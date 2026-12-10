@@ -18,6 +18,7 @@ mod plan;
 mod profile;
 mod restore;
 mod subvol;
+mod progress;
 mod tui;
 mod borg;
 
