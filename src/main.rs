@@ -19,6 +19,7 @@ mod profile;
 mod restore;
 mod subvol;
 mod progress;
+mod estimate;
 mod tui;
 mod borg;
 
