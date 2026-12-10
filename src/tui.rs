@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::io::{self, Stdout};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind};
@@ -27,6 +27,7 @@ use crate::detect::{self, Capability};
 use crate::engine::human;
 use crate::plan::{self, EventArc, Plan, RunEvent};
 use crate::profile;
+use crate::progress;
 
 const TABS: [&str; 4] = [" capabilities ", " plan ", " profile ", " log "];
 
@@ -48,6 +49,9 @@ struct State {
     // run
     events: Vec<Line<'static>>,
     bars: BTreeMap<usize, (u64, u64)>,
+    // per-source finite total estimate (preflight) + start instant (ETA base)
+    totals: BTreeMap<usize, u64>,
+    starts: BTreeMap<usize, Instant>,
     running: bool,
     run_done: Option<bool>,
     confirm_start: bool,
@@ -72,6 +76,8 @@ impl State {
             profile_scroll: 0,
             events: Vec::new(),
             bars: BTreeMap::new(),
+            totals: BTreeMap::new(),
+            starts: BTreeMap::new(),
             running: false,
             run_done: None,
             confirm_start: false,
@@ -135,19 +141,29 @@ fn apply_event(st: &mut State, e: &RunEvent) {
                 Style::default().fg(Color::Cyan),
             )),
         RunEvent::SourceStart { idx, label, engine, out_rel } => {
-            st.bars.insert(*idx, (0, 0));
+            // Multi-stream sources share one bar: don't reset the cumulative
+            // bytes when the next stream starts; the start instant spans all
+            // streams of the source (ETA rate base).
+            st.bars.entry(*idx).or_insert((0, 0));
+            st.starts.entry(*idx).or_insert_with(Instant::now);
             st.events.push(Line::styled(
                 format!("   ▶ {label}  →  {out_rel}   [{engine}]"),
                 Style::default().fg(Color::Yellow),
             ));
+        }
+        RunEvent::SourceTotal { idx, total } => {
+            if let Some(t) = total {
+                st.totals.insert(*idx, *t);
+            }
         }
         RunEvent::Progress { idx, raw, written } => {
             if let Some(v) = st.bars.get_mut(idx) {
                 *v = (*raw, *written);
             }
         }
-        RunEvent::SourceOk { idx, engine, note } => {
-            st.bars.remove(idx);
+        // Per-stream completion line; the live bar stays until SourceDone
+        // (multi-subvolume sources emit this once per stream).
+        RunEvent::SourceOk { engine, note, .. } => {
             st.events.push(Line::styled(
                 format!("   ✔ done [{engine}]: {note}"),
                 Style::default().fg(Color::Green),
@@ -155,7 +171,14 @@ fn apply_event(st: &mut State, e: &RunEvent) {
         }
         RunEvent::SourceFail { idx, err } => {
             st.bars.remove(idx);
+            st.totals.remove(idx);
+            st.starts.remove(idx);
             st.events.push(Line::styled(format!("   ✘ failed: {err}"), Style::default().fg(Color::Red)));
+        }
+        RunEvent::SourceDone { idx } => {
+            st.bars.remove(idx);
+            st.totals.remove(idx);
+            st.starts.remove(idx);
         }
         RunEvent::Manifest(s) => st
             .events
@@ -445,16 +468,25 @@ fn render_log(f: &mut Frame, st: &State, area: ratatui::layout::Rect) {
         ));
     }
     lines.extend(st.events.iter().cloned());
-    // live bars for sources still streaming
+    // live bars for sources still streaming — finite pct/ETA once the
+    // preflight estimate is known, count-up otherwise
     for (idx, (raw, written)) in &st.bars {
-        lines.push(Line::styled(
-            format!(
-                "   … source #{idx}: {} raw → {} compressed (streaming…)",
-                human(*raw),
-                human(*written)
-            ),
-            Style::default().fg(Color::Green),
-        ));
+        let mut text = format!(
+            "   … source #{idx}: {} raw → {} compressed",
+            human(*raw),
+            human(*written)
+        );
+        if let Some(start) = st.starts.get(idx) {
+            let snap = progress::snapshot(*raw, st.totals.get(idx).copied(), *start);
+            if let Some(p) = snap.pct {
+                text.push_str(&format!(" · {p:.0}%"));
+            }
+            if let Some(e) = snap.eta {
+                text.push_str(&format!(" · ETA {}", progress::fmt_duration(e)));
+            }
+        }
+        text.push_str(" (streaming…)");
+        lines.push(Line::styled(text, Style::default().fg(Color::Green)));
     }
     if st.confirm_start {
         lines.push(Line::from(Span::raw("   ")));

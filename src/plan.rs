@@ -35,11 +35,21 @@ pub enum RunEvent {
         out_rel: String,
     },
     /// Progress for a stream method: raw bytes streamed, compressed written.
+    /// `raw` is CUMULATIVE across a source's streams (base + nested): each
+    /// stream reports from 0, the pipeline adds the offset before emitting.
     Progress { idx: usize, raw: u64, written: u64 },
-    /// One method finished OK.
+    /// Estimated total raw bytes for ALL streams of this source (base tree +
+    /// nested subvolume streams). `None` → the bar stays count-up. Emitted
+    /// once per source, before the first stream starts.
+    SourceTotal { idx: usize, total: Option<u64> },
+    /// One method finished OK. Fires once PER stream — multi-subvolume
+    /// sources emit it several times; the bar completes on SourceDone.
     SourceOk { idx: usize, engine: String, note: String },
     /// One source/method failed.
     SourceFail { idx: usize, err: String },
+    /// Every stream of this source finished (ok or failed) — the progress
+    /// bar for `idx` can complete now.
+    SourceDone { idx: usize },
     /// Manifest file written.
     Manifest(String),
     /// Retention applied.
@@ -1069,6 +1079,43 @@ pub fn run(plan: &Plan, profile: &Profile, ev: &EventArc, dry_run: bool) -> Resu
                     );
                 }
                 MethodKind::Btrfs => {
+                    // ---- preflight: nested send targets + finite total ----
+                    // Computed before any stream starts so the progress bar
+                    // knows its total up front; the nested loop below reuses
+                    // the same plan (one discovery, one selection).
+                    let nested_targets: Vec<crate::subvol::SendTargetResolved> =
+                        match &it.spec {
+                            SourceSpec::Tree { subvolumes, per, .. } => nested_send_targets(
+                                &it
+                                    .tree
+                                    .as_ref()
+                                    .map(|p| p.display().to_string())
+                                    .unwrap_or_default(),
+                                subvolumes,
+                                per,
+                                profile.engines.zstd_level,
+                                &it.category,
+                                &it.name,
+                            ),
+                            _ => Vec::new(),
+                        };
+                    {
+                        let mut est = 0u64;
+                        if let Some(tree) = &it.tree {
+                            est += crate::estimate::estimate_tree_bytes(tree);
+                        }
+                        for t in &nested_targets {
+                            est += crate::estimate::estimate_tree_bytes(std::path::Path::new(&t.abs_path));
+                        }
+                        emit(ev, &RunEvent::SourceTotal {
+                            idx: it.idx,
+                            total: if est > 0 { Some(est) } else { None },
+                        });
+                    }
+                    // Cumulative raw bytes across this source's streams (base
+                    // + nested): each stream's on_progress reports from 0, the
+                    // bar shows the running total.
+                    let mut stream_cum = 0u64;
                     // btrfs-send needs a CoW snapshot: the tree's shared one,
                     // or (for a dir capture) a snapshot of the capture dir.
                     let snap: PathBuf = match &capture {
@@ -1147,7 +1194,11 @@ pub fn run(plan: &Plan, profile: &Profile, ev: &EventArc, dry_run: bool) -> Resu
                             zstd_level: profile.engines.zstd_level,
                             zstd_threads: profile.engines.zstd_threads,
                             on_progress: &|raw, written| {
-                                emit(ev, &RunEvent::Progress { idx: it.idx, raw, written });
+                                emit(ev, &RunEvent::Progress {
+                                    idx: it.idx,
+                                    raw: stream_cum + raw,
+                                    written,
+                                });
                             },
                         })
                     })();
@@ -1165,6 +1216,7 @@ pub fn run(plan: &Plan, profile: &Profile, ev: &EventArc, dry_run: bool) -> Resu
                                 repo: None,
                                 extra: base_extra.clone(),
                             });
+                            stream_cum += s.raw_bytes;
                             emit(
                                 ev,
                                 &RunEvent::SourceOk {
@@ -1202,44 +1254,12 @@ pub fn run(plan: &Plan, profile: &Profile, ev: &EventArc, dry_run: bool) -> Resu
                     // level: per-subvolume override else profile default. A
                     // failure on one subvolume is recorded and isolated — the
                     // rest still run.
-                    if let SourceSpec::Tree { subvolumes, per, .. } = &it.spec {
-                        let source_str = it
-                            .tree
-                            .as_ref()
-                            .map(|p| p.display().to_string())
-                            .unwrap_or_default();
-                        if !source_str.is_empty() {
-                            // Only subvolumes on the SAME filesystem as the
-                            // source: engine::snapshot anchors snapshots at the
-                            // source's filesystem, and separate disks (e.g. the
-                            // destination) must not be swept into this source.
-                            // btrfs gives each subvolume a distinct st_dev, so
-                            // the filesystem is compared via findmnt's device.
-                            let src_dev = crate::detect::device_of(&source_str);
-                            let discovered: Vec<String> = crate::detect::find_nested_subvolumes(
-                                &[source_str.as_str()],
-                            )
-                            .into_iter()
-                            .filter(|subvol| {
-                                match (
-                                    src_dev.as_deref(),
-                                    crate::detect::device_of(subvol).as_deref(),
-                                ) {
-                                    (Some(a), Some(b)) => a == b,
-                                    _ => true, // unresolvable → best effort, keep
-                                }
-                            })
-                            .collect();
-                            let targets = crate::subvol::send_targets_for(
-                                &source_str,
-                                &discovered,
-                                subvolumes,
-                                per,
-                                profile.engines.zstd_level,
-                                &it.category,
-                                &it.name,
-                            );
-                            for t in &targets {
+                    if let SourceSpec::Tree { .. } = &it.spec {
+                        // Targets were computed in the preflight above (same
+                        // discovery + same-fs filter + selection), so the
+                        // progress bar could know the total up front.
+                        if !nested_targets.is_empty() {
+                            for t in &nested_targets {
                                 let sub_snap =
                                     match engine::snapshot(std::path::Path::new(&t.abs_path)) {
                                         Ok(s) => {
@@ -1291,7 +1311,11 @@ pub fn run(plan: &Plan, profile: &Profile, ev: &EventArc, dry_run: bool) -> Resu
                                         zstd_level,
                                         zstd_threads: profile.engines.zstd_threads,
                                         on_progress: &|raw, written| {
-                                            emit(ev, &RunEvent::Progress { idx: it.idx, raw, written });
+                                            emit(ev, &RunEvent::Progress {
+                                                idx: it.idx,
+                                                raw: stream_cum + raw,
+                                                written,
+                                            });
                                         },
                                     })
                                 })();
@@ -1309,6 +1333,7 @@ pub fn run(plan: &Plan, profile: &Profile, ev: &EventArc, dry_run: bool) -> Resu
                                             repo: None,
                                             extra: base_extra.clone(),
                                         });
+                                        stream_cum += s.raw_bytes;
                                         emit(
                                             ev,
                                             &RunEvent::SourceOk {
@@ -1576,8 +1601,10 @@ pub fn run(plan: &Plan, profile: &Profile, ev: &EventArc, dry_run: bool) -> Resu
             }
         }
 
-        // All methods for this source are done (ok or failed): release the
-        // shared snapshots now (or the guard's Drop will on panic).
+        // All methods for this source are done (ok or failed): tell the UI
+        // the bar may complete now, then release the shared snapshots (or the
+        // guard's Drop will on panic).
+        emit(ev, &RunEvent::SourceDone { idx: it.idx });
         guard.consume();
         drop(guard);
 
@@ -1780,6 +1807,46 @@ fn path_candidate(path: &Path, ev: &EventArc) -> Result<(), String> {
         }
         Err(e) => Err(format!("path {} not usable: {e}", path.display())),
     }
+}
+
+/// Nested send targets for a btrfs Tree source: discovery + same-filesystem
+/// filter + selection/ancestors/order. Shared by the preflight total estimate
+/// and the send loop (computed once, before any stream starts).
+fn nested_send_targets(
+    source: &str,
+    subvolumes: &crate::profile::SubvolumeSelection,
+    per: &[crate::profile::SubvolumeOverride],
+    default_zstd: u8,
+    category: &str,
+    source_name: &str,
+) -> Vec<crate::subvol::SendTargetResolved> {
+    if source.is_empty() {
+        return Vec::new();
+    }
+    // Only subvolumes on the SAME filesystem as the source: engine::snapshot
+    // anchors snapshots at the source's filesystem, and separate disks (e.g.
+    // the destination) must not be swept into this source. btrfs gives each
+    // subvolume a distinct st_dev, so the filesystem is compared via findmnt's
+    // device.
+    let src_dev = crate::detect::device_of(source);
+    let discovered: Vec<String> = crate::detect::find_nested_subvolumes(&[source])
+        .into_iter()
+        .filter(|subvol| {
+            match (src_dev.as_deref(), crate::detect::device_of(subvol).as_deref()) {
+                (Some(a), Some(b)) => a == b,
+                _ => true, // unresolvable → best effort, keep
+            }
+        })
+        .collect();
+    crate::subvol::send_targets_for(
+        source,
+        &discovered,
+        subvolumes,
+        per,
+        default_zstd,
+        category,
+        source_name,
+    )
 }
 
 /// Mount the first candidate that works. Returns `Some(())` when keel

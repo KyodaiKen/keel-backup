@@ -23,9 +23,10 @@ mod estimate;
 mod tui;
 mod borg;
 
+use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
@@ -282,7 +283,10 @@ fn cmd_run(profile_ref: Option<&str>, dry_run: bool, yes: bool) -> Result<()> {
         }
     }
 
-    // One progress counter per source (btrfs send has no total → count-up).
+    // One progress counter per source: finite once the preflight size
+    // estimate (SourceTotal) lands, count-up otherwise. The bar lives from
+    // SourceStart until SourceDone — multi-stream sources (base + nested
+    // subvolumes) share one bar with cumulative byte offsets.
     let mp = MultiProgress::new();
     let bars: Vec<(usize, ProgressBar)> = if dry_run {
         Vec::new()
@@ -304,35 +308,65 @@ fn cmd_run(profile_ref: Option<&str>, dry_run: bool, yes: bool) -> Result<()> {
     };
     let bars2: Vec<(usize, ProgressBar)> = bars.clone();
 
+    // Per-source progress state owned by the sink closure (FnMut state):
+    // finite total estimate + start instant (the ETA rate base spans all
+    // streams of one source).
+    let mut totals: BTreeMap<usize, u64> = BTreeMap::new();
+    let mut starts: BTreeMap<usize, Instant> = BTreeMap::new();
+
     let sink: EventArc = Arc::new(Mutex::new(move |e: &RunEvent| {
         match e {
             RunEvent::Note(s) => println!("   · {s}"),
             RunEvent::Destination(s) => println!("   ▸ {s}"),
             RunEvent::DayDir(s) => println!("   ▸ day dir: {s}"),
             RunEvent::SourceStart { idx, label, engine, out_rel } => {
+                starts.entry(*idx).or_insert_with(Instant::now);
                 if let Some((_, b)) = bars2.iter().find(|(i, _)| i == idx) {
                     b.enable_steady_tick(Duration::from_millis(120));
                     b.set_message(format!("{label} → {out_rel} ({engine})"));
                     b.set_prefix(String::new());
                 }
             }
+            RunEvent::SourceTotal { idx, total } => {
+                if let Some(t) = total {
+                    totals.insert(*idx, *t);
+                    if let Some((_, b)) = bars2.iter().find(|(i, _)| i == idx) {
+                        b.set_length(*t);
+                    }
+                }
+            }
             RunEvent::Progress { idx, raw, written } => {
                 if let Some((_, b)) = bars2.iter().find(|(i, _)| i == idx) {
                     b.set_position(*raw);
-                    b.set_prefix(format!("{}", engine::human(*written)));
+                    let start = starts.get(idx).copied().unwrap_or_else(Instant::now);
+                    let snap = progress::snapshot(*raw, totals.get(idx).copied(), start);
+                    let mut prefix = format!("{} compressed", engine::human(*written));
+                    if let Some(p) = snap.pct {
+                        prefix = format!("{prefix} · {p:.0}%");
+                        if let Some(e) = snap.eta {
+                            prefix = format!("{prefix} · ETA {}", progress::fmt_duration(e));
+                        }
+                    }
+                    b.set_prefix(prefix);
                 }
             }
-            RunEvent::SourceOk { idx, engine, note } => {
-                if let Some((_, b)) = bars2.iter().find(|(i, _)| i == idx) {
-                    b.finish_and_clear();
-                    println!("   ✔ done [{engine}]: {note}");
-                }
+            // Per-stream completion: the line prints once per stream, but the
+            // bar only completes when EVERY stream of the source is done.
+            RunEvent::SourceOk { engine, note, .. } => {
+                println!("   ✔ done [{engine}]: {note}");
             }
             RunEvent::SourceFail { idx, err } => {
                 if let Some((_, b)) = bars2.iter().find(|(i, _)| i == idx) {
                     b.finish_and_clear();
-                    eprintln!("   ✘ failed: {err}");
                 }
+                eprintln!("   ✘ failed: {err}");
+            }
+            RunEvent::SourceDone { idx } => {
+                if let Some((_, b)) = bars2.iter().find(|(i, _)| i == idx) {
+                    b.finish_and_clear();
+                }
+                totals.remove(idx);
+                starts.remove(idx);
             }
             RunEvent::Manifest(s) => println!("   ▸ manifest: {s}"),
             RunEvent::Retained(s) => println!("   ▸ {s}"),
