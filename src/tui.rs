@@ -265,11 +265,11 @@ fn cand_desc(c: &DestinationCandidate) -> String {
 
 /// Stamp the picker selection into the loaded profile (TODO #5b): the
 /// chosen candidate REPLACES the candidate list (the picker is "this is my
-/// backup destination"), the plan is rebuilt so the plan tab + run see it,
-/// and the profile is written to disk right away — picking IS the decision
-/// (Kyo's expectation: `d` → Enter → done, no separate save step). If the
-/// write fails (read-only file, permissions) the change stays in memory,
-/// `profile_dirty` is set, and the quit guard offers `s` before quitting.
+/// backup destination") and the plan is rebuilt so the plan tab + run see
+/// it. The change is **not** written to disk — Kyo (2026-12-13): picking a
+/// destination should not auto-save. `profile_dirty` is set, the status bar
+/// shows UNSAVED, and the user commits with `s`; the quit guard refuses to
+/// discard unsaved changes silently.
 fn picker_stamp(st: &mut State) {
     let Some(pick) = st.picker.as_ref() else { return };
     let dev = &pick.devices[pick.sel.min(pick.devices.len().saturating_sub(1))];
@@ -312,12 +312,16 @@ fn picker_stamp(st: &mut State) {
     }
     st.profile_yaml = serde_yaml::to_string(prof).unwrap_or_else(|_| "<profile>".into());
     st.picker = None;
-    // Persist immediately; on failure save_profile keeps dirty set + says why.
-    save_profile(st);
+    // NOT saved here — the stamp only touches the in-memory profile and sets
+    // profile_dirty. The user commits with `s` (save_profile); the quit guard
+    // protects the change until then.
     let note = mounted_now
         .map(|m| format!(" (device currently mounted at {m})"))
         .unwrap_or_default();
-    st.msg = format!("destination → {}{note} · {}", cand_desc(&cand), st.msg);
+    st.msg = format!(
+        "destination → {}{note}  ·  UNSAVED — press s to save",
+        cand_desc(&cand)
+    );
 }
 
 /// Write the in-memory profile back to its file. Targeted edit: only the
@@ -326,8 +330,8 @@ fn picker_stamp(st: &mut State) {
 /// 2026-12-13). Whole-document re-serialization is the fallback for files
 /// without a top-level `destination:` key — there the header says comments
 /// are lost. Future TUI editing phases extend the same mechanism to their
-/// own nodes. Called by `s` and automatically after a picker stamp; no-ops
-/// when nothing is dirty.
+/// own nodes. Called by `s` only (a picker stamp never auto-saves — Kyo,
+/// 2026-12-13); no-ops when nothing is dirty.
 fn save_profile(st: &mut State) {
     let Some((pp, prof)) = st.profile.clone() else {
         st.msg = "no profile loaded".into();
@@ -583,7 +587,7 @@ fn render_plan(f: &mut Frame, st: &State, area: ratatui::layout::Rect) {
                 Style::default().fg(Color::DarkGray),
             ));
             lines.push(Line::styled(
-                "   destination: press [d] anywhere to pick a backup device (saves immediately).",
+                "   destination: press [d] anywhere to pick a backup device (Enter stamps, s saves).",
                 Style::default().fg(Color::DarkGray),
             ));
             f.render_widget(
@@ -703,7 +707,7 @@ fn render_picker(f: &mut Frame, st: &State, area: ratatui::layout::Rect) {
 
     let mut lines: Vec<Line> = Vec::new();
     lines.push(Line::styled(
-        " choose destination  —  ↑↓ move · Enter pick (saves profile) · Esc/q cancel ",
+        " choose destination  —  ↑↓ move · Enter stamps (s to save) · Esc/q cancel ",
         Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
     ));
     lines.push(Line::from(Span::raw("")));
@@ -875,7 +879,7 @@ fn run_loop(
                 _ => {
                     // Never swallow keys silently — the picker used to eat
                     // everything, which made `s` look broken while it was open.
-                    st.msg = "picker open — ↑↓ move · Enter pick (saves) · Esc/q close".into();
+                    st.msg = "picker open — ↑↓ move · Enter stamps (unsaved, s to save) · Esc/q close".into();
                 }
             }
             continue;
@@ -888,8 +892,9 @@ fn run_loop(
                 st.msg = "abort the running backup? press q again to confirm, any key to cancel".into();
                 continue;
             }
-            // Unsaved-profile guard: only reachable when an auto-save failed
-            // (picker stamps save immediately). Never lose a change silently.
+            // Unsaved-profile guard: reachable whenever the user stamped a
+            // destination (or otherwise edited) without pressing `s`. Never
+            // lose a change silently.
             if !st.running && st.profile_dirty && !st.quit_confirm {
                 st.quit_confirm = true;
                 st.msg = "unsaved profile changes — press s to save, or q again to discard and quit".into();
@@ -1020,9 +1025,10 @@ mod tests {
     use super::*;
 
     /// Headless repro of the #5b flow Kyo reported broken: stamp a picked
-    /// device, check the plan reflects it, save, read the file back.
+    /// device, check the plan reflects it, verify NOTHING hit disk yet
+    /// (Kyo, 2026-12-13: picking must not auto-save), then `s` commits it.
     #[test]
-    fn picker_stamp_updates_plan_and_save_persists() {
+    fn picker_stamp_updates_plan_and_marks_dirty_without_saving() {
         let dir = std::env::temp_dir().join(format!("keel-tui-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -1086,17 +1092,31 @@ sources:
         );
         assert!(!plan.destination.contains("OLD-DEST-UUID"));
 
-        // 3) stamp persists immediately — the file must carry it right away
-        assert!(!st.profile_dirty, "successful auto-save clears the dirty flag");
+        // 3) the stamp must NOT have touched disk — file still has the old
+        //    candidate, dirty is set, and the message says so.
+        assert!(st.profile_dirty, "stamp must leave the profile dirty until `s`");
+        let text = std::fs::read_to_string(&pp).unwrap();
+        let reloaded: profile::Profile = serde_yaml::from_str(&text).unwrap();
+        assert_eq!(
+            reloaded.destination.candidates,
+            vec![DestinationCandidate::Uuid { uuid: "OLD-DEST-UUID".into() }],
+            "stamp must not auto-save; file must still carry the old candidate, got:\n{text}"
+        );
+        assert!(st.msg.contains("UNSAVED"), "stamp msg must say it is unsaved, got: {}", st.msg);
+        assert!(st.msg.contains("press s to save"), "stamp msg must point at `s`, got: {}", st.msg);
+
+        // 4) `s` commits the change to disk
+        save_profile(&mut st);
+        assert!(!st.profile_dirty, "successful save clears the dirty flag");
         let text = std::fs::read_to_string(&pp).unwrap();
         let reloaded: profile::Profile = serde_yaml::from_str(&text).unwrap();
         assert_eq!(
             reloaded.destination.candidates,
             vec![DestinationCandidate::Uuid { uuid: "NEW-DEST-UUID".into() }],
-            "stamp must auto-save; file must carry the new candidate, got:\n{text}"
+            "save must persist the stamped candidate, got:\n{text}"
         );
 
-        // 4) an explicit `s` afterwards is a harmless no-op
+        // 5) an explicit `s` afterwards is a harmless no-op
         save_profile(&mut st);
         assert!(st.msg.contains("nothing to save"), "save with nothing dirty no-ops, got: {}", st.msg);
 
@@ -1104,10 +1124,11 @@ sources:
     }
 
     /// If the profile file cannot be written (read-only fs, permissions),
-    /// the stamp must stay in memory, dirty must be set, and the message
-    /// must say the save failed — the quit guard then protects the change.
+    /// the stamped change must stay in memory, dirty must be set, and the
+    /// message must say the save failed — the quit guard then protects it.
+    /// (Stamp itself never touches disk; the failure surfaces on `s`.)
     #[test]
-    fn picker_stamp_failed_save_keeps_change_dirty() {
+    fn stamp_then_failed_save_keeps_change_dirty() {
         let dir = std::env::temp_dir().join(format!("keel-tui-ro-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -1147,12 +1168,22 @@ sources:
             scroll: 0,
         });
 
+        picker_stamp(&mut st);
+
+        // The stamp itself is in-memory only: dirty set, nothing on disk.
+        assert!(st.profile_dirty, "stamp must leave the profile dirty");
+        let prof = st.profile.as_ref().unwrap().1.clone();
+        assert_eq!(
+            prof.destination.candidates,
+            vec![DestinationCandidate::Uuid { uuid: "NEW-DEST-UUID".into() }]
+        );
+
         // Make the save fail: replace the file with a directory — write()
         // to a dir path is EISDIR even for root (file perms are not, since
-        // the test container runs as root).
+        // the test container runs as root). Then `s` tries to commit.
         std::fs::remove_file(&pp).unwrap();
         std::fs::create_dir(&pp).unwrap();
-        picker_stamp(&mut st);
+        save_profile(&mut st);
 
         // In-memory change survives; dirty stays set; msg reports the failure.
         let prof = st.profile.as_ref().unwrap().1.clone();
@@ -1217,6 +1248,8 @@ retention:
             scroll: 0,
         });
         picker_stamp(&mut st);
+        // Stamp is in-memory only; `s` is what writes the file.
+        save_profile(&mut st);
 
         let text = std::fs::read_to_string(&pp).unwrap();
         // Comments and other fields survive byte-for-byte…
