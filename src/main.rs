@@ -147,6 +147,17 @@ fn cmd_doctor() -> Result<()> {
             println!("    · {e}");
         }
     }
+    // Swap awareness (TODO #4): show what suggest/run will exclude.
+    let swap = crate::swap::all_known();
+    if swap.is_empty() {
+        println!("\nSwap awareness: no swap sources detected.");
+    } else {
+        println!("\nSwap awareness: {} path(s) detected — `suggest` never offers them,", swap.len());
+        println!("and the run skips nested targets whose tree holds active swap:");
+        for s in &swap {
+            println!("    · {s}");
+        }
+    }
     println!("\nTip: the TUI (bare `keel`) shows only the applicable entries in the dropdown;\npress `i` there (or see above) for why the rest are hidden.");
     Ok(())
 }
@@ -155,7 +166,12 @@ fn cmd_suggest() -> Result<()> {
     let host = detect::hostname();
     let date = engine::date_local();
     let root_fs = detect::fs_type(std::path::Path::new("/"));
-    let subs = detect::find_nested_subvolumes(&["/"]);
+    let subs_all = detect::find_nested_subvolumes(&["/"]);
+    // Swap awareness (TODO #4): never offer swap partitions/files/dirs as
+    // sources — active swap, conventional root-level swap* paths, and fstab
+    // swap entries with path specs.
+    let swap_paths = crate::swap::all_known();
+    let (subs, subs_swap) = crate::swap::split_swap(&subs_all, &swap_paths);
 
     let mut srcs = String::new();
     if matches!(root_fs.as_deref(), Some("btrfs")) {
@@ -224,7 +240,10 @@ retention:
     );
     print!("{yaml}");
     if matches!(root_fs.as_deref(), Some("btrfs")) {
-        eprintln!("\n# detected btrfs on / — sources pre-filled ({subs} nested subvolume(s))", subs = subs.len());
+        eprintln!("\n# detected btrfs on / — sources pre-filled ({n} nested subvolume(s))", n = subs.len());
+        if !subs_swap.is_empty() {
+            eprintln!("# skipped (swap-related): {}", subs_swap.join(", "));
+        }
     } else {
         eprintln!("\n# no btrfs detected on / ({root_fs:?}) — use methods: [tar] for those trees");
     }

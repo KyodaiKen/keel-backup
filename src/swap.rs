@@ -121,14 +121,59 @@ fn norm(p: &str) -> String {
 /// real error the user must resolve (`swapoff`) — but the semantics are
 /// defined for completeness.
 pub fn blocks_snapshot(path: &str, active: &[String]) -> bool {
-    let p = norm(path);
     active
         .iter()
         .filter(|s| !s.starts_with("/dev/"))
-        .any(|s| {
-            let s = norm(s);
-            p == "/" || s == p || s.starts_with(&format!("{p}/"))
-        })
+        .any(|s| under_swap(path, std::slice::from_ref(s)))
+}
+
+/// True when any of `swap_paths` is `path` itself or lives inside it
+/// (strict tree containment; no root/device special cases beyond "/" being
+/// the ancestor of everything). Shared by the run-side skip
+/// ([`blocks_snapshot`]) and the suggest-side filter ([`split_swap`]).
+pub fn under_swap(path: &str, swap_paths: &[String]) -> bool {
+    let p = norm(path);
+    swap_paths.iter().any(|s| {
+        let s = norm(s);
+        if p == "/" {
+            s.starts_with('/')
+        } else {
+            s == p || s.starts_with(&format!("{p}/"))
+        }
+    })
+}
+
+/// Split candidate source paths into (kept, excluded-by-swap). Used by
+/// `suggest` so swap partitions/files/dirs are never offered (TODO #4).
+pub fn split_swap(subs: &[String], swap_paths: &[String]) -> (Vec<String>, Vec<String>) {
+    let mut kept = Vec::new();
+    let mut excluded = Vec::new();
+    for s in subs {
+        if under_swap(s, swap_paths) {
+            excluded.push(s.clone());
+        } else {
+            kept.push(s.clone());
+        }
+    }
+    (kept, excluded)
+}
+
+/// Every swap path known to this host, for the suggest side: active swap
+/// files (`/proc/swaps`) + conventional root-level `swap*` paths + fstab
+/// swap entries whose spec is a plain path. `UUID=`/`LABEL=`/device specs
+/// can't be matched against paths without device resolution — they land
+/// with the destination device picker (TODO #5).
+pub fn all_known() -> Vec<String> {
+    let mut v = active();
+    v.extend(conventional());
+    for spec in fstab_declared() {
+        if spec.starts_with('/') {
+            v.push(spec);
+        }
+    }
+    v.sort();
+    v.dedup();
+    v
 }
 
 #[cfg(test)]
@@ -186,6 +231,19 @@ mod tests {
         let got = fstab_declared_from(&p);
         assert_eq!(got, vec!["UUID=swapuuid", "/dev/nvme0n1p3"]);
         std::fs::remove_file(&p).ok();
+    }
+
+    #[test]
+    fn split_swap_separates_kept_and_excluded() {
+        let subs = names2(&["/home", "/swap", "/mnt/data", "/swapfile"]);
+        let paths = vec!["/swap/swapfile".to_string(), "/swapfile".to_string()];
+        let (kept, excluded) = split_swap(&subs, &paths);
+        assert_eq!(kept, names2(&["/home", "/mnt/data"]));
+        assert_eq!(excluded, names2(&["/swap", "/swapfile"]));
+    }
+
+    fn names2(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
     }
 
     #[test]
