@@ -35,6 +35,28 @@ struct MMethod {
     extra: BTreeMap<String, String>,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+struct MFsMember {
+    device: String,
+    #[serde(default)]
+    serial: Option<String>,
+}
+
+/// The manifest's stable filesystem identity (keel/3 `fs:` block).
+#[derive(Debug, Clone, Deserialize)]
+struct MFsIdentity {
+    fstype: String,
+    uuid: String,
+    #[serde(default)]
+    label: Option<String>,
+    #[serde(default)]
+    members: Vec<MFsMember>,
+    #[serde(default)]
+    data_raid: Option<String>,
+    #[serde(default)]
+    meta_raid: Option<String>,
+}
+
 #[derive(Debug, Deserialize)]
 struct MSource {
     name: String,
@@ -45,6 +67,14 @@ struct MSource {
     /// the engine name in the method entries.
     #[serde(default)]
     kind: String,
+    /// keel/3: stable filesystem identity of the source. keel/2 manifests
+    /// lack it (default None).
+    #[serde(default)]
+    fs: Option<MFsIdentity>,
+    /// keel/3: subvolume the source lives in, relative to the FS top
+    /// (`root`, `home`, …); None = top-level or non-btrfs. keel/2 lacks it.
+    #[serde(default)]
+    subvol: Option<String>,
     methods: Vec<MMethod>,
 }
 
@@ -113,6 +143,167 @@ fn first_ok_artifact(s: &MSource) -> Option<(String, String)> {
         .iter()
         .find(|m| m.ok && m.stream_rel.is_some())
         .map(|m| (m.engine.clone(), m.stream_rel.clone().unwrap()))
+}
+
+// ---------------------------------------------------------------------------
+// Aux-source placement planning (step 7): where does each captured tree
+// source go on a scratch restore?
+// ---------------------------------------------------------------------------
+
+/// What the generated RESTORE.sh should do with one captured tree source
+/// beyond the OS root itself (which `generate` handles separately).
+#[derive(Debug, Clone, PartialEq)]
+pub enum AuxPlan {
+    /// Same filesystem as the OS root, single-level subvolume → receive the
+    /// stream on the OS disk and rename the received subvolume to `subvol`
+    /// (fstab mounts it by that name; a stream left under the snapshot's
+    /// name silently breaks the first boot).
+    IntoRoot {
+        name: String,
+        source: String,
+        artifact: String,
+        subvol: String,
+    },
+    /// Different filesystem → build a fresh FS on user-selected target
+    /// disk(s) (`--fs-disk <name>=/dev/…`, one per member), recreate the
+    /// captured RAID profile, stamp the captured UUID, receive the stream.
+    /// A top-level capture (subvol None) is flattened so the FS top holds
+    /// the data — fstab mounts subvol=/ by default.
+    FreshFs {
+        name: String,
+        source: String,
+        artifact: String,
+        uuid: String,
+        fstype: String,
+        label: Option<String>,
+        members: usize,
+        data_raid: Option<String>,
+        meta_raid: Option<String>,
+    },
+    /// Cannot be placed automatically — the script prints a manual hint.
+    Manual {
+        name: String,
+        source: String,
+        reason: String,
+    },
+}
+
+/// Classify every capturable tree source (other than the OS root and the
+/// /boot* trees, which `generate` handles) into a restore placement.
+///
+/// `root_uuid` is the filesystem UUID of the OS-root entry's `fs` identity
+/// (None on keel/2 manifests or when resolution failed) — it is what tells
+/// a same-fs subvolume (rename in place) from a separate filesystem (fresh
+/// target disks).
+pub fn plan_aux(entries: &[MSource], root_uuid: Option<&str>) -> Vec<AuxPlan> {
+    let mut out = Vec::new();
+    for s in entries {
+        // bare-metal kinds and the OS/boot trees have their own sections
+        if matches!(s.kind.as_str(), "gpt" | "efi" | "creds") {
+            continue;
+        }
+        if s.source == "/" || s.source.starts_with("/boot") {
+            continue;
+        }
+        // keel/2 manifests have kind "" — fall back to "has a packager".
+        let is_tree = s.kind == "tree"
+            || (s.kind.is_empty()
+                && s.methods
+                    .iter()
+                    .any(|m| matches!(m.engine.as_str(), "btrfs-send" | "tar" | "squashfs")));
+        if !is_tree {
+            continue;
+        }
+
+        // The only engine this planner can place is the btrfs stream; other
+        // packagers (and borg-only sources) get a manual hint.
+        let artifact = match first_ok_artifact(s) {
+            Some((eng, a)) if eng == "btrfs-send" => a,
+            Some((eng, _)) => {
+                let reason = if eng == "borg" {
+                    "only a borg archive — offsite by design; extract it from the repo manually (borg extract <repo>::<archive>)".to_string()
+                } else {
+                    format!("only a `{eng}` artifact — place it manually (the generated script only receives btrfs streams)")
+                };
+                out.push(AuxPlan::Manual { name: s.name.clone(), source: s.source.clone(), reason });
+                continue;
+            }
+            None => {
+                let reason = "no successful method produced a restorable artifact".to_string();
+                out.push(AuxPlan::Manual { name: s.name.clone(), source: s.source.clone(), reason });
+                continue;
+            }
+        };
+
+        let fs = match &s.fs {
+            Some(f) => f,
+            None => {
+                out.push(AuxPlan::Manual {
+                    name: s.name.clone(),
+                    source: s.source.clone(),
+                    reason: "no filesystem identity in the manifest (keel/2 day?) — place the stream manually".into(),
+                });
+                continue;
+            }
+        };
+        if fs.fstype != "btrfs" {
+            out.push(AuxPlan::Manual {
+                name: s.name.clone(),
+                source: s.source.clone(),
+                reason: format!("source filesystem is `{}` — this planner receives btrfs streams only", fs.fstype),
+            });
+            continue;
+        }
+        let root_uuid = match root_uuid {
+            Some(u) => u,
+            None => {
+                out.push(AuxPlan::Manual {
+                    name: s.name.clone(),
+                    source: s.source.clone(),
+                    reason: "no root filesystem UUID in the manifest — cannot tell same-fs subvolume from separate filesystem".into(),
+                });
+                continue;
+            }
+        };
+
+        if fs.uuid == root_uuid {
+            // Same filesystem as the OS root: a named single-level subvolume
+            // can be renamed into place after receiving.
+            match s.subvol.as_deref() {
+                Some(sv) if !sv.contains('/') => out.push(AuxPlan::IntoRoot {
+                    name: s.name.clone(),
+                    source: s.source.clone(),
+                    artifact,
+                    subvol: sv.to_string(),
+                }),
+                Some(sv) => out.push(AuxPlan::Manual {
+                    name: s.name.clone(),
+                    source: s.source.clone(),
+                    reason: format!("nested subvolume path `{sv}` — create the subvolume chain manually after receiving"),
+                }),
+                None => out.push(AuxPlan::Manual {
+                    name: s.name.clone(),
+                    source: s.source.clone(),
+                    reason: "top-level capture on the OS filesystem — its content is already part of the rootfs stream".into(),
+                }),
+            }
+        } else {
+            // Separate filesystem → fresh target disks, captured UUID stamped.
+            let members = fs.members.len().max(1);
+            out.push(AuxPlan::FreshFs {
+                name: s.name.clone(),
+                source: s.source.clone(),
+                artifact,
+                uuid: fs.uuid.clone(),
+                fstype: fs.fstype.clone(),
+                label: fs.label.clone(),
+                members,
+                data_raid: fs.data_raid.clone(),
+                meta_raid: fs.meta_raid.clone(),
+            });
+        }
+    }
+    out
 }
 
 /// Unpack a packaged artifact into `tmp` (tar / btrfs-stream / squashfs).
@@ -907,6 +1098,8 @@ mod tests {
             source: "/".into(),
             category: "os".into(),
             kind: "tree".into(),
+            fs: None,
+            subvol: None,
             methods: vec![
                 MMethod { engine: "tar".into(), ok: false, stream_rel: None, extra: Default::default() },
                 MMethod { engine: "btrfs-send".into(), ok: true, stream_rel: Some("os/rootfs.zst".into()), extra: Default::default() },
@@ -927,6 +1120,8 @@ mod tests {
             source: "creds".into(),
             category: "extra".into(),
             kind: "creds".into(),
+            fs: None,
+            subvol: None,
             methods: vec![MMethod {
                 engine: "plain".into(),
                 ok: true,
@@ -936,5 +1131,160 @@ mod tests {
         };
         assert!(first_ok_artifact(&s).is_none(), "plain has no artifact");
         assert_eq!(capture_rel_of(&s).as_deref(), Some("extra/creds"));
+    }
+
+    // ---- plan_aux (step 7): aux-source placement -------------------------
+
+    fn fs_member(dev: &str) -> MFsMember {
+        MFsMember { device: dev.into(), serial: None }
+    }
+
+    fn btrfs_fs(uuid: &str, members: Vec<MFsMember>, data: Option<&str>, meta: Option<&str>) -> MFsIdentity {
+        MFsIdentity {
+            fstype: "btrfs".into(),
+            uuid: uuid.into(),
+            label: None,
+            members,
+            data_raid: data.map(|s| s.into()),
+            meta_raid: meta.map(|s| s.into()),
+        }
+    }
+
+    fn tree_src(name: &str, source: &str, fs: Option<MFsIdentity>, subvol: Option<&str>, engine: &str, ok: bool) -> MSource {
+        MSource {
+            name: name.into(),
+            source: source.into(),
+            category: "data".into(),
+            kind: "tree".into(),
+            fs,
+            subvol: subvol.map(|s| s.into()),
+            methods: vec![MMethod {
+                engine: engine.into(),
+                ok,
+                stream_rel: if ok { Some("data/x.zst".into()) } else { None },
+                extra: Default::default(),
+            }],
+        }
+    }
+
+    const ROOT_UUID: &str = "c9128c9a-51e9-42fd-aaaa-7874cff6d0f3";
+
+    #[test]
+    fn plan_aux_same_fs_subvol_is_into_root() {
+        // A named subvolume on the same filesystem as the OS root → rename in place.
+        let fs = btrfs_fs(ROOT_UUID, vec![fs_member("/dev/nvme1n1p3")], Some("single"), Some("single"));
+        let entries = vec![tree_src("home", "/home", Some(fs), Some("home"), "btrfs-send", true)];
+        let plans = plan_aux(&entries, Some(ROOT_UUID));
+        assert_eq!(plans.len(), 1);
+        match &plans[0] {
+            AuxPlan::IntoRoot { name, subvol, artifact, .. } => {
+                assert_eq!(name, "home");
+                assert_eq!(subvol, "home");
+                assert_eq!(artifact, "data/x.zst");
+            }
+            other => panic!("expected IntoRoot, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn plan_aux_separate_fs_is_fresh() {
+        // A different filesystem (the data array) → fresh target disks.
+        let fs = btrfs_fs("4e9169ee-0de2-4cb8-bab9-a1b109ea26cc",
+            vec![fs_member("/dev/nvme0n1"), fs_member("/dev/nvme2n1")],
+            Some("raid0"), Some("raid1"));
+        let entries = vec![tree_src("data", "/mnt/data", Some(fs), None, "btrfs-send", true)];
+        let plans = plan_aux(&entries, Some(ROOT_UUID));
+        assert_eq!(plans.len(), 1);
+        match &plans[0] {
+            AuxPlan::FreshFs { name, members, data_raid, meta_raid, uuid, .. } => {
+                assert_eq!(name, "data");
+                assert_eq!(*members, 2);
+                assert_eq!(data_raid.as_deref(), Some("raid0"));
+                assert_eq!(meta_raid.as_deref(), Some("raid1"));
+                assert_eq!(uuid, "4e9169ee-0de2-4cb8-bab9-a1b109ea26cc");
+            }
+            other => panic!("expected FreshFs, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn plan_aux_nested_subvol_is_manual() {
+        let fs = btrfs_fs(ROOT_UUID, vec![fs_member("/dev/nvme1n1p3")], Some("single"), Some("single"));
+        let entries = vec![tree_src("machines", "/var/lib/machines", Some(fs), Some("var/lib/machines"), "btrfs-send", true)];
+        let plans = plan_aux(&entries, Some(ROOT_UUID));
+        assert!(matches!(&plans[0], AuxPlan::Manual { .. }), "nested subvol needs manual placement");
+    }
+
+    #[test]
+    fn plan_aux_top_level_on_root_fs_is_manual() {
+        // Top-level capture on the OS filesystem → already in the rootfs stream.
+        let fs = btrfs_fs(ROOT_UUID, vec![fs_member("/dev/nvme1n1p3")], Some("single"), Some("single"));
+        let entries = vec![tree_src("roottop", "/mnt/sometop", Some(fs), None, "btrfs-send", true)];
+        let plans = plan_aux(&entries, Some(ROOT_UUID));
+        assert!(matches!(&plans[0], AuxPlan::Manual { .. }), "top-level on root fs is manual");
+    }
+
+    #[test]
+    fn plan_aux_skips_os_boot_and_bare_metal() {
+        let fs = btrfs_fs(ROOT_UUID, vec![fs_member("/dev/nvme1n1p3")], Some("single"), Some("single"));
+        let entries = vec![
+            tree_src("rootfs", "/", Some(fs.clone()), Some("root"), "btrfs-send", true),
+            tree_src("boot", "/boot", Some(fs.clone()), None, "btrfs-send", true),
+            MSource { name: "gpt".into(), source: "/dev/nvme1n1".into(), category: "os".into(), kind: "gpt".into(), fs: None, subvol: None, methods: vec![] },
+            MSource { name: "efi".into(), source: "efi".into(), category: "os".into(), kind: "efi".into(), fs: None, subvol: None, methods: vec![] },
+            MSource { name: "creds".into(), source: "creds".into(), category: "extra".into(), kind: "creds".into(), fs: None, subvol: None, methods: vec![] },
+        ];
+        let plans = plan_aux(&entries, Some(ROOT_UUID));
+        assert!(plans.is_empty(), "OS/boot/bare-metal/creds must not appear: {plans:?}");
+    }
+
+    #[test]
+    fn plan_aux_borg_only_is_manual() {
+        // Only a borg archive (no btrfs stream) → manual extraction hint.
+        let fs = btrfs_fs("4e9169ee-0de2-4cb8-bab9-a1b109ea26cc", vec![fs_member("/dev/nvme0n1")], Some("raid0"), Some("raid1"));
+        let entries = vec![tree_src("data", "/mnt/data", Some(fs), None, "borg", true)];
+        let plans = plan_aux(&entries, Some(ROOT_UUID));
+        match &plans[0] {
+            AuxPlan::Manual { reason, .. } => assert!(reason.contains("borg"), "hint should mention borg: {reason}"),
+            other => panic!("expected Manual, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn plan_aux_missing_root_uuid_is_manual() {
+        // keel/2 manifest or unresolved root UUID → cannot classify.
+        let fs = btrfs_fs("4e9169ee-0de2-4cb8-bab9-a1b109ea26cc", vec![fs_member("/dev/nvme0n1")], Some("raid0"), Some("raid1"));
+        let entries = vec![tree_src("data", "/mnt/data", Some(fs), None, "btrfs-send", true)];
+        let plans = plan_aux(&entries, None);
+        assert!(matches!(&plans[0], AuxPlan::Manual { .. }), "no root uuid → manual");
+    }
+
+    #[test]
+    fn plan_aux_no_fs_identity_is_manual() {
+        // keel/2 manifest without an `fs` block → manual placement.
+        let entries = vec![tree_src("data", "/mnt/data", None, None, "btrfs-send", true)];
+        let plans = plan_aux(&entries, Some(ROOT_UUID));
+        assert!(matches!(&plans[0], AuxPlan::Manual { .. }), "no fs identity → manual");
+    }
+
+    #[test]
+    fn plan_aux_non_btrfs_is_manual() {
+        let mut fs = btrfs_fs("some-uuid", vec![fs_member("/dev/sda1")], None, None);
+        fs.fstype = "xfs".into();
+        let entries = vec![tree_src("x", "/mnt/x", Some(fs), None, "btrfs-send", true)];
+        let plans = plan_aux(&entries, Some(ROOT_UUID));
+        match &plans[0] {
+            AuxPlan::Manual { reason, .. } => assert!(reason.contains("xfs"), "hint should name the fstype: {reason}"),
+            other => panic!("expected Manual, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn plan_aux_failed_method_is_manual() {
+        // No successful packaged method → nothing to restore.
+        let fs = btrfs_fs("4e9169ee-0de2-4cb8-bab9-a1b109ea26cc", vec![fs_member("/dev/nvme0n1")], Some("raid0"), Some("raid1"));
+        let entries = vec![tree_src("data", "/mnt/data", Some(fs), None, "btrfs-send", false)];
+        let plans = plan_aux(&entries, Some(ROOT_UUID));
+        assert!(matches!(&plans[0], AuxPlan::Manual { .. }), "failed method → manual");
     }
 }
