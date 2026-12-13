@@ -1146,12 +1146,47 @@ pub fn run(plan: &Plan, profile: &Profile, ev: &EventArc, dry_run: bool) -> Resu
                             keep
                         };
                     {
+                        // Deterministic exclusion set (keel #10): the tree
+                        // walk must never count bytes its own streams don't
+                        // own. Nested subvolumes get their own send streams
+                        // (counted below), other tree sources own their trees
+                        // (#12 coverage), and every live mount point under
+                        // the source tree is someone else's filesystem. The
+                        // old st_dev-only xdev check was kernel behaviour,
+                        // not a guarantee — bedroom-PC's rootfs estimate
+                        // swept nested subvolumes in and the bar stalled at
+                        // a fraction of the real total. st_dev stays as a
+                        // second line of defence (unmounted subvolumes).
+                        let mut excl: Vec<std::path::PathBuf> = Vec::new();
+                        for t in &nested_targets {
+                            excl.push(std::path::PathBuf::from(&t.abs_path));
+                        }
+                        for o in &plan.items {
+                            if o.idx != it.idx {
+                                if let Some(t) = &o.tree {
+                                    excl.push(t.clone());
+                                }
+                            }
+                        }
+                        if let Some(tree) = &it.tree {
+                            excl.extend(crate::estimate::mount_points_under(tree));
+                        }
+                        // OnDisk basis: btrfs send streams extents, not
+                        // logical size — holes and fs-level compression must
+                        // not inflate the denominator (hardlinks deduped).
+                        let opts = crate::estimate::EstimateOpts {
+                            exclude: &excl,
+                            basis: crate::estimate::SizeBasis::OnDisk,
+                        };
                         let mut est = 0u64;
                         if let Some(tree) = &it.tree {
-                            est += crate::estimate::estimate_tree_bytes(tree);
+                            est += crate::estimate::estimate_tree_bytes_with(tree, &opts);
                         }
                         for t in &nested_targets {
-                            est += crate::estimate::estimate_tree_bytes(std::path::Path::new(&t.abs_path));
+                            est += crate::estimate::estimate_tree_bytes_with(
+                                std::path::Path::new(&t.abs_path),
+                                &opts,
+                            );
                         }
                         emit(ev, &RunEvent::SourceTotal {
                             idx: it.idx,
