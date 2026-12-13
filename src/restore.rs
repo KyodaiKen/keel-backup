@@ -180,6 +180,18 @@ pub enum AuxPlan {
         artifact: String,
         subvol: String,
     },
+    /// Same filesystem as the OS root, but the day has no btrfs stream —
+    /// only a packaged artifact (TODO #19). The script creates the
+    /// subvolume on the OS disk and unpacks the archive into it, so a
+    /// squashfs/tar-only capture is still placed fully automatically.
+    IntoRootPackaged {
+        name: String,
+        source: String,
+        artifact: String,
+        /// Packager of the artifact: `tar` or `squashfs`.
+        engine: String,
+        subvol: String,
+    },
     /// Different filesystem → build a fresh FS on user-selected target
     /// disk(s) (`--fs-disk <name>=/dev/…`, one per member), recreate the
     /// captured RAID profile, stamp the captured UUID, receive the stream.
@@ -197,6 +209,11 @@ pub enum AuxPlan {
         meta_raid: Option<String>,
         /// Captured subvolume name (None = top-level capture → flatten).
         subvol: Option<String>,
+        /// TODO #19: when the day has no btrfs stream, this carries the
+        /// packaged engine (`tar`/`squashfs`) of `artifact` — the script
+        /// creates the subvolume (or unpacks straight in, top-level) and
+        /// unpacks the archive instead of receiving a stream.
+        packaged: Option<String>,
     },
     /// Same filesystem as the OS root, non-btrfs (ext4/xfs directory tree):
     /// the tree belongs inside the restored root, not on its own disk — the
@@ -280,22 +297,28 @@ pub fn plan_aux(entries: &[MSource], root_uuid: Option<&str>) -> Vec<AuxPlan> {
         let subvol = s.subvol.as_deref().map(str::trim).filter(|v| !v.is_empty());
 
         if fs.fstype == "btrfs" {
-            // The btrfs planner places btrfs streams; other packagers (and
-            // borg-only sources) get a manual hint.
-            let artifact = match pick_artifact(s, &["btrfs-send"]) {
-                Some((_, a)) => a,
-                None => {
-                    let reason = if s.methods.iter().any(|m| m.ok && m.engine == "borg") {
-                        "only a borg archive — offsite by design; extract it from the repo manually (borg extract <repo>::<archive>)".to_string()
-                    } else if s.methods.iter().any(|m| m.ok) {
-                        let found: Vec<&str> = s.methods.iter().filter(|m| m.ok).map(|m| m.engine.as_str()).collect();
-                        format!("btrfs source but this day only has {} artifact(s) — re-capture with a btrfs stream, or place {} manually", found.join(", "), found.join(", "))
-                    } else {
-                        "no successful method produced a restorable artifact".to_string()
-                    };
-                    out.push(AuxPlan::Manual { name: s.name.clone(), source: s.source.clone(), reason });
-                    continue;
-                }
+            // The btrfs planner places btrfs streams; a packaged-only day
+            // (squashfs/tar, TODO #19) is still auto-placeable — the
+            // subvolume gets created and the archive unpacked into it.
+            // Borg-only (and other non-packaged) sources get a manual hint.
+            let packaged = pick_artifact(s, &["squashfs", "tar"]);
+            let (artifact, pack_engine) = match pick_artifact(s, &["btrfs-send"]) {
+                Some((_, a)) => (a, None),
+                None => match &packaged {
+                    Some((e, a)) => (a.clone(), Some(e.clone())),
+                    None => {
+                        let reason = if s.methods.iter().any(|m| m.ok && m.engine == "borg") {
+                            "only a borg archive — offsite by design; extract it from the repo manually (borg extract <repo>::<archive>)".to_string()
+                        } else if s.methods.iter().any(|m| m.ok) {
+                            let found: Vec<&str> = s.methods.iter().filter(|m| m.ok).map(|m| m.engine.as_str()).collect();
+                            format!("btrfs source but this day only has {} artifact(s) — re-capture with a btrfs stream, or place {} manually", found.join(", "), found.join(", "))
+                        } else {
+                            "no successful method produced a restorable artifact".to_string()
+                        };
+                        out.push(AuxPlan::Manual { name: s.name.clone(), source: s.source.clone(), reason });
+                        continue;
+                    }
+                },
             };
             let root_uuid = match root_uuid {
                 Some(u) => u,
@@ -311,14 +334,27 @@ pub fn plan_aux(entries: &[MSource], root_uuid: Option<&str>) -> Vec<AuxPlan> {
 
             if fs.uuid == root_uuid {
                 // Same filesystem as the OS root: a named single-level subvolume
-                // can be renamed into place after receiving.
+                // can be renamed into place after receiving (or, for a
+                // packaged-only day, created + unpacked into — TODO #19).
                 match subvol {
-                    Some(sv) if !sv.contains('/') => out.push(AuxPlan::IntoRoot {
-                        name: s.name.clone(),
-                        source: s.source.clone(),
-                        artifact,
-                        subvol: sv.to_string(),
-                    }),
+                    Some(sv) if !sv.contains('/') => {
+                        if let Some(eng) = pack_engine {
+                            out.push(AuxPlan::IntoRootPackaged {
+                                name: s.name.clone(),
+                                source: s.source.clone(),
+                                artifact,
+                                engine: eng,
+                                subvol: sv.to_string(),
+                            });
+                        } else {
+                            out.push(AuxPlan::IntoRoot {
+                                name: s.name.clone(),
+                                source: s.source.clone(),
+                                artifact,
+                                subvol: sv.to_string(),
+                            });
+                        }
+                    }
                     Some(sv) => out.push(AuxPlan::Manual {
                         name: s.name.clone(),
                         source: s.source.clone(),
@@ -344,6 +380,7 @@ pub fn plan_aux(entries: &[MSource], root_uuid: Option<&str>) -> Vec<AuxPlan> {
                     data_raid: fs.data_raid.clone(),
                     meta_raid: fs.meta_raid.clone(),
                     subvol: subvol.map(|v| v.to_string()),
+                    packaged: pack_engine,
                 });
             }
         } else if matches!(fs.fstype.as_str(), "ext4" | "xfs") {
@@ -1330,7 +1367,20 @@ fi
                         art = artifact, name = name, src = source, sv = subvol, rootnum = rootnum
                     ));
                 }
-                AuxPlan::FreshFs { name, source, artifact, uuid, members, data_raid, meta_raid, subvol, .. } => {
+                // TODO #19: packaged-only day on the OS filesystem — create the
+                // subvolume on the OS disk and unpack the archive into it, so
+                // fstab's `subvol=<name>` resolves without any manual step.
+                AuxPlan::IntoRootPackaged { name, source, artifact, engine, subvol } => {
+                    let unpack = match engine.as_str() {
+                        "squashfs" => format!("unsquashfs -d \"$AUXMNT/{subvol}\" \"{artifact}\" -quiet"),
+                        _ => format!("zstd -dc \"{artifact}\" | tar -x -C \"$AUXMNT/{subvol}\" --numeric-owner"),
+                    };
+                    aux.push_str(&format!(
+                        "if [ -f \"{art}\" ]; then\n    say \"placing {name} ({src}) as subvolume '{sv}' ({eng} image)\"\n    AUXMNT=/mnt/keel-aux\n    mkdir -p \"$AUXMNT\"\n    mount -o subvolid=5 \"${{DISK}}p{rootnum}\" \"$AUXMNT\"\n    btrfs subvolume create \"$AUXMNT/{sv}\"\n    {unpack}\n    umount \"$AUXMNT\" && rm -rf \"$AUXMNT\"\nelse\n    echo \"  (no {eng} capture for {name} — skipped)\"\nfi\n",
+                        art = artifact, name = name, src = source, sv = subvol, eng = engine, unpack = unpack, rootnum = rootnum
+                    ));
+                }
+                AuxPlan::FreshFs { name, source, artifact, uuid, members, data_raid, meta_raid, subvol, packaged, .. } => {
                     let dr = data_raid.as_deref().unwrap_or("single");
                     let mr = meta_raid.as_deref().unwrap_or("single");
                     // bash-safe variable / mount names derived from the source name
@@ -1340,14 +1390,36 @@ fi
                         .collect();
                     let devvar = format!("{safe}_DEV");
                     let mountpt = format!("/mnt/keel-{safe}");
-                    // Named subvolume → receive + rename; top-level → receive + flatten.
-                    let place = match subvol {
-                        Some(sv) => format!(
-                            "        keel_recv_rename \"{artifact}\" \"{mountpt}\" \"{sv}\""
-                        ),
-                        None => format!(
-                            "        zstd -dc \"{artifact}\" | btrfs receive \"{mountpt}\"\n        RECV=$(find \"{mountpt}\" -maxdepth 1 -mindepth 1 -type d | head -n1)\n        if [ -n \"$RECV\" ]; then cp -aT \"$RECV\" \"{mountpt}\"; rm -rf \"$RECV\"; fi"
-                        ),
+                    // Named subvolume → receive + rename; top-level → receive +
+                    // flatten. A packaged artifact (TODO #19) skips the receive:
+                    // create the subvolume (or unpack straight in, top-level) and
+                    // unpack the archive into it.
+                    let (place, miss) = if let Some(eng) = packaged {
+                        let unpack = |dir: String| match eng.as_str() {
+                            "squashfs" => format!("unsquashfs -d \"{dir}\" \"{artifact}\" -quiet"),
+                            _ => format!("zstd -dc \"{artifact}\" | tar -x -C \"{dir}\" --numeric-owner"),
+                        };
+                        let place = match subvol {
+                            Some(sv) => format!(
+                                "        btrfs subvolume create \"{mountpt}/{sv}\"\n        {}",
+                                unpack(format!("$mountpt/{sv}"))
+                            ),
+                            None => format!("        {}", unpack("$mountpt".to_string())),
+                        };
+                        (
+                            place,
+                            format!("(no {eng} capture for {name} — filesystem created empty)"),
+                        )
+                    } else {
+                        let place = match subvol {
+                            Some(sv) => format!(
+                                "        keel_recv_rename \"{artifact}\" \"{mountpt}\" \"{sv}\""
+                            ),
+                            None => format!(
+                                "        zstd -dc \"{artifact}\" | btrfs receive \"{mountpt}\"\n        RECV=$(find \"{mountpt}\" -maxdepth 1 -mindepth 1 -type d | head -n1)\n        if [ -n \"$RECV\" ]; then cp -aT \"$RECV\" \"{mountpt}\"; rm -rf \"$RECV\"; fi"
+                            ),
+                        };
+                        (place, format!("(no btrfs stream for {name} — filesystem created empty)"))
                     };
                     // Template with {placeholder} tokens (plain .replace, NOT format!) so
                     // bash's ${...}/$(...) and the array syntax pass through untouched.
@@ -1369,7 +1441,7 @@ else
     if [ -f "{artifact}" ]; then
 {place}
     else
-        echo "  (no btrfs stream for {name} — filesystem created empty)"
+        echo "  {miss}"
     fi
     sync
     umount "{mountpt}" && rm -rf "{mountpt}"
@@ -1386,7 +1458,8 @@ fi
                             .replace("{mountpt}", &mountpt)
                             .replace("{artifact}", artifact)
                             .replace("{uuid}", uuid)
-                            .replace("{place}", &place),
+                            .replace("{place}", &place)
+                            .replace("{miss}", &miss),
                     );
                 }
                 AuxPlan::FreshGeneric { name, source, artifact, engine, fstype, uuid, label } => {
@@ -1766,6 +1839,61 @@ mod tests {
                 assert_eq!(artifact, "data/x.zst");
             }
             other => panic!("expected IntoRoot, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn plan_aux_same_fs_squashfs_only_is_packaged_into_root() {
+        // TODO #19: no btrfs stream, but an ok squashfs artifact on the OS
+        // filesystem → create the subvolume + unsquashfs into it.
+        let fs = btrfs_fs(ROOT_UUID, vec![fs_member("/dev/nvme1n1p3")], Some("single"), Some("single"));
+        let entries = vec![tree_src("mnt_data", "/mnt/data", Some(fs), Some("data"), "squashfs", true)];
+        let plans = plan_aux(&entries, Some(ROOT_UUID));
+        assert_eq!(plans.len(), 1);
+        match &plans[0] {
+            AuxPlan::IntoRootPackaged { name, engine, subvol, artifact, source, .. } => {
+                assert_eq!(name, "mnt_data");
+                assert_eq!(source, "/mnt/data");
+                assert_eq!(engine, "squashfs");
+                assert_eq!(subvol, "data");
+                assert_eq!(artifact, "data/x.zst");
+            }
+            other => panic!("expected IntoRootPackaged, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn plan_aux_btrfs_stream_wins_over_packaged() {
+        // Both methods ok → the btrfs stream stays preferred (receive+rename);
+        // the packaged variant is only the fallback.
+        let fs = btrfs_fs(ROOT_UUID, vec![fs_member("/dev/nvme1n1p3")], None, None);
+        let mut src = tree_src("home", "/home", Some(fs), Some("home"), "btrfs-send", true);
+        src.methods.push(MMethod {
+            engine: "squashfs".into(),
+            ok: true,
+            stream_rel: Some("data/home.squashfs".into()),
+            extra: Default::default(),
+        });
+        let plans = plan_aux(&[src], Some(ROOT_UUID));
+        assert!(matches!(plans[0], AuxPlan::IntoRoot { .. }), "got {:?}", plans[0]);
+    }
+
+    #[test]
+    fn plan_aux_separate_fs_squashfs_only_is_packaged_fresh() {
+        // TODO #19: separate btrfs device, squashfs-only day → FreshFs with
+        // the packaged engine carried along (create subvol + unpack).
+        let fs = btrfs_fs("4e9169ee-0de2-4cb8-bab9-a1b109ea26cc",
+            vec![fs_member("/dev/nvme1n1p4")], None, None);
+        let entries = vec![tree_src("data", "/mnt/data2", Some(fs), Some("data"), "squashfs", true)];
+        let plans = plan_aux(&entries, Some(ROOT_UUID));
+        assert_eq!(plans.len(), 1);
+        match &plans[0] {
+            AuxPlan::FreshFs { packaged, subvol, artifact, .. } => {
+                assert_eq!(packaged.as_deref(), Some("squashfs"));
+                assert_eq!(subvol.as_deref(), Some("data"));
+                assert_eq!(artifact, "data/x.zst");
+            }
+            other => panic!("expected FreshFs, got {other:?}"),
         }
     }
 
