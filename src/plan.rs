@@ -1092,7 +1092,7 @@ pub fn run(plan: &Plan, profile: &Profile, ev: &EventArc, dry_run: bool) -> Resu
                     // Computed before any stream starts so the progress bar
                     // knows its total up front; the nested loop below reuses
                     // the same plan (one discovery, one selection).
-                    let nested_targets: Vec<crate::subvol::SendTargetResolved> =
+                    let nested_plan: Vec<crate::subvol::SendTargetResolved> =
                         match &it.spec {
                             SourceSpec::Tree { subvolumes, per, .. } => nested_send_targets(
                                 &it
@@ -1107,6 +1107,33 @@ pub fn run(plan: &Plan, profile: &Profile, ev: &EventArc, dry_run: bool) -> Resu
                                 &it.name,
                             ),
                             _ => Vec::new(),
+                        };
+                    // Swap-aware exclusion (TODO #8b): btrfs refuses CoW
+                    // snapshots of subvolumes whose own tree holds an active
+                    // swapfile (EBUSY "Text file busy" — bedroom-PC `/swap`).
+                    // Such targets are skipped with a loud note instead of
+                    // killing the run; they are filtered before the estimate
+                    // block so the progress total matches what will stream.
+                    let active_swap = crate::swap::active();
+                    let nested_targets: Vec<crate::subvol::SendTargetResolved> =
+                        if active_swap.is_empty() {
+                            nested_plan
+                        } else {
+                            let (keep, skipped): (Vec<_>, Vec<_>) = nested_plan
+                                .into_iter()
+                                .partition(|t| {
+                                    !crate::swap::blocks_snapshot(&t.abs_path, &active_swap)
+                                });
+                            for t in &skipped {
+                                emit(
+                                    ev,
+                                    &RunEvent::Note(format!(
+                                        "skipping {} — its tree holds active swap (snapshot would fail with EBUSY); swapoff it first if it must be backed up",
+                                        t.abs_path
+                                    )),
+                                );
+                            }
+                            keep
                         };
                     {
                         let mut est = 0u64;
