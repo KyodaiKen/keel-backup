@@ -1031,7 +1031,7 @@ keel_missing() {
     for t in $NEEDED; do
         command -v "$t" >/dev/null 2>&1 || m="$m $t"
     done
-    printf '%s' "${{m# }}"
+    printf '%s' "${m# }"
 }
 MISSING="$(keel_missing)"
 if [ -n "$MISSING" ]; then
@@ -1399,12 +1399,16 @@ fi
                             "squashfs" => format!("unsquashfs -d \"{dir}\" \"{artifact}\" -quiet"),
                             _ => format!("zstd -dc \"{artifact}\" | tar -x -C \"{dir}\" --numeric-owner"),
                         };
+                        // NOTE: the template has no $mountpt bash variable — the
+                        // mount point is a literal token resolved at generation
+                        // time, so the unpack target must be resolved here too
+                        // (a bare `$mountpt` expands to empty at runtime).
                         let place = match subvol {
                             Some(sv) => format!(
                                 "        btrfs subvolume create \"{mountpt}/{sv}\"\n        {}",
-                                unpack(format!("$mountpt/{sv}"))
+                                unpack(format!("{mountpt}/{sv}"))
                             ),
-                            None => format!("        {}", unpack("$mountpt".to_string())),
+                            None => format!("        {}", unpack(mountpt.clone())),
                         };
                         (
                             place,
@@ -2223,6 +2227,78 @@ entries:
         let confirm = s.find("THIS WILL DESTROY").expect("confirmation");
         let wipe = s.find("WIPE + LAYOUT").expect("wipe");
         assert!(root < boot && boot < guards && guards < confirm && confirm < wipe);
+    }
+
+    #[test]
+    fn generated_script_has_no_doubled_brace_leaks() {
+        // `${{` in the OUTPUT means a token written for format!() brace-escaping
+        // leaked through a .replace() template verbatim (the `${{m# }}` bug in
+        // the dependency bootstrap → runtime "Bad substitution" on the lab PC).
+        // `bash -n` cannot catch that class: bad substitution is a RUNTIME error,
+        // so the syntax check passes and the script dies mid-run. Assert directly.
+        let day = synth_day("braces", OS_GPT_MANIFEST);
+        let s = generate(&day).unwrap();
+        let _ = std::fs::remove_dir_all(&day);
+        assert!(!s.contains("${{"), "double-brace template leak in generated script");
+    }
+
+    #[test]
+    fn generated_script_freshfs_packaged_unpacks_into_resolved_mount() {
+        // TODO #19 + the $mountpt bug: a separate-device btrfs source captured
+        // only as squashfs must unpack into the RESOLVED mount point. The
+        // template carries the mount point as a literal token — there is no
+        // $mountpt bash variable, and a bare `$mountpt` expands to empty at
+        // runtime (unsquashfs would write to /data instead).
+        let manifest = r#"host: test
+completed_utc: 2026-01-01T00:00:00Z
+complete: true
+entries:
+- name: rootfs
+  source: /
+  category: os
+  kind: tree
+  fs:
+    fstype: btrfs
+    uuid: BBBB-2222
+    members:
+    - device: /dev/nvme0n1
+  methods:
+  - engine: btrfs-send
+    ok: true
+    stream_rel: os/rootfs.zst
+- name: data
+  source: /mnt/data2
+  category: extra
+  kind: tree
+  subvol: data
+  fs:
+    fstype: btrfs
+    uuid: 4e9169ee-0de2-4cb8-bab9-a1b109ea26cc
+    members:
+    - device: /dev/nvme1n1p4
+  methods:
+  - engine: squashfs
+    ok: true
+    stream_rel: extra/data.squashfs
+- name: gpt
+  source: gpt
+  category: boot
+  kind: gpt
+  methods:
+  - engine: plain
+    ok: true
+    extra:
+      capture_rel: boot/gpt-test
+"#;
+        let day = synth_day("freshpack", manifest);
+        let s = generate(&day).unwrap();
+        let _ = std::fs::remove_dir_all(&day);
+        assert!(
+            s.contains("unsquashfs -d \"/mnt/keel-data/data\" \"extra/data.squashfs\" -quiet"),
+            "packaged FreshFs must unpack into the resolved mount point, got:\n{s}"
+        );
+        assert!(!s.contains("$mountpt"), "no $mountpt bash variable exists in the template");
+        assert!(!s.contains("${{"), "no template brace leaks");
     }
 
     const NESTED_MANIFEST: &str = r#"host: test
