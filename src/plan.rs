@@ -684,6 +684,14 @@ pub fn run(plan: &Plan, profile: &Profile, ev: &EventArc, dry_run: bool) -> Resu
                 crate::detect::fs_identity(std::path::Path::new(&it.source)).ok(),
             _ => None,
         };
+        // Subvolume the source lives in (relative to the FS top) — restore
+        // places received streams under this name so fstab's `subvol=`
+        // entries (and the first boot) work. None = top-level / non-btrfs.
+        let subvol = match &it.spec {
+            SourceSpec::Tree { .. } =>
+                crate::detect::subvol_of(std::path::Path::new(&it.source)),
+            _ => None,
+        };
 
         // ---- phase 1: capture (once, shared by all methods) -----------------
         // Tree source: the CoW snapshot of the subvolume is the capture; all
@@ -1023,6 +1031,7 @@ pub fn run(plan: &Plan, profile: &Profile, ev: &EventArc, dry_run: bool) -> Resu
                     category: it.category.clone(),
                     kind: spec_kind(&it.spec).into(),
                     fs: fs.clone(),
+                    subvol: subvol.clone(),
                     methods: m_entries,
                 });
                 continue;
@@ -1616,6 +1625,7 @@ pub fn run(plan: &Plan, profile: &Profile, ev: &EventArc, dry_run: bool) -> Resu
             category: it.category.clone(),
             kind: spec_kind(&it.spec).into(),
             fs: fs.clone(),
+            subvol: subvol.clone(),
             methods: m_entries,
         });
     }

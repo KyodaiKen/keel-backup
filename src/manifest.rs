@@ -110,6 +110,13 @@ pub struct SourceEntry {
     /// topology). None for non-filesystem sources, or when resolution failed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fs: Option<FsIdentity>,
+    /// Subvolume the source lives in, relative to the filesystem top (e.g.
+    /// `root`, `home`). None = top-level or non-btrfs. Restore tooling uses
+    /// this to place received streams under the name fstab's `subvol=`
+    /// expects — a stream received under the wrong name silently breaks the
+    /// first boot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subvol: Option<String>,
     /// Per-method results, in run order.
     pub methods: Vec<MethodEntry>,
 }

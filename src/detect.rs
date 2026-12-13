@@ -520,6 +520,41 @@ fn strip_subvol(source: &str) -> String {
     source.split('[').next().unwrap_or(source).to_string()
 }
 
+/// The subvolume `path` lives in, relative to the filesystem top
+/// (`root`, `home`, `var/lib/machines`, …). `None` = top-level, non-btrfs,
+/// or unresolvable. Root-free: parses `findmnt`'s OPTIONS `subvol=` field.
+///
+/// Restore tooling needs this: a received btrfs stream lands as a subvolume
+/// under the snapshot's name, and renaming it to the captured name is what
+/// makes fstab's `subvol=` entries (and therefore the first boot) work.
+pub fn subvol_of(path: &Path) -> Option<String> {
+    let out = std::process::Command::new("findmnt")
+        .args(["-n", "-o", "OPTIONS"])
+        .arg(path)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_subvol_option(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// Pure: extract the `subvol=` value from a findmnt OPTIONS field.
+/// `subvol=/` (top-level) and absent → `None`; `/root` → `Some("root")`.
+/// The OPTIONS column is comma-separated (findmnt joins options with commas).
+fn parse_subvol_option(options: &str) -> Option<String> {
+    for tok in options.split([',', ' ']) {
+        if let Some(v) = tok.strip_prefix("subvol=") {
+            let v = v.trim_start_matches('/');
+            if v.is_empty() {
+                return None; // top-level subvolume
+            }
+            return Some(v.to_string());
+        }
+    }
+    None
+}
+
 /// True when running inside a container: podman/docker drop this marker file.
 /// Live host-topology tests use it to skip gracefully in containers, where
 /// findmnt/mountinfo show the container's overlay instead of the host's real
@@ -812,6 +847,51 @@ mod tests {
         assert_eq!(id.members.len(), 2, "two-member array");
         assert_eq!(id.data_raid.as_deref(), Some("raid0"));
         assert!(id.members[0].serial.is_some(), "member serial captured");
+    }
+
+    #[test]
+    fn parse_subvol_option_variants() {
+        // real findmnt OPTIONS from FELINE
+        assert_eq!(
+            parse_subvol_option(
+                "rw,relatime,seclabel,ssd,discard=async,space_cache=v2,subvolid=257,subvol=/root"
+            ),
+            Some("root".to_string())
+        );
+        assert_eq!(
+            parse_subvol_option("rw,relatime,subvolid=256,subvol=/home"),
+            Some("home".to_string())
+        );
+        // top-level → None
+        assert_eq!(
+            parse_subvol_option("rw,noatime,subvolid=5,subvol=/"),
+            None
+        );
+        // non-btrfs (no subvol= token) → None
+        assert_eq!(parse_subvol_option("rw,relatime,seclabel"), None);
+        // nested subvolume paths keep their relative structure
+        assert_eq!(
+            parse_subvol_option("rw,subvol=/var/lib/machines"),
+            Some("var/lib/machines".to_string())
+        );
+        assert_eq!(parse_subvol_option(""), None);
+    }
+
+    #[test]
+    fn subvol_live_feline_layout() {
+        if running_in_container() {
+            eprintln!("skipping: live host test (inside a container)");
+            return;
+        }
+        // FELINE: / and /home are named subvolumes on nvme1n1p3; /mnt/data
+        // is the btrfs filesystem top level.
+        assert_eq!(subvol_of(Path::new("/")).as_deref(), Some("root"));
+        assert_eq!(subvol_of(Path::new("/home")).as_deref(), Some("home"));
+        if Path::new("/mnt/data").is_dir() {
+            assert_eq!(subvol_of(Path::new("/mnt/data")), None, "data fs is top-level");
+        }
+        // ext4 /boot: no subvol concept
+        assert_eq!(subvol_of(Path::new("/boot")), None);
     }
 
     #[test]
