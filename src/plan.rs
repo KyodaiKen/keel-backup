@@ -1094,18 +1094,31 @@ pub fn run(plan: &Plan, profile: &Profile, ev: &EventArc, dry_run: bool) -> Resu
                     // the same plan (one discovery, one selection).
                     let nested_plan: Vec<crate::subvol::SendTargetResolved> =
                         match &it.spec {
-                            SourceSpec::Tree { subvolumes, per, .. } => nested_send_targets(
-                                &it
-                                    .tree
-                                    .as_ref()
-                                    .map(|p| p.display().to_string())
-                                    .unwrap_or_default(),
-                                subvolumes,
-                                per,
-                                profile.engines.zstd_level,
-                                &it.category,
-                                &it.name,
-                            ),
+                            SourceSpec::Tree { subvolumes, per, .. } => {
+                                // #12: every OTHER tree source's path counts as
+                                // coverage — its base stream owns that tree.
+                                let covered_by: Vec<String> = plan
+                                    .items
+                                    .iter()
+                                    .filter(|o| o.idx != it.idx)
+                                    .filter_map(|o| {
+                                        o.tree.as_ref().map(|p| p.display().to_string())
+                                    })
+                                    .collect();
+                                nested_send_targets(
+                                    &it
+                                        .tree
+                                        .as_ref()
+                                        .map(|p| p.display().to_string())
+                                        .unwrap_or_default(),
+                                    subvolumes,
+                                    per,
+                                    profile.engines.zstd_level,
+                                    &it.category,
+                                    &it.name,
+                                    &covered_by,
+                                )
+                            }
                             _ => Vec::new(),
                         };
                     // Swap-aware exclusion (TODO #8b): btrfs refuses CoW
@@ -1674,10 +1687,19 @@ pub fn run(plan: &Plan, profile: &Profile, ev: &EventArc, dry_run: bool) -> Resu
     // ---- RESTORE.sh — part of the session, not a separate step ------------
     // A dead machine cannot run `keel restore` — the offline script must be
     // generated here, while the day dir is complete and the source is alive.
+    // #15: generated even on a partial run (banner inside), skipped only when
+    // there is no gpt capture at all.
+    let failed_sources: Vec<String> = manifest
+        .entries
+        .iter()
+        .filter(|e| e.methods.iter().any(|m| !m.ok))
+        .map(|e| e.name.clone())
+        .collect();
     match write_restore_script(
         &day,
         manifest.complete,
         manifest.entries.iter().any(|e| e.kind == "gpt"),
+        &failed_sources,
         ev,
     ) {
         Ok(_) => {}
@@ -1754,18 +1776,14 @@ pub fn run(plan: &Plan, profile: &Profile, ev: &EventArc, dry_run: bool) -> Resu
 
 /// Generate RESTORE.sh for a finished day dir. Part of the backup session:
 /// a dead machine cannot run `keel restore`, so the offline script is made
-/// while the source still works. Ok(true) = written, Ok(false) = skipped
-/// (legitimately: incomplete run, or a profile without a bare-metal gpt
-/// source — e.g. borg-only offsite, where there is nothing to restore
-/// offline), Err = generation/write failed (the run must be marked failed).
-fn write_restore_script(day: &Path, complete: bool, has_gpt: bool, ev: &EventArc) -> Result<bool, String> {
-    if !complete {
-        emit(
-            ev,
-            &RunEvent::Note("run incomplete — no RESTORE.sh (a partial restore script would be worse than none)".into()),
-        );
-        return Ok(false);
-    }
+/// while the source still works. #15 (2026-12-13): the gate was relaxed — a
+/// partial run (some source without a successful method) still gets its
+/// RESTORE.sh, but with a loud PARTIAL banner at the top; refusing to write
+/// it stranded the user with a dead machine and no offline path at all.
+/// Ok(true) = written, Ok(false) = skipped (legitimately: a profile without
+/// a bare-metal gpt source — e.g. borg-only offsite, where there is nothing
+/// to restore offline), Err = generation/write failed (run marked failed).
+fn write_restore_script(day: &Path, complete: bool, has_gpt: bool, failed: &[String], ev: &EventArc) -> Result<bool, String> {
     if !has_gpt {
         emit(
             ev,
@@ -1773,7 +1791,18 @@ fn write_restore_script(day: &Path, complete: bool, has_gpt: bool, ev: &EventArc
         );
         return Ok(false);
     }
-    let script = crate::restore::generate(day).map_err(|e| format!("{e:#}"))?;
+    let mut script = crate::restore::generate(day).map_err(|e| format!("{e:#}"))?;
+    if !complete {
+        script = with_partial_banner(&script, failed);
+        emit(
+            ev,
+            &RunEvent::Note(
+                "⚠⚠⚠  PARTIAL RUN — RESTORE.sh generated WITH a PARTIAL banner: one or more \
+                 sources have no successful method (see manifest.yaml). The script still works, \
+                 but restoring from this day may leave the system missing data.".into(),
+            ),
+        );
+    }
     let rs = day.join("RESTORE.sh");
     let lines = script.lines().count();
     std::fs::write(&rs, &script).map_err(|e| e.to_string())?;
@@ -1797,6 +1826,29 @@ fn write_restore_script(day: &Path, complete: bool, has_gpt: bool, ev: &EventArc
         )),
     );
     Ok(true)
+}
+
+/// #15: prepend the PARTIAL banner right after the shebang, so anyone who
+/// opens RESTORE.sh on the live USB sees immediately that this day is
+/// incomplete. Pure string work — tested separately from the file IO.
+fn with_partial_banner(script: &str, failed: &[String]) -> String {
+    let mut banner = String::from(
+        "# =====================================================================\n\
+#  ***  PARTIAL RUN — THIS DAY'S BACKUP IS INCOMPLETE  ***\n\
+#  One or more sources have NO successful method — see manifest.yaml\n\
+#  (complete: false, and entries whose methods show ok: false).\n",
+    );
+    if !failed.is_empty() {
+        banner.push_str(&format!("#  Sources with failed methods: {}\n", failed.join(", ")));
+    }
+    banner.push_str(
+        "#  Restoring from this script may leave the system missing data.\n\
+# =====================================================================\n",
+    );
+    match script.split_once('\n') {
+        Some((first, rest)) => format!("{first}\n{banner}{rest}"),
+        None => format!("{script}\n{banner}"),
+    }
 }
 
 fn engine_label(k: MethodKind) -> String {
@@ -1863,6 +1915,7 @@ fn nested_send_targets(
     default_zstd: u8,
     category: &str,
     source_name: &str,
+    covered_by: &[String],
 ) -> Vec<crate::subvol::SendTargetResolved> {
     if source.is_empty() {
         return Vec::new();
@@ -1875,6 +1928,10 @@ fn nested_send_targets(
     let src_dev = crate::detect::device_of(source);
     let discovered: Vec<String> = crate::detect::find_nested_subvolumes(&[source])
         .into_iter()
+        // #12 dedup: subvolumes another source in this profile already backs
+        // up as its own tree source are not sent again from here (bedroom-PC:
+        // /mnt/hdd standalone + nested under / would duplicate ~33 GB).
+        .filter(|subvol| !covered_by.iter().any(|o| crate::subvol::covered_by_source(subvol, o)))
         .filter(|subvol| {
             match (src_dev.as_deref(), crate::detect::device_of(subvol).as_deref()) {
                 (Some(a), Some(b)) => a == b,
@@ -2246,13 +2303,36 @@ entries:
         .unwrap();
 
         let ev: EventArc = Arc::new(Mutex::new(|_: &RunEvent| {}));
-        assert!(write_restore_script(&day, true, true, &ev).unwrap(), "must be written");
+        assert!(write_restore_script(&day, true, true, &[], &ev).unwrap(), "must be written");
         let rs = std::fs::read_to_string(day.join("RESTORE.sh")).unwrap();
         assert!(rs.starts_with("#!"), "must be a shell script, got: {}…", &rs[..20.min(rs.len())]);
+        assert!(!rs.contains("PARTIAL"), "a complete run must NOT carry the banner");
         assert_eq!(mode_of(&day.join("RESTORE.sh")), "600", "sealed like any artifact");
-        // legit skips: no gpt source (borg-only offsite), or an incomplete run
-        assert!(!write_restore_script(&day, true, false, &ev).unwrap(), "must skip (no gpt)");
-        assert!(!write_restore_script(&day, false, true, &ev).unwrap(), "must skip (incomplete)");
+        // legit skip: no gpt source (borg-only offsite) — nothing to restore offline
+        assert!(!write_restore_script(&day, true, false, &[], &ev).unwrap(), "must skip (no gpt)");
+        // #15: an incomplete run STILL gets its script — with the PARTIAL banner.
+        let failed = vec!["home".to_string(), "mnt-data".to_string()];
+        assert!(write_restore_script(&day, false, true, &failed, &ev).unwrap(), "partial run must still write");
+        let rs = std::fs::read_to_string(day.join("RESTORE.sh")).unwrap();
+        assert!(rs.starts_with("#!"), "still a shell script");
+        assert!(rs.contains("PARTIAL RUN"), "partial script must carry the banner");
+        assert!(rs.contains("home, mnt-data"), "banner must list the failed sources");
         let _ = std::fs::remove_dir_all(&day);
+    }
+
+    #[test]
+    fn partial_banner_goes_right_after_shebang() {
+        let s = "#!/usr/bin/env bash\necho hi\n";
+        let failed = vec!["rootfs".to_string()];
+        let b = with_partial_banner(s, &failed);
+        assert!(b.starts_with("#!/usr/bin/env bash\n# =="), "banner must sit under the shebang");
+        assert!(b.contains("PARTIAL RUN"));
+        assert!(b.contains("Sources with failed methods: rootfs"), "failed sources listed");
+        assert!(b.ends_with("echo hi\n"), "original body preserved");
+        // no trailing newline / single line: banner still lands after line one
+        let b2 = with_partial_banner("#!/x", &[]);
+        assert!(b2.starts_with("#!/x\n"));
+        assert!(b2.contains("PARTIAL RUN"));
+        assert!(!b2.contains("Sources with failed methods"), "empty list adds no line");
     }
 }

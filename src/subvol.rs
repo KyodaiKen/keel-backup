@@ -203,6 +203,35 @@ pub fn send_targets_for(
         .collect()
 }
 
+/// True when `abs` (a discovered nested subvolume path) is covered by
+/// another source path `other` in the same profile: either the same path, or
+/// inside it (segment boundary — `/mnt/hdd` is covered by `/mnt`, but not by
+/// `/mnt2`).
+pub fn covered_by_source(abs: &str, other: &str) -> bool {
+    if other == "/" {
+        return true; // the filesystem root covers every tree below it
+    }
+    let other = other.trim_end_matches('/');
+    if other.is_empty() {
+        return false;
+    }
+    let abs = abs.trim_end_matches('/');
+    abs == other || abs.starts_with(&format!("{other}/"))
+}
+
+/// #12 dedup: drop discovered subvolume paths that another source in the
+/// profile already backs up as its own tree source. Without this, a source
+/// like `/mnt` (standalone) plus `/` (nested prober) sends the same trees
+/// twice — bedroom-PC lost ~33 GB to exactly that. A source entry means the
+/// path has its own base stream; the nested plan must not repeat it.
+pub fn dedup_covered(discovered: &[String], covered_by: &[String]) -> Vec<String> {
+    discovered
+        .iter()
+        .filter(|abs| !covered_by.iter().any(|o| covered_by_source(abs, o)))
+        .cloned()
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -421,5 +450,34 @@ mod tests {
             plan.iter().map(|t| t.name.clone()).collect::<Vec<_>>(),
             names(&["home", "var", "var/lib"])
         );
+    }
+
+    #[test]
+    fn covered_by_source_matches_equal_or_under_only() {
+        // bedroom-PC shape: /mnt/hdd is covered by standalone source /mnt.
+        assert!(covered_by_source("/mnt/hdd", "/mnt"));
+        assert!(covered_by_source("/mnt", "/mnt"));
+        // segment boundary: /mnt2 is NOT under /mnt.
+        assert!(!covered_by_source("/mnt2", "/mnt"));
+        // parents are not covered by children: /mnt is not under /mnt/hdd.
+        assert!(!covered_by_source("/mnt", "/mnt/hdd"));
+        // trailing slashes on either side don't change anything.
+        assert!(covered_by_source("/mnt/hdd/", "/mnt/"));
+        // root covers everything below it; empty other covers nothing.
+        assert!(covered_by_source("/mnt", "/"));
+        assert!(!covered_by_source("/mnt", ""));
+    }
+
+    #[test]
+    fn dedup_covered_drops_subvols_of_standalone_sources() {
+        let disc = names(&["/", "/mnt", "/mnt/hdd", "/home"]);
+        let covered_by = names(&["/mnt"]);
+        assert_eq!(
+            dedup_covered(&disc, &covered_by),
+            names(&["/", "/home"])
+        );
+        // no covering sources → nothing dropped; empty discovery stays empty.
+        assert_eq!(dedup_covered(&disc, &[]), disc);
+        assert!(dedup_covered(&[], &["/mnt".into()]).is_empty());
     }
 }
