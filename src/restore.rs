@@ -1199,8 +1199,11 @@ mkfs_one() {
             step "mkfs.btrfs $dev $LFLAG"
             # shellcheck disable=SC2086
             mkfs.btrfs -f -q $LFLAG "$dev"
+            # btrfstune -U PROMPTS ("are you sure? [y/N]") without -f — on a
+            # TTY it blocks mid-restore, non-interactively it cancels itself
+            # and leaves a random UUID (→ emergency shell on first boot).
             if [ -n "$uuid" ]; then
-                btrfstune -U "$uuid" "$dev" || echo "  WARN: could not stamp btrfs UUID on $dev — fstab UUID= may not match"
+                btrfstune -f -U "$uuid" "$dev" || echo "  WARN: could not stamp btrfs UUID on $dev — fstab UUID= may not match"
             fi
             ;;
         ext4)
@@ -2416,8 +2419,9 @@ entries:
         assert!(s.contains("mkfs.xfs -f -q $LFLAG \"$dev\""));
         assert!(s.contains("xfs_admin -U \"$uuid\" \"$dev\""));
 
-        // btrfs + swap
+        // btrfs + swap — btrfstune needs -f or it prompts/cancels
         assert!(s.contains("mkfs.btrfs -f -q $LFLAG \"$dev\""));
+        assert!(s.contains("btrfstune -f -U \"$uuid\" \"$dev\""), "btrfstune must not prompt");
         assert!(s.contains("mkswap -U \"$uuid\" \"$dev\""));
 
         // UUID-stamp failures are loud, never a silent `|| true`
