@@ -41,11 +41,43 @@ system.
 - TUI: capabilities / plan / profile / live log — start a run with Enter
 - CLI: `keel run` with `indicatif` counters, `--dry-run`, `-y`
 
+## Restore
+
+Every backup day carries a `manifest.yaml` receipt; `keel restore --day <dir>`
+reads it and generates a self-contained **`RESTORE.sh`** (no keel, no network —
+just the script + the day dir). Run it as root from any Linux live image:
+
+```sh
+./RESTORE.sh --disk /dev/nvme0n1 [--yes]
+# separate captured filesystems go to user-chosen targets:
+./RESTORE.sh --disk /dev/nvme0n1 --fs-disk data=/dev/nvme0n1 --fs-disk data=/dev/nvme2n1
+```
+
+The script wipes the target disk, recreates the captured GPT layout (original
+partition GUIDs), recreates filesystems with the captured labels + UUIDs, then
+places every captured tree:
+
+| captured source | restore |
+|---|---|
+| btrfs root, named subvolume | receive + rename to the captured name (fstab `subvol=` works first boot) |
+| btrfs root, top-level | receive + flatten |
+| btrfs subvolume, same fs as root | receive + rename into place |
+| btrfs, separate (multi-device) filesystem | `--fs-disk` per member; recreates the RAID profile, stamps the UUID, receives |
+| ext4/xfs, separate filesystem | `--fs-disk name=/dev/disk`; mkfs + UUID/label stamp + tar unpack |
+| ext4/xfs tree, same fs as root | tar unpack into the restored root at the source path |
+| squashfs / tar artifacts | unsquashfs / tar unpack (any filesystem) |
+| zfs / f2fs / ufs | manual hint with the exact create/mount/unpack path |
+| borg-only sources | offsite by design — extract from the repo |
+
+Device names are never trusted: the target disk is a CLI argument, separate
+filesystems are `--fs-disk` arguments, and UUIDs/labels are stamped from the
+manifest so the restored fstab resolves.
+
 ## Later phases
 
 1. ~~tar+zstd engine (non-btrfs trees)~~ ✅ · ~~squashfs engine~~ ✅
 2. ~~borg (env-file passphrase)~~ ✅ · ~~pg-dump, podman-save, systemd state~~ ✅
-3. GPT/EFI/creds bare-metal dump + **generated live-media restore script**
+3. ~~GPT/EFI/creds bare-metal dump + generated live-media restore script~~ ✅
 4. `musl` static binary, packaging
 
 ## Quick start
