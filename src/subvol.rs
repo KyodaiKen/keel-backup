@@ -63,8 +63,12 @@ pub fn order_ancestors_first(names: &[String]) -> Vec<String> {
 ///
 /// Guarantees:
 /// - Ancestors precede descendants (receive-safe order).
-/// - Ancestors of a selected subvolume are auto-included (a child can't be
-///   restored without its parent).
+/// - Ancestors of a selected subvolume that are themselves discovered
+///   subvolumes are auto-included (a child can't be restored without its
+///   parent subvolume chain). Ancestors that are plain directories (not in
+///   `discovered`) are NOT send targets — snapshotting them fails with
+///   "Not a Btrfs subvolume" (bedroom-PC: `/mnt` is a directory, `/mnt/data`
+///   a subvolume); the child's own send stream carries its full path.
 /// - Names in `selection` that aren't in `discovered` are dropped (a name
 ///   that doesn't exist can't be sent); empty names are ignored.
 /// - Each subvolume's zstd level = its `per:` override, else `default_zstd`.
@@ -85,11 +89,14 @@ pub fn send_plan(
     };
     chosen.retain(|n| !n.trim().is_empty());
 
-    // 2) Auto-include ancestors of every chosen subvolume.
+    // 2) Auto-include ancestors of every chosen subvolume — but only those
+    // that are themselves real subvolumes (present in `discovered`). An
+    // ancestor that is just a directory inside its parent subvolume is not
+    // sendable; snapshotting it fails ("Not a Btrfs subvolume", EINVAL).
     let mut with_ancestors: Vec<String> = chosen.clone();
     for n in &chosen {
         for a in ancestors(n) {
-            if !with_ancestors.contains(&a) {
+            if discovered.contains(&a) && !with_ancestors.contains(&a) {
                 with_ancestors.push(a);
             }
         }
@@ -318,6 +325,51 @@ mod tests {
         assert_eq!(
             plan.iter().map(|t| t.name.clone()).collect::<Vec<_>>(),
             names(&["var", "var/lib", "var/lib/machines"])
+        );
+    }
+
+    #[test]
+    fn plain_directory_ancestors_are_not_send_targets() {
+        // bedroom-PC regression: `mnt` is a plain directory, `mnt/data` a
+        // real subvolume. The old code auto-included `mnt` as an ancestor and
+        // the snapshot failed with EINVAL, killing the whole run. Only
+        // ancestors that are themselves discovered subvolumes are included.
+        let disc = names(&["home", "mnt/data"]);
+        let plan = send_plan(
+            &disc,
+            &SubvolumeSelection::List(names(&["mnt/data"])),
+            &[],
+            3,
+        );
+        assert_eq!(
+            plan.iter().map(|t| t.name.clone()).collect::<Vec<_>>(),
+            names(&["mnt/data"])
+        );
+        // Same via All: `mnt` must never appear.
+        let plan_all = send_plan(&disc, &SubvolumeSelection::All, &[], 3);
+        assert_eq!(
+            plan_all.iter().map(|t| t.name.clone()).collect::<Vec<_>>(),
+            names(&["home", "mnt/data"])
+        );
+    }
+
+    #[test]
+    fn mixed_chain_real_and_plain_ancestors() {
+        // `var` and `var/lib` are real subvolumes; `var/lib/machines` is a
+        // subvolume whose parent chain is entirely real → all included.
+        // `srv/x` is a subvolume under a plain directory `srv` → only `srv/x`.
+        let disc = names(&["var", "var/lib", "var/lib/machines", "srv/x"]);
+        let plan = send_plan(
+            &disc,
+            &SubvolumeSelection::List(names(&["var/lib/machines", "srv/x"])),
+            &[],
+            3,
+        );
+        // depth-then-lex order: var(0) · srv/x, var/lib(1) · var/lib/machines(2);
+        // every ancestor still precedes its descendants.
+        assert_eq!(
+            plan.iter().map(|t| t.name.clone()).collect::<Vec<_>>(),
+            names(&["var", "srv/x", "var/lib", "var/lib/machines"])
         );
     }
 
