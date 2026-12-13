@@ -402,6 +402,18 @@ fn open_picker(st: &mut State) {
     st.picker = Some(Pick { devices: devs, sel: 0, scroll: 0 });
 }
 
+/// Status-message tone (#7b): the message inherits the run outcome —
+/// red after a failed run, green after a clean one, plain bold otherwise
+/// (e.g. while running, or for profile-edit messages).
+fn msg_style(running: bool, run_done: Option<bool>) -> Style {
+    let fg = match (running, run_done) {
+        (false, Some(false)) => Color::Red,
+        (false, Some(true)) => Color::Green,
+        _ => Color::Reset,
+    };
+    Style::default().fg(fg).add_modifier(Modifier::BOLD)
+}
+
 fn render(f: &mut Frame, st: &State) {
     let tabs = Tabs::new(TABS).select(st.tab).style(
         Style::default()
@@ -438,7 +450,7 @@ fn render(f: &mut Frame, st: &State) {
         f.render_widget(
             Paragraph::new(Line::styled(
                 format!("   {text}"),
-                Style::default().add_modifier(Modifier::BOLD),
+                msg_style(st.running, st.run_done),
             )),
             chunks[2],
         );
@@ -1316,6 +1328,19 @@ retention:
     /// (e.g. the root check). The Err used to be dropped, leaving an EMPTY
     /// log under "run finished with errors ✘ — see log". Now the full
     /// context chain lands in the log, in red, and the status is FAILED.
+    #[test]
+    fn msg_style_tone_matches_run_outcome() {
+        // #7b: status-message color tracks the run outcome.
+        assert_eq!(msg_style(false, Some(false)).fg, Some(Color::Red));
+        assert_eq!(msg_style(false, Some(true)).fg, Some(Color::Green));
+        // running (or no run yet) stays plain bold.
+        assert_eq!(msg_style(true, None).fg, Some(Color::Reset));
+        assert_eq!(msg_style(false, None).fg, Some(Color::Reset));
+        assert_eq!(msg_style(true, Some(true)).fg, Some(Color::Reset));
+        // bold in every case.
+        assert_eq!(msg_style(false, Some(false)).add_modifier, Modifier::BOLD);
+    }
+
     #[test]
     fn finish_run_err_before_first_event_lands_in_the_log() {
         let mut st = State::new(None);
