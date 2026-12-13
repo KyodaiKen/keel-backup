@@ -438,13 +438,57 @@ fn cmd_run(profile_ref: Option<&str>, dry_run: bool, yes: bool, json_events: boo
     };
     let bars2: Vec<(usize, ProgressBar)> = bars.clone();
 
+    // Run-total bar (keel #9): added LAST so MultiProgress draws it at the
+    // bottom — Σ finite estimates (length) vs Σ actual raw bytes moved
+    // (position). Engines without a byte signal (borg/plain) contribute 0
+    // and stay honestly unfilled.
+    let total_bar: Option<ProgressBar> = if dry_run {
+        None
+    } else {
+        let b = mp.add(ProgressBar::new(u64::MAX));
+        b.set_style(
+            ProgressStyle::with_template("{spinner} {msg}  |  {bytes}  →  {prefix}")
+                .unwrap()
+                .tick_chars("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"),
+        );
+        b.set_message("RUN TOTAL".to_string());
+        Some(b)
+    };
+
     // Per-source progress state owned by the sink closure (FnMut state):
     // finite total estimate + start instant (the ETA rate base spans all
-    // streams of one source).
+    // streams of one source) + the current raw position (run-total weight).
     let mut totals: BTreeMap<usize, u64> = BTreeMap::new();
     let mut starts: BTreeMap<usize, Instant> = BTreeMap::new();
+    let mut cur_raw: BTreeMap<usize, u64> = BTreeMap::new();
+    let mut run_total: u64 = 0;
+    let mut run_done_raw: u64 = 0;
+    let run_start = Instant::now();
+
+    // Paint the run-total bar from the accumulated state (kept in one place:
+    // every event that changes the numerics refreshes it).
+    fn paint_total(tb: &Option<ProgressBar>, run_total: u64, done: u64, elapsed: Duration) {
+        let Some(tb) = tb else { return };
+        if run_total == 0 {
+            tb.set_length(u64::MAX); // count-up until estimates land
+        } else {
+            tb.set_length(run_total);
+        }
+        tb.set_position(done);
+        let mut prefix = format!("{} moved", engine::human(done));
+        if run_total > 0 {
+            if let Some(p) = progress::pct(done, run_total) {
+                prefix = format!("{prefix} · {p:.0}%");
+                if let Some(e) = progress::eta(done, run_total, elapsed) {
+                    prefix = format!("{prefix} · ETA {}", progress::fmt_duration(e));
+                }
+            }
+        }
+        tb.set_prefix(prefix);
+    }
 
     let sink: EventArc = Arc::new(Mutex::new(move |e: &RunEvent| {
+        let in_flight: u64 = cur_raw.values().sum();
         match e {
             RunEvent::Note(s) => println!("   · {s}"),
             RunEvent::Destination(s) => println!("   ▸ {s}"),
@@ -460,12 +504,15 @@ fn cmd_run(profile_ref: Option<&str>, dry_run: bool, yes: bool, json_events: boo
             RunEvent::SourceTotal { idx, total } => {
                 if let Some(t) = total {
                     totals.insert(*idx, *t);
+                    run_total += t;
                     if let Some((_, b)) = bars2.iter().find(|(i, _)| i == idx) {
                         b.set_length(*t);
                     }
+                    paint_total(&total_bar, run_total, run_done_raw + in_flight, run_start.elapsed());
                 }
             }
             RunEvent::Progress { idx, raw, written } => {
+                cur_raw.insert(*idx, *raw);
                 if let Some((_, b)) = bars2.iter().find(|(i, _)| i == idx) {
                     b.set_position(*raw);
                     let start = starts.get(idx).copied().unwrap_or_else(Instant::now);
@@ -479,6 +526,8 @@ fn cmd_run(profile_ref: Option<&str>, dry_run: bool, yes: bool, json_events: boo
                     }
                     b.set_prefix(prefix);
                 }
+                let inflight = cur_raw.values().sum::<u64>();
+                paint_total(&total_bar, run_total, run_done_raw + inflight, run_start.elapsed());
             }
             // Per-stream completion: the line prints once per stream, but the
             // bar only completes when EVERY stream of the source is done.
@@ -489,18 +538,33 @@ fn cmd_run(profile_ref: Option<&str>, dry_run: bool, yes: bool, json_events: boo
                 if let Some((_, b)) = bars2.iter().find(|(i, _)| i == idx) {
                     b.finish_and_clear();
                 }
+                totals.remove(idx);
+                starts.remove(idx);
+                cur_raw.remove(idx);
                 eprintln!("   ✘ failed: {err}");
             }
-            RunEvent::SourceDone { idx } => {
+            RunEvent::SourceDone { idx, raw, .. } => {
                 if let Some((_, b)) = bars2.iter().find(|(i, _)| i == idx) {
                     b.finish_and_clear();
                 }
                 totals.remove(idx);
                 starts.remove(idx);
+                cur_raw.remove(idx);
+                // Actual bytes moved → run-total numerator (keel #9).
+                run_done_raw += raw;
+                let inflight = cur_raw.values().sum::<u64>();
+                paint_total(&total_bar, run_total, run_done_raw + inflight, run_start.elapsed());
             }
             RunEvent::Manifest(s) => println!("   ▸ manifest: {s}"),
             RunEvent::Retained(s) => println!("   ▸ {s}"),
-            RunEvent::Done => println!("   ✔ run complete"),
+            RunEvent::Done => {
+                // Final frame: the run-total bar completes before mp.clear()
+                // wipes the display.
+                if run_total > 0 {
+                    paint_total(&total_bar, run_total, run_total, run_start.elapsed());
+                }
+                println!("   ✔ run complete");
+            }
         }
     }));
 

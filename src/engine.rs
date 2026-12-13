@@ -476,8 +476,52 @@ pub struct SquashfsConfig<'a> {
     pub out: &'a Path,
     /// zstd level for `-Xcompression-level` (mksquashfs bundles zstd).
     pub zstd_level: u8,
-    /// raw_estimate, compressed_so_far
+    /// raw bytes moved (estimate × finished block fraction), image bytes so
+    /// far. Driven by `mksquashfs -progress` on stdout — but that only
+    /// reaches a pipe INCREMENTALLY when stdout is unbuffered: `stdbuf -o0`
+    /// (Linux, probed 2026-12-13: `[===|===] 19200/29473 65%` mid-run) or a
+    /// TTY. Without it (e.g. BSD, no stdbuf) the callback never fires and
+    /// the UI bar stays indeterminate until the stream finishes — the
+    /// preflight SourceTotal estimate still weights the run-total bar.
     pub on_progress: &'a dyn Fn(u64, u64),
+}
+
+/// Parse one `mksquashfs -progress` segment:
+/// `[======|      ] 19200/29473  65%` → `Some((done, total))` work units.
+///
+/// Manual scan (no regex dep): the first `digits/digits` pair — the bracket
+/// bar itself never contains digits. `None` for segments without a counter
+/// (header/footer text) or a zero total (nothing to divide by).
+pub fn parse_squashfs_progress(seg: &str) -> Option<(u64, u64)> {
+    let b = seg.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if !b[i].is_ascii_digit() {
+            i += 1;
+            continue;
+        }
+        let s1 = i;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i < b.len() && b[i] == b'/' {
+            let s2 = i + 1;
+            i = s2;
+            while i < b.len() && b[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i > s2 {
+                let (ds, ts) = seg[s1..i].split_once('/')?;
+                let done: u64 = ds.parse().ok()?;
+                let total: u64 = ts.parse().ok()?;
+                if total > 0 {
+                    return Some((done, total));
+                }
+                return None;
+            }
+        }
+    }
+    None
 }
 
 /// `mksquashfs <src> <out> -quiet -comp zstd -Xcompression-level N
@@ -503,6 +547,7 @@ pub fn squashfs(cfg: &SquashfsConfig) -> Result<SentStream> {
     args.push(cfg.src.to_string_lossy().to_string());
     args.push(cfg.out.to_string_lossy().to_string());
     args.push("-quiet".into());
+    args.push("-progress".into());
     args.extend(["-comp".into(), "zstd".into()]);
     args.extend(["-Xcompression-level".into(), cfg.zstd_level.to_string()]);
     if !cfg.excludes.is_empty() {
@@ -513,22 +558,81 @@ pub fn squashfs(cfg: &SquashfsConfig) -> Result<SentStream> {
         }
     }
 
-    let mut mksq = Command::new("mksquashfs")
-        .args(&args)
-        .stdout(Stdio::null())
+    // `stdbuf -o0` when available (Linux): mksquashfs's libc buffers a
+    // non-TTY stdout until exit otherwise (probed 2026-12-13), and the
+    // progress parser would only ever see the final 100% line.
+    let mut cmd = match crate::detect::which("stdbuf") {
+        Some(_) => {
+            let mut c = Command::new("stdbuf");
+            c.arg("-o0");
+            c
+        }
+        None => Command::new("mksquashfs"),
+    };
+    cmd.arg("mksquashfs").args(&args);
+    let mut mksq = cmd
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .context("failed to spawn mksquashfs")?;
 
-    // Progress: the image file grows as blocks are written.
+    // Progress reader: drains the `-progress` pipe (a full pipe would block
+    // mksquashfs), splits on \r/\n, and ships (done, total) pairs to the
+    // polling loop below, which turns them into raw-bytes callbacks. The
+    // callback itself stays on the main thread — `&dyn Fn` is not Send.
+    let (ptx, prx) = std::sync::mpsc::channel::<(u64, u64)>();
+    let stdout_h = mksq.stdout.take().expect("stdout piped");
+    let reader = std::thread::spawn(move || {
+        use std::io::Read;
+        let mut r = stdout_h;
+        let mut acc: Vec<u8> = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            let n = match r.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(_) => break,
+            };
+            for &byte in &buf[..n] {
+                if byte == b'\r' || byte == b'\n' {
+                    if let Some((d, t)) =
+                        parse_squashfs_progress(&String::from_utf8_lossy(&acc))
+                    {
+                        let _ = ptx.send((d, t));
+                    }
+                    acc.clear();
+                } else {
+                    acc.push(byte);
+                }
+            }
+        }
+        // trailing segment without a newline (final 100% line)
+        if let Some((d, t)) = parse_squashfs_progress(&String::from_utf8_lossy(&acc)) {
+            let _ = ptx.send((d, t));
+        }
+    });
+
+    // Poll until the image is written, turning progress pairs into callbacks.
+    let out_p = cfg.out.to_path_buf();
     loop {
         if mksq.try_wait().ok().flatten().is_some() {
             break;
         }
-        let written = std::fs::metadata(cfg.out).map(|m| m.len()).unwrap_or(0);
-        (cfg.on_progress)(raw_estimate, written);
+        while let Ok((done, total)) = prx.try_recv() {
+            let raw = ((raw_estimate as u128) * (done as u128) / (total as u128)) as u64;
+            let written = std::fs::metadata(&out_p).map(|m| m.len()).unwrap_or(0);
+            (cfg.on_progress)(raw.min(raw_estimate), written);
+        }
         std::thread::sleep(std::time::Duration::from_millis(120));
     }
+    // Process gone: drain whatever the reader still holds (the 100% line),
+    // then make sure it exited cleanly.
+    while let Ok((done, total)) = prx.recv() {
+        let raw = ((raw_estimate as u128) * (done as u128) / (total as u128)) as u64;
+        let written = std::fs::metadata(&out_p).map(|m| m.len()).unwrap_or(0);
+        (cfg.on_progress)(raw.min(raw_estimate), written);
+    }
+    let _ = reader.join();
 
     let e_h = mksq.stderr.take();
     let status = mksq.wait().context("waiting for mksquashfs")?;
@@ -1211,6 +1315,16 @@ pub fn human(bytes: u64) -> String {
     }
 }
 
+/// Truncate `s` to at most `max` chars (char-boundary safe), adding `…`.
+pub fn trunc(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let t: String = s.chars().take(max.saturating_sub(1)).collect();
+        format!("{t}…")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1235,6 +1349,31 @@ mod tests {
         // wildcard patterns pass through untouched
         let ex2 = squashfs_excludes(&vec!["*.cache".to_string(), "dir/sub".to_string()]);
         assert_eq!(ex2, vec!["*.cache".to_string(), "dir/sub".to_string()]);
+    }
+
+    #[test]
+    fn parse_squashfs_progress_line() {
+        // Real mksquashfs -progress segment (probed 2026-12-13): bracket bar,
+        // then `done/total  pct%`.
+        assert_eq!(
+            parse_squashfs_progress(
+                "[======================================|                     ] 19200/29473  65%"
+            ),
+            Some((19200, 29473))
+        );
+        // Final line, no trailing content.
+        assert_eq!(
+            parse_squashfs_progress("[===========================================================/] 29473/29473 100%"),
+            Some((29473, 29473))
+        );
+        // Leading CR (mksquashfs rewrites one line with \r) is skipped.
+        assert_eq!(parse_squashfs_progress("\r[====|====] 5/10 50%"), Some((5, 10)));
+        // Zero total → None (nothing to divide by).
+        assert_eq!(parse_squashfs_progress("[          ] 0/0 0%"), None);
+        // No counter at all (header/footer text) → None.
+        assert_eq!(parse_squashfs_progress("mksquashfs version 4.6"), None);
+        // Digits before the pair don't confuse the first-pair scan.
+        assert_eq!(parse_squashfs_progress("file 42 of 100 [==] 7/9 77%"), Some((7, 9)));
     }
 
     #[test]

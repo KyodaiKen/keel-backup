@@ -76,7 +76,11 @@ pub struct StreamProgress {
 /// A zero/absent estimate yields [`BarMode::CountUp`] with no percentage or
 /// ETA; a positive estimate yields [`BarMode::Finite`] with both.
 pub fn snapshot(done: u64, total: Option<u64>, start: Instant) -> StreamProgress {
-    let elapsed = start.elapsed();
+    snapshot_inner(done, total, start.elapsed())
+}
+
+/// Same as [`snapshot`], with the elapsed time supplied (testability).
+fn snapshot_inner(done: u64, total: Option<u64>, elapsed: Duration) -> StreamProgress {
     match total {
         Some(t) if t > 0 => StreamProgress {
             mode: BarMode::Finite(t),
@@ -88,6 +92,25 @@ pub fn snapshot(done: u64, total: Option<u64>, start: Instant) -> StreamProgress
             pct: None,
             eta: None,
         },
+    }
+}
+
+/// Text progress bar: `▓` filled, `░` empty, `width` characters wide.
+///
+/// `None` (unknown total — or a source with no live progress signal, like
+/// squashfs/borg) renders all-`▒` indeterminate. Percentage clamps, so an
+/// overshooting stream never paints past the end.
+pub fn bar_glyphs(pct: Option<f64>, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    match pct {
+        None => "▒".repeat(width),
+        Some(p) => {
+            let filled = ((p / 100.0) * width as f64).round() as usize;
+            let filled = filled.min(width);
+            "▓".repeat(filled) + &"░".repeat(width - filled)
+        }
     }
 }
 
@@ -153,5 +176,18 @@ mod tests {
         assert_eq!(c.eta, None);
         let z = snapshot(50, Some(0), start);
         assert_eq!(z.mode, BarMode::CountUp);
+    }
+
+    #[test]
+    fn bar_glyphs_fill_empty_and_indeterminate() {
+        assert_eq!(bar_glyphs(None, 10), "▒▒▒▒▒▒▒▒▒▒");
+        assert_eq!(bar_glyphs(Some(0.0), 10), "░░░░░░░░░░");
+        assert_eq!(bar_glyphs(Some(50.0), 10), "▓▓▓▓▓░░░░░");
+        assert_eq!(bar_glyphs(Some(100.0), 10), "▓▓▓▓▓▓▓▓▓▓");
+        // overshoot clamps — never paints past the end
+        assert_eq!(bar_glyphs(Some(150.0), 4), "▓▓▓▓");
+        // rounding: 49.5% of 10 rounds to 5 filled
+        assert_eq!(bar_glyphs(Some(49.5), 10).matches('▓').count(), 5);
+        assert_eq!(bar_glyphs(Some(50.0), 0), "");
     }
 }

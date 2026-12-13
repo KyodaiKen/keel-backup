@@ -42,8 +42,11 @@ pub enum RunEvent {
     /// stream reports from 0, the pipeline adds the offset before emitting.
     Progress { idx: usize, raw: u64, written: u64 },
     /// Estimated total raw bytes for ALL streams of this source (base tree +
-    /// nested subvolume streams). `None` → the bar stays count-up. Emitted
-    /// once per source, before the first stream starts.
+    /// nested subvolume streams + every packaging method). `None` → the bar
+    /// stays count-up. Emitted ONCE per source, before the first stream
+    /// starts. Feeds both the per-source bar and the run-total bar (keel
+    /// #9): the run total weights each source by this estimate, so bigger
+    /// tasks claim more of the bar.
     SourceTotal { idx: usize, total: Option<u64> },
     /// One method finished OK. Fires once PER stream — multi-subvolume
     /// sources emit it several times; the bar completes on SourceDone.
@@ -51,8 +54,10 @@ pub enum RunEvent {
     /// One source/method failed.
     SourceFail { idx: usize, err: String },
     /// Every stream of this source finished (ok or failed) — the progress
-    /// bar for `idx` can complete now.
-    SourceDone { idx: usize },
+    /// bar for `idx` can complete now. `raw`/`written` are the bytes the
+    /// source's OK streams actually moved (failed streams contribute 0):
+    /// the run-total bar counts them toward its numerator (keel #9).
+    SourceDone { idx: usize, raw: u64, written: u64 },
     /// Manifest file written.
     Manifest(String),
     /// Retention applied.
@@ -1054,6 +1059,157 @@ pub fn run(plan: &Plan, profile: &Profile, ev: &EventArc, dry_run: bool) -> Resu
             Capture::Tree { .. } => Default::default(),
         };
 
+        // ---- preflight (keel #9): nested send targets + the finite total ----
+        // Both computed ONCE per source, before any stream starts: the
+        // per-source bar AND the run-total bar weight this source by the
+        // bytes its engines will actually move. The Btrfs arm below reuses
+        // the same target plan (one discovery, one selection).
+        let has_btrfs = it.methods.iter().any(|m| m.kind == MethodKind::Btrfs);
+        let nested_targets: Vec<crate::subvol::SendTargetResolved> = if has_btrfs {
+            let nested_plan: Vec<crate::subvol::SendTargetResolved> =
+                match &it.spec {
+                    SourceSpec::Tree { subvolumes, per, .. } => {
+                        // #12: every OTHER tree source's path counts as
+                        // coverage — its base stream owns that tree.
+                        let covered_by: Vec<String> = plan
+                            .items
+                            .iter()
+                            .filter(|o| o.idx != it.idx)
+                            .filter_map(|o| {
+                                o.tree.as_ref().map(|p| p.display().to_string())
+                            })
+                            .collect();
+                        nested_send_targets(
+                            &it
+                                .tree
+                                .as_ref()
+                                .map(|p| p.display().to_string())
+                                .unwrap_or_default(),
+                            subvolumes,
+                            per,
+                            profile.engines.zstd_level,
+                            &it.category,
+                            &it.name,
+                            &covered_by,
+                        )
+                    }
+                    _ => Vec::new(),
+                };
+            // Swap-aware exclusion (TODO #8b): btrfs refuses CoW snapshots
+            // of subvolumes whose own tree holds an active swapfile (EBUSY
+            // "Text file busy" — bedroom-PC `/swap`). Such targets are
+            // skipped with a loud note instead of killing the run; they are
+            // filtered before the estimate block so the progress total
+            // matches what will stream.
+            let active_swap = crate::swap::active();
+            if active_swap.is_empty() {
+                nested_plan
+            } else {
+                let (keep, skipped): (Vec<_>, Vec<_>) = nested_plan
+                    .into_iter()
+                    .partition(|t| !crate::swap::blocks_snapshot(&t.abs_path, &active_swap));
+                for t in &skipped {
+                    emit(
+                        ev,
+                        &RunEvent::Note(format!(
+                            "skipping {} — its tree holds active swap (snapshot would fail with EBUSY); swapoff it first if it must be backed up",
+                            t.abs_path
+                        )),
+                    );
+                }
+                keep
+            }
+        } else {
+            Vec::new()
+        };
+
+        // ---- finite total for the bars (keel #9) ---------------------------
+        // ONE SourceTotal per source, before any stream starts: the sum of
+        // the per-method estimates, so a source with several packaging
+        // methods is weighted by the bytes ALL of them will stream (btrfs +
+        // tar = both). borg has no byte signal (no on_progress, repo-side
+        // dedup) → contributes 0; its chunk of the run-total bar stays
+        // unfilled, honestly.
+        let mut est: u64 = 0;
+        if has_btrfs {
+            // Deterministic exclusion set (keel #10): the tree walk must
+            // never count bytes its own streams don't own. Nested
+            // subvolumes get their own send streams (counted below), other
+            // tree sources own their trees (#12 coverage), and every live
+            // mount point under the source tree is someone else's
+            // filesystem. The old st_dev-only xdev check was kernel
+            // behaviour, not a guarantee — bedroom-PC's rootfs estimate
+            // swept nested subvolumes in and the bar stalled at a fraction
+            // of the real total. st_dev stays as a second line of defence
+            // (unmounted subvolumes).
+            let mut excl: Vec<std::path::PathBuf> = Vec::new();
+            for t in &nested_targets {
+                excl.push(std::path::PathBuf::from(&t.abs_path));
+            }
+            for o in &plan.items {
+                if o.idx != it.idx {
+                    if let Some(t) = &o.tree {
+                        excl.push(t.clone());
+                    }
+                }
+            }
+            if let Some(tree) = &it.tree {
+                excl.extend(crate::estimate::mount_points_under(tree));
+            }
+            // OnDisk basis: btrfs send streams extents, not logical size —
+            // holes and fs-level compression must not inflate the
+            // denominator (hardlinks deduped).
+            let opts = crate::estimate::EstimateOpts {
+                exclude: &excl,
+                basis: crate::estimate::SizeBasis::OnDisk,
+                xdev: true,
+            };
+            if let Some(tree) = &it.tree {
+                est += crate::estimate::estimate_tree_bytes_with(tree, &opts);
+            }
+            for t in &nested_targets {
+                est += crate::estimate::estimate_tree_bytes_with(
+                    std::path::Path::new(&t.abs_path),
+                    &opts,
+                );
+            }
+        }
+        if it.methods.iter().any(|m| m.kind == MethodKind::Tar) {
+            // The tar archive layout, calibrated byte-exact against GNU
+            // tar 1.35 (headers + 512-rounded data + 10240 block padding,
+            // hardlinks once, sparse files at full size — tar to a pipe
+            // doesn't detect them). Walks what tar reads: the snapshot or
+            // capture dir, with the profile's tar excludes applied.
+            est += crate::estimate::estimate_tar_bytes(src, &it.excludes);
+        }
+        if it.methods.iter().any(|m| m.kind == MethodKind::Squashfs) {
+            // Matches the engine's `du -sb` raw estimate: apparent sizes,
+            // hardlinks deduped, mounts CROSSED (du -sb has no -x, and so
+            // does mksquashfs), excludes NOT pruned — the engine's du
+            // counts excluded files too, so denominator and numerator stay
+            // on the same basis.
+            est += crate::estimate::estimate_tree_bytes_with(
+                src,
+                &crate::estimate::EstimateOpts {
+                    exclude: &[],
+                    basis: crate::estimate::SizeBasis::Apparent,
+                    xdev: false,
+                },
+            );
+        }
+        emit(ev, &RunEvent::SourceTotal {
+            idx: it.idx,
+            total: if est > 0 { Some(est) } else { None },
+        });
+
+        // Cumulative raw bytes across this source's streams — every method,
+        // base + nested: each stream's on_progress reports from 0, the
+        // pipeline adds the offset before emitting. Also the SourceDone
+        // payload — the run-total bar's numerator (keel #9). Only OK streams
+        // accumulate: failed work doesn't advance the bar.
+        let mut src_raw_cum: u64 = 0;
+        let mut src_written_cum: u64 = 0;
+
         for m in &it.methods {
             match m.kind {
                 MethodKind::Plain => {
@@ -1085,118 +1241,6 @@ pub fn run(plan: &Plan, profile: &Profile, ev: &EventArc, dry_run: bool) -> Resu
                     );
                 }
                 MethodKind::Btrfs => {
-                    // ---- preflight: nested send targets + finite total ----
-                    // Computed before any stream starts so the progress bar
-                    // knows its total up front; the nested loop below reuses
-                    // the same plan (one discovery, one selection).
-                    let nested_plan: Vec<crate::subvol::SendTargetResolved> =
-                        match &it.spec {
-                            SourceSpec::Tree { subvolumes, per, .. } => {
-                                // #12: every OTHER tree source's path counts as
-                                // coverage — its base stream owns that tree.
-                                let covered_by: Vec<String> = plan
-                                    .items
-                                    .iter()
-                                    .filter(|o| o.idx != it.idx)
-                                    .filter_map(|o| {
-                                        o.tree.as_ref().map(|p| p.display().to_string())
-                                    })
-                                    .collect();
-                                nested_send_targets(
-                                    &it
-                                        .tree
-                                        .as_ref()
-                                        .map(|p| p.display().to_string())
-                                        .unwrap_or_default(),
-                                    subvolumes,
-                                    per,
-                                    profile.engines.zstd_level,
-                                    &it.category,
-                                    &it.name,
-                                    &covered_by,
-                                )
-                            }
-                            _ => Vec::new(),
-                        };
-                    // Swap-aware exclusion (TODO #8b): btrfs refuses CoW
-                    // snapshots of subvolumes whose own tree holds an active
-                    // swapfile (EBUSY "Text file busy" — bedroom-PC `/swap`).
-                    // Such targets are skipped with a loud note instead of
-                    // killing the run; they are filtered before the estimate
-                    // block so the progress total matches what will stream.
-                    let active_swap = crate::swap::active();
-                    let nested_targets: Vec<crate::subvol::SendTargetResolved> =
-                        if active_swap.is_empty() {
-                            nested_plan
-                        } else {
-                            let (keep, skipped): (Vec<_>, Vec<_>) = nested_plan
-                                .into_iter()
-                                .partition(|t| {
-                                    !crate::swap::blocks_snapshot(&t.abs_path, &active_swap)
-                                });
-                            for t in &skipped {
-                                emit(
-                                    ev,
-                                    &RunEvent::Note(format!(
-                                        "skipping {} — its tree holds active swap (snapshot would fail with EBUSY); swapoff it first if it must be backed up",
-                                        t.abs_path
-                                    )),
-                                );
-                            }
-                            keep
-                        };
-                    {
-                        // Deterministic exclusion set (keel #10): the tree
-                        // walk must never count bytes its own streams don't
-                        // own. Nested subvolumes get their own send streams
-                        // (counted below), other tree sources own their trees
-                        // (#12 coverage), and every live mount point under
-                        // the source tree is someone else's filesystem. The
-                        // old st_dev-only xdev check was kernel behaviour,
-                        // not a guarantee — bedroom-PC's rootfs estimate
-                        // swept nested subvolumes in and the bar stalled at
-                        // a fraction of the real total. st_dev stays as a
-                        // second line of defence (unmounted subvolumes).
-                        let mut excl: Vec<std::path::PathBuf> = Vec::new();
-                        for t in &nested_targets {
-                            excl.push(std::path::PathBuf::from(&t.abs_path));
-                        }
-                        for o in &plan.items {
-                            if o.idx != it.idx {
-                                if let Some(t) = &o.tree {
-                                    excl.push(t.clone());
-                                }
-                            }
-                        }
-                        if let Some(tree) = &it.tree {
-                            excl.extend(crate::estimate::mount_points_under(tree));
-                        }
-                        // OnDisk basis: btrfs send streams extents, not
-                        // logical size — holes and fs-level compression must
-                        // not inflate the denominator (hardlinks deduped).
-                        let opts = crate::estimate::EstimateOpts {
-                            exclude: &excl,
-                            basis: crate::estimate::SizeBasis::OnDisk,
-                        };
-                        let mut est = 0u64;
-                        if let Some(tree) = &it.tree {
-                            est += crate::estimate::estimate_tree_bytes_with(tree, &opts);
-                        }
-                        for t in &nested_targets {
-                            est += crate::estimate::estimate_tree_bytes_with(
-                                std::path::Path::new(&t.abs_path),
-                                &opts,
-                            );
-                        }
-                        emit(ev, &RunEvent::SourceTotal {
-                            idx: it.idx,
-                            total: if est > 0 { Some(est) } else { None },
-                        });
-                    }
-                    // Cumulative raw bytes across this source's streams (base
-                    // + nested): each stream's on_progress reports from 0, the
-                    // bar shows the running total.
-                    let mut stream_cum = 0u64;
                     // btrfs-send needs a CoW snapshot: the tree's shared one,
                     // or (for a dir capture) a snapshot of the capture dir.
                     let snap: PathBuf = match &capture {
@@ -1277,7 +1321,7 @@ pub fn run(plan: &Plan, profile: &Profile, ev: &EventArc, dry_run: bool) -> Resu
                             on_progress: &|raw, written| {
                                 emit(ev, &RunEvent::Progress {
                                     idx: it.idx,
-                                    raw: stream_cum + raw,
+                                    raw: src_raw_cum + raw,
                                     written,
                                 });
                             },
@@ -1297,7 +1341,8 @@ pub fn run(plan: &Plan, profile: &Profile, ev: &EventArc, dry_run: bool) -> Resu
                                 repo: None,
                                 extra: base_extra.clone(),
                             });
-                            stream_cum += s.raw_bytes;
+                            src_raw_cum += s.raw_bytes;
+                            src_written_cum += s.size_bytes;
                             emit(
                                 ev,
                                 &RunEvent::SourceOk {
@@ -1394,7 +1439,7 @@ pub fn run(plan: &Plan, profile: &Profile, ev: &EventArc, dry_run: bool) -> Resu
                                         on_progress: &|raw, written| {
                                             emit(ev, &RunEvent::Progress {
                                                 idx: it.idx,
-                                                raw: stream_cum + raw,
+                                                raw: src_raw_cum + raw,
                                                 written,
                                             });
                                         },
@@ -1432,7 +1477,8 @@ pub fn run(plan: &Plan, profile: &Profile, ev: &EventArc, dry_run: bool) -> Resu
                                             repo: None,
                                             extra: n_extra,
                                         });
-                                        stream_cum += s.raw_bytes;
+                                        src_raw_cum += s.raw_bytes;
+                                        src_written_cum += s.size_bytes;
                                         emit(
                                             ev,
                                             &RunEvent::SourceOk {
@@ -1498,7 +1544,11 @@ pub fn run(plan: &Plan, profile: &Profile, ev: &EventArc, dry_run: bool) -> Resu
                             zstd_level: profile.engines.zstd_level,
                             zstd_threads: profile.engines.zstd_threads,
                             on_progress: &|raw, written| {
-                                emit(ev, &RunEvent::Progress { idx: it.idx, raw, written });
+                                emit(ev, &RunEvent::Progress {
+                                    idx: it.idx,
+                                    raw: src_raw_cum + raw,
+                                    written,
+                                });
                             },
                         })
                     })();
@@ -1516,6 +1566,8 @@ pub fn run(plan: &Plan, profile: &Profile, ev: &EventArc, dry_run: bool) -> Resu
                                 repo: None,
                                 extra: base_extra.clone(),
                             });
+                            src_raw_cum += s.raw_bytes;
+                            src_written_cum += s.size_bytes;
                             emit(
                                 ev,
                                 &RunEvent::SourceOk {
@@ -1646,7 +1698,11 @@ pub fn run(plan: &Plan, profile: &Profile, ev: &EventArc, dry_run: bool) -> Resu
                             out: &out_c,
                             zstd_level: profile.engines.zstd_level,
                             on_progress: &|raw, written| {
-                                emit(ev, &RunEvent::Progress { idx: it.idx, raw, written });
+                                emit(ev, &RunEvent::Progress {
+                                    idx: it.idx,
+                                    raw: src_raw_cum + raw,
+                                    written,
+                                });
                             },
                         })
                     })();
@@ -1664,6 +1720,8 @@ pub fn run(plan: &Plan, profile: &Profile, ev: &EventArc, dry_run: bool) -> Resu
                                 repo: None,
                                 extra: base_extra.clone(),
                             });
+                            src_raw_cum += s.raw_bytes;
+                            src_written_cum += s.size_bytes;
                             emit(
                                 ev,
                                 &RunEvent::SourceOk {
@@ -1701,9 +1759,14 @@ pub fn run(plan: &Plan, profile: &Profile, ev: &EventArc, dry_run: bool) -> Resu
         }
 
         // All methods for this source are done (ok or failed): tell the UI
-        // the bar may complete now, then release the shared snapshots (or the
-        // guard's Drop will on panic).
-        emit(ev, &RunEvent::SourceDone { idx: it.idx });
+        // the bar may complete now — with the ACTUAL bytes moved (keel #9:
+        // the run-total bar's numerator), then release the shared snapshots
+        // (or the guard's Drop will on panic).
+        emit(ev, &RunEvent::SourceDone {
+            idx: it.idx,
+            raw: src_raw_cum,
+            written: src_written_cum,
+        });
         guard.consume();
         drop(guard);
 

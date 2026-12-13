@@ -10,7 +10,7 @@
 //!   y / n       confirm / cancel  r        reload profile
 //!   q or Esc    quit (press twice while a run is going)
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufRead, BufReader, Read, Stdout};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -66,6 +66,16 @@ struct State {
     // per-source finite total estimate (preflight) + start instant (ETA base)
     totals: BTreeMap<usize, u64>,
     starts: BTreeMap<usize, Instant>,
+    // sources that have emitted at least one Progress event (keel #9): a
+    // source WITH a total but without live signal (borg, or squashfs on a
+    // host without stdbuf) renders indeterminate instead of a dead 0% bar.
+    live: BTreeSet<usize>,
+    // run-total bar (keel #9): Σ SourceTotal (finite estimates only — borg /
+    // plain contribute 0 and stay honestly unfilled) vs Σ actual raw bytes
+    // moved (SourceDone payload + live streams' current raw).
+    run_total: u64,
+    run_done_raw: u64,
+    run_start: Option<Instant>,
     running: bool,
     run_done: Option<bool>,
     confirm_start: bool,
@@ -100,6 +110,10 @@ impl State {
             bars: BTreeMap::new(),
             totals: BTreeMap::new(),
             starts: BTreeMap::new(),
+            live: BTreeSet::new(),
+            run_total: 0,
+            run_done_raw: 0,
+            run_start: None,
             running: false,
             run_done: None,
             confirm_start: false,
@@ -184,12 +198,17 @@ fn apply_event(st: &mut State, e: &RunEvent) {
         RunEvent::SourceTotal { idx, total } => {
             if let Some(t) = total {
                 st.totals.insert(*idx, *t);
+                // The run-total denominator grows as each source's preflight
+                // lands — honest: the bar weights what has been planned so
+                // far, and self-corrects when the next estimate arrives.
+                st.run_total = st.run_total.saturating_add(*t);
             }
         }
         RunEvent::Progress { idx, raw, written } => {
             if let Some(v) = st.bars.get_mut(idx) {
                 *v = (*raw, *written);
             }
+            st.live.insert(*idx);
         }
         // Per-stream completion line; the live bar stays until SourceDone
         // (multi-subvolume sources emit this once per stream).
@@ -203,12 +222,16 @@ fn apply_event(st: &mut State, e: &RunEvent) {
             st.bars.remove(idx);
             st.totals.remove(idx);
             st.starts.remove(idx);
+            st.live.remove(idx);
             st.events.push(Line::styled(format!("   ✘ failed: {err}"), Style::default().fg(Color::Red)));
         }
-        RunEvent::SourceDone { idx } => {
+        RunEvent::SourceDone { idx, raw, .. } => {
             st.bars.remove(idx);
             st.totals.remove(idx);
             st.starts.remove(idx);
+            st.live.remove(idx);
+            // Actual bytes moved → run-total bar numerator (keel #9).
+            st.run_done_raw = st.run_done_raw.saturating_add(*raw);
         }
         RunEvent::Manifest(s) => st
             .events
@@ -255,6 +278,11 @@ fn spawn_run(shared: Arc<Mutex<State>>) -> Result<()> {
         st.running = true;
         st.confirm_start = false;
         st.msg = "run started — streaming…".into();
+        // Fresh run-total accounting (keel #9): a re-run must not inherit
+        // the previous run's totals/done bytes.
+        st.run_total = 0;
+        st.run_done_raw = 0;
+        st.run_start = Some(Instant::now());
     }
     Ok(())
 }
@@ -571,11 +599,22 @@ fn render(f: &mut Frame, st: &State) {
     // so stamping the destination from the plan/profile tab showed nothing
     // (Kyo, 2026-12-13: "I thought it would show the mount point").
     let msg_h = u16::from(!st.msg.is_empty());
+    // Two-tier progress bars (keel #9): one line per streaming source plus
+    // the run-total line at the bottom — visible on EVERY tab while a run is
+    // going (or while bars linger), zero height otherwise so the tabs keep
+    // the full screen at rest. Bounded at 12 lines: more active sources than
+    // that is pathological, and the tab content must not collapse.
+    let bars_h = if st.running || !st.bars.is_empty() {
+        (st.bars.len().saturating_add(1)).min(12) as u16
+    } else {
+        0
+    };
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(3),
             Constraint::Min(8),
+            Constraint::Length(bars_h),
             Constraint::Length(msg_h),
             Constraint::Length(1),
         ])
@@ -590,15 +629,19 @@ fn render(f: &mut Frame, st: &State) {
         _ => render_log(f, st, chunks[1]),
     }
 
+    if bars_h > 0 {
+        render_bars(f, st, chunks[2]);
+    }
+
     if msg_h > 0 {
-        let w = chunks[2].width.saturating_sub(3) as usize;
+        let w = chunks[3].width.saturating_sub(3) as usize;
         let text: String = st.msg.chars().take(w).collect();
         f.render_widget(
             Paragraph::new(Line::styled(
                 format!("   {text}"),
                 msg_style(st.running, st.run_done),
             )),
-            chunks[2],
+            chunks[3],
         );
     }
 
@@ -627,9 +670,107 @@ fn render(f: &mut Frame, st: &State) {
         Style::default().fg(Color::White).bg(Color::Black).add_modifier(Modifier::BOLD),
     )]))
     .style(Style::default().bg(Color::DarkGray).fg(Color::White));
-    // chunks[3] — the LAST row: chunks[2] is the (possibly zero-height)
-    // status-message line rendered above.
-    f.render_widget(status_line, chunks[3]);
+    // LAST row: the bars + status-message lines above are possibly
+    // zero-height.
+    f.render_widget(status_line, chunks[4]);
+}
+
+/// Two-tier progress bars (keel #9): per-source bars (byte-weighted by the
+/// preflight estimate) + the run-total bar as the LAST line. Rendered on
+/// every tab from the shared `State`, so switching tabs mid-run never hides
+/// progress.
+fn render_bars(f: &mut Frame, st: &State, area: ratatui::layout::Rect) {
+    if area.height == 0 {
+        return;
+    }
+    let w = area.width as usize;
+    // Label column fixed, bytes+ETA right-ish; the bar itself flexes.
+    let bar_w = w.saturating_sub(64).clamp(8, 48);
+    let mut lines: Vec<Line> = Vec::new();
+
+    for (idx, (raw, written)) in &st.bars {
+        let name = st
+            .plan
+            .as_ref()
+            .and_then(|p| p.items.get(*idx).map(|it| it.name.as_str()))
+            .unwrap_or("?");
+        let total = st.totals.get(idx).copied();
+        // Indeterminate when there is no finite total (borg/plain) or the
+        // engine produces no live byte signal (squashfs without stdbuf) —
+        // an honest ▒ bar beats a dead 0% one.
+        let live_pct = if st.live.contains(idx) {
+            progress::pct(*raw, total.unwrap_or(0))
+        } else {
+            None
+        };
+        let bar = progress::bar_glyphs(live_pct, bar_w);
+        let mut text = format!(" ▸ {name} ");
+        if text.chars().count() > 20 {
+            text = format!(" ▸ {} ", crate::engine::trunc(name, 18));
+        }
+        text.push_str(&bar);
+        match live_pct {
+            Some(p) => {
+                let eta_s = st
+                    .starts
+                    .get(idx)
+                    .map(|s| {
+                        progress::eta(*raw, total.unwrap_or(0), s.elapsed())
+                            .map(progress::fmt_duration)
+                            .unwrap_or_else(|| "—".into())
+                    })
+                    .unwrap_or_else(|| "—".into());
+                text.push_str(&format!(
+                    "  {p:>3.0}%  {} / {}  ETA {eta_s}",
+                    human(*raw),
+                    total.map(human).unwrap_or_else(|| "?".into())
+                ));
+            }
+            None => {
+                text.push_str(&format!("  {} streamed  (no byte signal)", human(u64::max(*written, *raw))));
+            }
+        }
+        lines.push(Line::styled(text, Style::default().fg(Color::Green)));
+    }
+
+    // ---- run total: Σ estimates vs Σ actual raw moved -----------------------
+    let in_flight: u64 = st.bars.values().map(|(raw, _)| *raw).sum();
+    let done = st.run_done_raw.saturating_add(in_flight);
+    let run_pct = progress::pct(done, st.run_total);
+    let bar = progress::bar_glyphs(run_pct, bar_w);
+    let mut text = " ▸ RUN TOTAL ".to_string();
+    text.push_str(&bar);
+    match run_pct {
+        Some(p) => {
+            let eta_s = st
+                .run_start
+                .map(|s| {
+                    progress::eta(done, st.run_total, s.elapsed())
+                        .map(progress::fmt_duration)
+                        .unwrap_or_else(|| "—".into())
+                })
+                .unwrap_or_else(|| "—".into());
+            text.push_str(&format!(
+                "  {p:>3.0}%  {} / {}  ETA {eta_s}",
+                human(done),
+                human(st.run_total)
+            ));
+        }
+        None => {
+            text.push_str(&format!("  {} moved  (no finite estimate)", human(done)));
+        }
+    }
+    lines.push(Line::styled(
+        text,
+        Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+    ));
+
+    // Top-align inside the (possibly taller than needed) bar area.
+    let inner = ratatui::layout::Rect {
+        height: lines.len().min(area.height as usize) as u16,
+        ..area
+    };
+    f.render_widget(Paragraph::new(lines), inner);
 }
 
 fn render_caps(f: &mut Frame, st: &State, area: ratatui::layout::Rect) {
@@ -1568,7 +1709,10 @@ retention:
             RunEvent::Progress { idx: 0, raw: 10, written: 5 },
             RunEvent::SourceOk { idx: 0, engine: "btrfs-send".into(), note: "stream done".into() },
             RunEvent::SourceFail { idx: 1, err: "boom".into() },
-            RunEvent::SourceDone { idx: 0 },
+            // keel #9: SourceDone carries the actual bytes moved — the
+            // round trip must preserve them (the elevated child's stdout is
+            // the TUI's only view of the run).
+            RunEvent::SourceDone { idx: 0, raw: 1234, written: 567 },
             RunEvent::Manifest("manifest.yaml".into()),
             RunEvent::Retained("kept 7 days".into()),
             RunEvent::Done,
