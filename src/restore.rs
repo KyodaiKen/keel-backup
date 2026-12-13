@@ -567,6 +567,36 @@ keel_recv_rename() {
 }
 "#;
 
+/// Tools the generated RESTORE.sh always needs (safety checks, wipe, layout,
+/// finish). The script's dependency bootstrap `command -v`-checks these and
+/// installs what's missing BEFORE the first destructive step (#16).
+const BASE_TOOLS: &[&str] = &[
+    "findmnt", "lsblk", "blockdev", "wipefs", "sfdisk", "partprobe",
+    "mount", "umount", "mountpoint", "sync", "mktemp",
+];
+
+/// Extra tools a captured filesystem type needs (mkfs + uuid tuning).
+fn tools_for_fstype(fs: &str) -> &'static [&'static str] {
+    match fs {
+        "btrfs" => &["btrfs", "mkfs.btrfs", "btrfstune"],
+        "ext4" => &["mkfs.ext4", "tune2fs"],
+        "xfs" => &["mkfs.xfs", "xfs_admin"],
+        "vfat" => &["mkfs.vfat"],
+        "swap" => &["mkswap"],
+        _ => &[],
+    }
+}
+
+/// Tools a successful stream's engine needs at restore time.
+fn engine_tools(engine: &str) -> &'static [&'static str] {
+    match engine {
+        "btrfs-send" => &["btrfs", "zstd"],
+        "tar" => &["tar", "zstd"],
+        "squashfs" => &["unsquashfs"],
+        _ => &[],
+    }
+}
+
 pub fn generate(day_dir: &Path) -> Result<String> {
     let manifest_path = day_dir.join("manifest.yaml");
     let mtext = std::fs::read_to_string(&manifest_path)
@@ -838,7 +868,9 @@ pub fn generate(day_dir: &Path) -> Result<String> {
         m.completed_utc
     ));
     s.push_str("# Restores the captured system onto a target disk. Run as root on any\n");
-    s.push_str("# Fedora live image. No keel, no network — just this script + the day dir.\n\n");
+    s.push_str("# Fedora live image. No keel needed — just this script + the day dir.\n");
+    s.push_str("# Missing tools are installed before the wipe when network allows;\n");
+    s.push_str("# tools-portable/bin/ in the day dir is the offline path.\n\n");
     s.push_str("#   ./RESTORE.sh --disk /dev/nvme0n2 [--yes]\n");
     s.push_str("#\n");
     s.push_str("# --yes   skip the typed WIPE confirmation (mounted-disk guard still applies)\n");
@@ -869,7 +901,7 @@ while [ $# -gt 0 ]; do
                 fi
                 shift ;;
         --yes)  YES=1; shift ;;
-        -h|--help) sed -n '2,9p' "$0"; exit 0 ;;
+        -h|--help) awk '/^set -euo/{exit} NR>1' "$0"; exit 0 ;;
         *) echo "error: unknown argument: $1 (see --help)" >&2; exit 2 ;;
     esac
 done
@@ -883,9 +915,96 @@ say()  { echo; echo "── $*"; }
 step() { echo "  $*"; }
 "#);
 
+    // Root check FIRST — the bootstrap's package install needs root, and the
+    // error for a forgotten sudo must be the root error, not "tools missing".
+    s.push_str("[ \"$(id -u)\" = 0 ] || die \"must run as root (sudo ./RESTORE.sh …)\"\n\n");
+
+    // --- dependency bootstrap (#16) -----------------------------------------------
+    // Everything the script invokes must exist BEFORE the first destructive
+    // step: a live image missing mkfs.btrfs that dies after the WIPE leaves a
+    // dead disk. The safety guards below also depend on findmnt/lsblk, so the
+    // bootstrap runs before them too. tools-portable/bin (PATH-hooked at the
+    // top) is the offline path; otherwise the detected package manager
+    // installs what's missing when a DNS probe says there is network; still
+    // missing afterwards → die with the disk untouched.
+    let mut tool_set: Vec<&str> = BASE_TOOLS.to_vec();
+    for p in &info.partitions {
+        let fs = if p.fstype.is_empty() { "swap" } else { p.fstype.as_str() };
+        tool_set.extend_from_slice(tools_for_fstype(fs));
+    }
+    for e in &m.entries {
+        for m2 in &e.methods {
+            if m2.ok && m2.stream_rel.is_some() {
+                tool_set.extend_from_slice(engine_tools(&m2.engine));
+            }
+        }
+    }
+    if nvram.is_some() {
+        tool_set.push("efibootmgr");
+    }
+    tool_set.sort_unstable();
+    tool_set.dedup();
+    let needed = tool_set.join(" ");
+    s.push_str(
+        &r#"
+# --- DEPENDENCY BOOTSTRAP (before any destructive step) -------------------------
+say "checking the tools this restore needs"
+NEEDED="{needed}"
+keel_missing() {
+    local m="" t
+    for t in $NEEDED; do
+        command -v "$t" >/dev/null 2>&1 || m="$m $t"
+    done
+    printf '%s' "${{m# }}"
+}
+MISSING="$(keel_missing)"
+if [ -n "$MISSING" ]; then
+    echo "  missing:$MISSING"
+    PKGS=""
+    for t in $MISSING; do
+        case "$t" in
+            findmnt|lsblk|blockdev|wipefs|sfdisk|mount|umount|mountpoint|sync|mkswap) PKGS="$PKGS util-linux" ;;
+            partprobe) PKGS="$PKGS parted" ;;
+            btrfs|mkfs.btrfs|btrfstune) PKGS="$PKGS btrfs-progs" ;;
+            mkfs.ext4|tune2fs) PKGS="$PKGS e2fsprogs" ;;
+            mkfs.xfs|xfs_admin) PKGS="$PKGS xfsprogs" ;;
+            mkfs.vfat) PKGS="$PKGS dosfstools" ;;
+            unsquashfs) PKGS="$PKGS squashfs-tools" ;;
+            *) PKGS="$PKGS $t" ;;
+        esac
+    done
+    PKGS="$(printf '%s\n' $PKGS | sort -u | tr '\n' ' ')"
+    PKG=""
+    for pm in dnf apt-get pacman zypper; do
+        if command -v "$pm" >/dev/null 2>&1; then PKG="$pm"; break; fi
+    done
+    if [ -z "$PKG" ]; then
+        die "missing tools:$MISSING and no package manager (dnf/apt-get/pacman/zypper) — the disk will NOT be touched. Offline fix: put the tools into tools-portable/bin/ next to this script, then re-run."
+    fi
+    if timeout 8 getent hosts fedoraproject.org >/dev/null 2>&1; then
+        say "installing with $PKG:$PKGS"
+        case "$PKG" in
+            dnf)     timeout 900 dnf -y install $PKGS ;;
+            apt-get) timeout 300 apt-get update -qq && timeout 900 apt-get install -y $PKGS ;;
+            pacman)  timeout 900 pacman -Sy --noconfirm --needed $PKGS ;;
+            zypper)  timeout 900 zypper --non-interactive install $PKGS ;;
+        esac || echo "  (package install failed — re-checking anyway)"
+    else
+        echo "  no network (DNS probe failed) — skipping the install"
+    fi
+    MISSING="$(keel_missing)"
+    if [ -n "$MISSING" ]; then
+        die "still missing:$MISSING — the disk will NOT be touched. Fix the live image (or ship the tools in tools-portable/bin/) and re-run."
+    fi
+    say "all required tools present"
+fi
+
+"#
+        .replace("{needed}", &needed),
+    );
+
     // --- safety ----------------------------------------------------------------
     s.push_str(r#"
-[ "$(id -u)" = 0 ] || die "must run as root (sudo ./RESTORE.sh …)"
 [ -e "/sys/block/$NAME" ] || die "$NAME is not a whole disk (no /sys/block/$NAME)"
 
 # never touch a disk that is in use
@@ -1820,5 +1939,121 @@ mod tests {
         let entries = vec![tree_src("data", "/mnt/data", Some(fs), None, "btrfs-send", false)];
         let plans = plan_aux(&entries, Some(ROOT_UUID));
         assert!(matches!(&plans[0], AuxPlan::Manual { .. }), "failed method → manual");
+    }
+}
+
+#[cfg(test)]
+mod gen_tests {
+    use super::*;
+
+    /// Synthetic day dir: manifest + gpt capture files (generate() reads the
+    /// manifest and the gpt layout, never the stream contents).
+    fn synth_day(tag: &str, manifest: &str) -> std::path::PathBuf {
+        let day = std::env::temp_dir().join(format!("keel-gen-test-{}-{}", std::process::id(), tag));
+        let _ = std::fs::remove_dir_all(&day);
+        std::fs::create_dir_all(day.join("boot/gpt-test")).unwrap();
+        std::fs::write(day.join("boot/gpt-test/gpt.txt"), "label: gpt\n").unwrap();
+        std::fs::write(
+            day.join("boot/gpt-test/gpt.info.yaml"),
+            r#"disk: /dev/test
+size_bytes: 1000000000
+partitions:
+- num: 1
+  start: 2048
+  size: 1000000
+  fstype: vfat
+  uuid: AAAA-1111
+  role: efi
+- num: 2
+  start: 1024000
+  size: 1000000
+  fstype: ""
+  role: swap
+- num: 3
+  start: 2048000
+  size: 900000000
+  fstype: btrfs
+  uuid: BBBB-2222
+  role: root
+"#,
+        )
+        .unwrap();
+        std::fs::write(day.join("manifest.yaml"), manifest).unwrap();
+        day
+    }
+
+    const OS_GPT_MANIFEST: &str = r#"host: test
+completed_utc: 2026-01-01T00:00:00Z
+complete: true
+entries:
+- name: rootfs
+  source: /
+  category: os
+  kind: tree
+  methods:
+  - engine: btrfs-send
+    ok: true
+    stream_rel: os/rootfs.zst
+- name: gpt
+  source: gpt
+  category: boot
+  kind: gpt
+  methods:
+  - engine: plain
+    ok: true
+    extra:
+      capture_rel: boot/gpt-test
+"#;
+
+    #[test]
+    fn tool_lists_per_fstype_and_engine() {
+        assert_eq!(tools_for_fstype("btrfs"), ["btrfs", "mkfs.btrfs", "btrfstune"]);
+        assert_eq!(tools_for_fstype("swap"), ["mkswap"]);
+        assert!(tools_for_fstype("f2fs").is_empty());
+        assert_eq!(engine_tools("btrfs-send"), ["btrfs", "zstd"]);
+        assert_eq!(engine_tools("squashfs"), ["unsquashfs"]);
+        assert!(engine_tools("plain").is_empty());
+        assert!(BASE_TOOLS.contains(&"findmnt"));
+        assert!(BASE_TOOLS.contains(&"partprobe"));
+    }
+
+    #[test]
+    fn generated_script_bootstraps_deps_before_any_destruction() {
+        let day = synth_day("deps", OS_GPT_MANIFEST);
+        let s = generate(&day).unwrap();
+        let _ = std::fs::remove_dir_all(&day);
+
+        // the bootstrap block exists and carries the computed tool list
+        assert!(s.contains("DEPENDENCY BOOTSTRAP"));
+        assert!(s.contains("mkfs.btrfs"), "btrfs partition → mkfs.btrfs in NEEDED");
+        assert!(s.contains("btrfstune"));
+        assert!(s.contains("mkswap"), "swap partition → mkswap in NEEDED");
+        assert!(s.contains("mkfs.vfat"), "vfat ESP → mkfs.vfat in NEEDED");
+        assert!(s.contains("zstd"), "btrfs-send stream → zstd in NEEDED");
+        assert!(s.contains("findmnt") && s.contains("partprobe"));
+        // package mapping for the tools that live in other packages
+        assert!(s.contains("btrfs-progs") && s.contains("util-linux") && s.contains("parted"));
+        // offline path is documented in the die message
+        assert!(s.contains("tools-portable/bin"));
+
+        // ORDER is the whole point: root check → bootstrap → (safety guards) →
+        // confirmation → WIPE. Anything destructive after a failed bootstrap.
+        let root = s.find("must run as root").expect("root check");
+        let boot = s.find("DEPENDENCY BOOTSTRAP").expect("bootstrap");
+        let guards = s.find("is not a whole disk").expect("safety");
+        let confirm = s.find("THIS WILL DESTROY").expect("confirmation");
+        let wipe = s.find("WIPE + LAYOUT").expect("wipe");
+        assert!(root < boot && boot < guards && guards < confirm && confirm < wipe);
+    }
+
+    #[test]
+    fn generated_script_help_survives_banner_and_header_growth() {
+        let day = synth_day("help", OS_GPT_MANIFEST);
+        let s = generate(&day).unwrap();
+        let _ = std::fs::remove_dir_all(&day);
+        // --help must not depend on fixed line numbers (PARTIAL banner shifts
+        // the header): it prints everything between shebang and `set -euo`.
+        assert!(s.contains("awk '/^set -euo/{exit} NR>1'"));
+        assert!(!s.contains("sed -n '2,9p'"));
     }
 }
