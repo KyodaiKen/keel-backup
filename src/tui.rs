@@ -2,15 +2,18 @@
 //!
 //! Keys:
 //!   1-4 / ← →   tabs          i            toggle hidden capabilities
-//!   ↑ ↓         select/scroll Enter        start run (log tab) / pick device
+//!   ↑ ↓         select/scroll Enter        start run (log tab — elevates
+//!                                           via sudo when unprivileged, #11)
+//!                                           / pick device
 //!   d           destination device picker (stamps a candidate into the
 //!               profile — TODO #5b); s saves the profile to disk
 //!   y / n       confirm / cancel  r        reload profile
 //!   q or Esc    quit (press twice while a run is going)
 
 use std::collections::BTreeMap;
-use std::io::{self, Stdout};
+use std::io::{self, BufRead, BufReader, Read, Stdout};
 use std::path::PathBuf;
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -72,6 +75,11 @@ struct State {
     // destination picker (#5b) + unsaved-profile flag
     picker: Option<Pick>,
     profile_dirty: bool,
+    // #11 root elevation: is_root cached at startup; pending_elevated is set
+    // by run_app after `sudo -v` succeeds — run_loop then auto-starts the
+    // elevated run (no second confirmation).
+    is_root: bool,
+    pending_elevated: bool,
 }
 
 impl State {
@@ -100,6 +108,8 @@ impl State {
             msg: String::new(),
             picker: None,
             profile_dirty: false,
+            is_root: detect::euid() == 0,
+            pending_elevated: false,
         };
         st.reload(profile_ref);
         st
@@ -277,6 +287,142 @@ fn finish_run(st: &mut State, result: &anyhow::Result<()>) {
     } else {
         "run finished with errors ✘ — see log".into()
     };
+}
+
+/// #11: red failure note into the log (elevation problems). The TUI redraws
+/// after run_app re-enters the loop, so the note is visible on the log tab.
+fn fail_log(shared: &Arc<Mutex<State>>, text: &str) {
+    if let Ok(mut st) = shared.lock() {
+        st.events.push(Line::styled(
+            format!("   ✘ {text}"),
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        ));
+        st.msg = "elevation failed — see log".into();
+    }
+}
+
+/// #11: authenticate with `sudo -v` while the terminal is free (run_app has
+/// already left raw mode / the alt screen, so the password prompt is clean).
+/// Returns true when credentials are cached and the elevated run may start.
+fn elevate_auth(shared: &Arc<Mutex<State>>) -> bool {
+    match Command::new("sudo").arg("-v").status() {
+        Ok(s) if s.success() => true,
+        Ok(s) => {
+            fail_log(shared, &format!("elevation failed: sudo exited with {s} — no run started"));
+            false
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            fail_log(shared, "elevation failed: sudo not found — run manually: sudo keel run");
+            false
+        }
+        Err(e) => {
+            fail_log(shared, &format!("elevation failed: {e} — no run started"));
+            false
+        }
+    }
+}
+
+/// One JSON line → RunEvent (the elevated-run child protocol, #11). Split
+/// out for tests; the parser thread feeds it line by line.
+fn parse_run_event(line: &str) -> Result<RunEvent> {
+    serde_json::from_str(line).context("parsing a RunEvent JSON line")
+}
+
+/// #11: start the run as a privileged child (`sudo keel run --json-events`)
+/// and pump its JSON event stream through the SAME `apply_event` path an
+/// in-process run uses. The TUI itself stays unprivileged — profile saves
+/// and UI state keep the user's ownership; only the backup work is root.
+///
+/// Called from run_loop right after `sudo -v` succeeded (run_app re-entered
+/// the loop with `pending_elevated`). The child re-reads the profile from
+/// disk, so callers must have guarded against unsaved edits.
+fn spawn_elevated_run(shared: Arc<Mutex<State>>, profile_ref: Option<String>) -> Result<()> {
+    let exe = std::env::current_exe().context("locating own binary")?;
+    let mut cmd = Command::new("sudo");
+    cmd.arg("--").arg(&exe);
+    if let Some(p) = &profile_ref {
+        cmd.args(["--profile", p]);
+    }
+    cmd.args(["run", "--json-events"]);
+    // Auth already happened via `sudo -v`; never prompt mid-run (a prompt
+    // in raw mode would be garbled). stdin closed = fail fast instead.
+    cmd.stdin(Stdio::null());
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .context("spawning elevated run (sudo keel run --json-events)")?;
+
+    let stdout = child.stdout.take().context("elevated run: stdout pipe")?;
+    let stderr = child.stderr.take().context("elevated run: stderr pipe")?;
+
+    // Mark running BEFORE the pump threads exist — a fast child could
+    // otherwise finish (finalizer sets running=false) before this function
+    // returns and re-sets it, leaving the UI stuck on RUNNING….
+    {
+        let mut st = shared.lock().expect("state lock");
+        st.running = true;
+        st.confirm_start = false;
+        st.msg = "elevated run started — streaming…".into();
+    }
+
+    // stderr collector: the child's diagnostics (sudo/keel errors) surface
+    // in the log if the run fails.
+    let err_join = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = BufReader::new(stderr).read_to_string(&mut s);
+        s
+    });
+
+    // stdout parser: one JSON RunEvent per line → apply_event. A non-JSON
+    // line means a protocol violation — fail loudly (#7a spirit); the
+    // finalizer kills the child.
+    let s2 = shared.clone();
+    let parse_join = std::thread::spawn(move || -> anyhow::Result<()> {
+        for line in BufReader::new(stdout).lines() {
+            let line = line?;
+            if line.trim().is_empty() {
+                continue;
+            }
+            let e = parse_run_event(&line)
+                .with_context(|| format!("elevated run emitted a non-JSON line: {line}"))?;
+            if let Ok(mut st) = s2.lock() {
+                apply_event(&mut st, &e);
+            }
+        }
+        Ok(())
+    });
+
+    let s3 = shared.clone();
+    std::thread::spawn(move || {
+        let parse = parse_join
+            .join()
+            .unwrap_or_else(|e| Err(anyhow!("event parser thread died: {e:?}")));
+        let stderr_text = err_join.join().unwrap_or_default();
+        let result: anyhow::Result<()> = match parse {
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                Err(e)
+            }
+            Ok(()) => match child.wait() {
+                Ok(s) if s.success() => Ok(()),
+                Ok(s) => {
+                    let mut m = format!("elevated run exited with {s}");
+                    if !stderr_text.trim().is_empty() {
+                        m.push_str(&format!(" — {}", stderr_text.trim()));
+                    }
+                    Err(anyhow!(m))
+                }
+                Err(e) => Err(anyhow!("waiting for the elevated run: {e}")),
+            },
+        };
+        if let Ok(mut st) = s3.lock() {
+            finish_run(&mut st, &result);
+        }
+    });
+
+    Ok(())
 }
 
 /// Short human description of a destination candidate (status messages).
@@ -700,8 +846,13 @@ fn render_log(f: &mut Frame, st: &State, area: ratatui::layout::Rect) {
     }
     if st.confirm_start {
         lines.push(Line::from(Span::raw("   ")));
+        let prompt = if st.is_root {
+            "   START BACKUP?  [y] yes   [n] cancel"
+        } else {
+            "   START BACKUP AS ROOT?  [y] yes — sudo authentication prompt follows   [n] cancel"
+        };
         lines.push(Line::styled(
-            "   START BACKUP?  [y] yes   [n] cancel",
+            prompt,
             Style::default().add_modifier(Modifier::BOLD).fg(Color::Yellow),
         ));
     }
@@ -846,29 +997,71 @@ fn cand_kind(c: &DestinationCandidate) -> &'static str {
     }
 }
 
+/// What ended the event loop: the user quit, or they confirmed a run while
+/// unprivileged and the terminal needs to be free for `sudo -v` (#11).
+enum LoopAction {
+    Quit,
+    Elevate,
+}
+
 pub fn run_app(profile_ref: Option<String>) -> Result<()> {
     let shared = Arc::new(Mutex::new(State::new(profile_ref.clone())));
 
-    enable_raw_mode().context("enabling raw mode (is this a terminal?)")?;
-    let mut stdout: Stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
-    let backend = CrosstermBackend::new(stdout);
-    let mut term = Terminal::new(backend)?;
+    loop {
+        enable_raw_mode().context("enabling raw mode (is this a terminal?)")?;
+        let mut stdout: Stdout = io::stdout();
+        execute!(stdout, EnterAlternateScreen)?;
+        let backend = CrosstermBackend::new(stdout);
+        let mut term = Terminal::new(backend)?;
 
-    let result = run_loop(&mut term, &shared, profile_ref);
+        let result = run_loop(&mut term, &shared, profile_ref.clone());
 
-    let _ = term.show_cursor();
-    execute!(term.backend_mut(), LeaveAlternateScreen)?;
-    disable_raw_mode()?;
-    result
+        let _ = term.show_cursor();
+        execute!(term.backend_mut(), LeaveAlternateScreen)?;
+        disable_raw_mode()?;
+        let action = result?;
+
+        match action {
+            LoopAction::Quit => return Ok(()),
+            LoopAction::Elevate => {
+                // #11: the terminal is free — `sudo -v` gets a clean password
+                // prompt (no raw mode, no alt screen). On success, re-enter
+                // the loop and auto-start the elevated run (no second
+                // confirmation). The State survives the teardown, so nothing
+                // is lost. On failure, elevate_auth already logged the
+                // reason — the loop just re-enters with the note visible.
+                if elevate_auth(&shared) {
+                    shared.lock().expect("state lock").pending_elevated = true;
+                }
+            }
+        }
+    }
 }
 
 fn run_loop(
     term: &mut Terminal<CrosstermBackend<Stdout>>,
     shared: &Arc<Mutex<State>>,
     profile_ref: Option<String>,
-) -> Result<()> {
+) -> Result<LoopAction> {
     loop {
+        // #11: `sudo -v` succeeded and run_app re-entered the loop — start
+        // the elevated run now (no second confirmation).
+        let want_elevated = {
+            let mut st = shared.lock().expect("state lock");
+            let w = st.pending_elevated;
+            st.pending_elevated = false;
+            w
+        };
+        if want_elevated {
+            let pr = profile_ref.clone();
+            if let Err(e) = spawn_elevated_run(shared.clone(), pr) {
+                let r: anyhow::Result<()> = Err(e);
+                let mut st = shared.lock().expect("state lock");
+                finish_run(&mut st, &r);
+            }
+            continue;
+        }
+
         term.draw(|f| render(f, &shared.lock().expect("state lock")))?;
 
         if !event::poll(Duration::from_millis(60))? {
@@ -943,7 +1136,7 @@ fn run_loop(
                     // Thread keeps running in the background; we just leave the UI.
                 }
                 drop(st);
-                return Ok(());
+                return Ok(LoopAction::Quit);
             }
             st.quit_confirm = false;
             continue;
@@ -954,6 +1147,21 @@ fn run_loop(
         if st.confirm_start {
             match ev.code {
                 KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    if !st.is_root {
+                        // #11: the run needs root — don't spawn one that would
+                        // just fail the root check; hand the terminal to
+                        // `sudo -v` instead. The child re-reads the profile
+                        // from disk, so unsaved edits would be silently
+                        // ignored — guard, same philosophy as the quit guard.
+                        if st.profile_dirty {
+                            // Close the confirm layer too — while it's open it
+                            // swallows `s`, so the user couldn't save from here.
+                            st.confirm_start = false;
+                            st.msg = "save (s) or discard profile changes before elevating — the elevated run reads the saved profile".into();
+                            continue;
+                        }
+                        return Ok(LoopAction::Elevate);
+                    }
                     let shared_c = shared.clone();
                     drop(st);
                     spawn_run(shared_c)?;
@@ -1051,7 +1259,7 @@ fn run_loop(
                     continue;
                 }
                 drop(st);
-                return Ok(());
+                return Ok(LoopAction::Quit);
             }
             _ => {}
         }
@@ -1339,6 +1547,50 @@ retention:
         assert_eq!(msg_style(true, Some(true)).fg, Some(Color::Reset));
         // bold in every case.
         assert_eq!(msg_style(false, Some(false)).add_modifier, Modifier::BOLD);
+    }
+
+    /// #11: the elevated-run child protocol — every RunEvent variant must
+    /// survive a JSON round trip (the TUI parses the child's stdout).
+    #[test]
+    fn run_event_json_roundtrips_every_variant() {
+        let all = vec![
+            RunEvent::Note("hello".into()),
+            RunEvent::Destination("/dev/sdX1 → /mnt/backup".into()),
+            RunEvent::DayDir("/backups/2026-12-13".into()),
+            RunEvent::SourceStart {
+                idx: 0,
+                label: "rootfs".into(),
+                engine: "btrfs-send".into(),
+                out_rel: "rootfs.send".into(),
+            },
+            RunEvent::SourceTotal { idx: 0, total: Some(123) },
+            RunEvent::SourceTotal { idx: 1, total: None },
+            RunEvent::Progress { idx: 0, raw: 10, written: 5 },
+            RunEvent::SourceOk { idx: 0, engine: "btrfs-send".into(), note: "stream done".into() },
+            RunEvent::SourceFail { idx: 1, err: "boom".into() },
+            RunEvent::SourceDone { idx: 0 },
+            RunEvent::Manifest("manifest.yaml".into()),
+            RunEvent::Retained("kept 7 days".into()),
+            RunEvent::Done,
+        ];
+        for e in &all {
+            let s = serde_json::to_string(e).unwrap();
+            let back: RunEvent = serde_json::from_str(&s).unwrap();
+            assert_eq!(&back, e, "round trip failed for {s}");
+        }
+    }
+
+    #[test]
+    fn parse_run_event_accepts_protocol_lines_and_rejects_garbage() {
+        assert!(parse_run_event("{\"Note\":\"x\"}").is_ok());
+        assert!(parse_run_event("\"Done\"").is_ok()); // unit-variant form
+        assert!(parse_run_event(
+            "{\"Progress\":{\"idx\":0,\"raw\":5,\"written\":2}}"
+        )
+        .is_ok());
+        assert!(parse_run_event("not json").is_err());
+        assert!(parse_run_event("").is_err());
+        assert!(parse_run_event("{\"Nope\":1}").is_err()); // unknown variant
     }
 
     #[test]

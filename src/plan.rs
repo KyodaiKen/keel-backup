@@ -13,13 +13,16 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
 
 use crate::detect::{euid, free_bytes, hostname, parse_size, which};
 use crate::engine::{self, SnapGuard};
 use crate::profile::{Destination, DestinationCandidate, Profile, SourceSpec};
 
 /// Events emitted by the pipeline (CLI prints + bars, TUI renders).
-#[derive(Debug, Clone)]
+/// Serde: the TUI's elevated run (#11) consumes `keel run --json-events`
+/// as a child process and parses these back off stdout.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum RunEvent {
     /// Free-form info line.
     Note(String),

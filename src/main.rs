@@ -73,6 +73,10 @@ enum Cmd {
         /// Skip the confirmation prompt
         #[arg(short = 'y', long)]
         yes: bool,
+        /// Machine mode (#11): one JSON RunEvent per line on stdout and
+        /// nothing else — consumed by the TUI's elevated run. Implies --yes.
+        #[arg(long)]
+        json_events: bool,
     },
     /// Interactive TUI
     Tui,
@@ -94,7 +98,9 @@ fn main() -> Result<()> {
         Some(Cmd::Doctor) => cmd_doctor(),
         Some(Cmd::Suggest { dest }) => cmd_suggest(dest.as_deref()),
         Some(Cmd::Plan) => cmd_plan(cli.profile.as_deref()),
-        Some(Cmd::Run { dry_run, yes }) => cmd_run(cli.profile.as_deref(), dry_run, yes),
+        Some(Cmd::Run { dry_run, yes, json_events }) => {
+            cmd_run(cli.profile.as_deref(), dry_run, yes, json_events)
+        }
         Some(Cmd::Restore { day, out }) => cmd_restore(day.as_deref(), out.as_deref()),
     }
 }
@@ -365,9 +371,25 @@ fn cmd_plan(profile_ref: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-fn cmd_run(profile_ref: Option<&str>, dry_run: bool, yes: bool) -> Result<()> {
+fn cmd_run(profile_ref: Option<&str>, dry_run: bool, yes: bool, json_events: bool) -> Result<()> {
     let (pp, prof) = profile::load(profile_ref)?;
     let p = plan::build_plan(&pp, &prof)?;
+
+    if json_events {
+        // #11 machine mode: exactly one JSON RunEvent per line on stdout —
+        // the TUI's elevated child consumes this. No banner, no bars, no
+        // prompt (a machine consumer already confirmed). Diagnostics and
+        // errors still go to stderr via anyhow; the exit code carries
+        // success.
+        let sink: EventArc = Arc::new(Mutex::new(|e: &RunEvent| {
+            let mut out = std::io::stdout();
+            if let Ok(s) = serde_json::to_string(e) {
+                let _ = writeln!(out, "{s}");
+                let _ = out.flush();
+            }
+        }));
+        return plan::run(&p, &prof, &sink, dry_run);
+    }
 
     if !dry_run {
         println!(
