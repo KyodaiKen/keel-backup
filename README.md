@@ -78,7 +78,9 @@ manifest so the restored fstab resolves.
 1. ~~tar+zstd engine (non-btrfs trees)~~ ✅ · ~~squashfs engine~~ ✅
 2. ~~borg (env-file passphrase)~~ ✅ · ~~pg-dump, podman-save, systemd state~~ ✅
 3. ~~GPT/EFI/creds bare-metal dump + generated live-media restore script~~ ✅
-4. `musl` static binary, packaging
+4. **Swap auto-exclusion** (bug, found on bedroom-PC): `suggest`/`doctor` must never offer swap partitions or swap directories as sources. Detect active swap root-free (`/proc/swaps`, `swapon --output=NAME,TYPE`), plus fstab swap entries and conventional swap paths (`/swap*`, swapfiles), and filter them out of the suggestion list.
+5. **Destination UUID + TUI device picker**: `suggest` gains an option to stamp the target backup device's partition UUID into the profile's `destination:`; when not given, the TUI lists candidate block devices (lsblk/sysfs, root-free) and lets the user pick one interactively.
+6. `musl` static binary, packaging
 
 ## Quick start
 
