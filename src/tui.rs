@@ -231,17 +231,13 @@ fn spawn_run(shared: Arc<Mutex<State>>) -> Result<()> {
     }));
     let s3 = shared.clone();
     std::thread::spawn(move || {
-        let _ = plan::run(&p, &prof, &ev, false);
+        // #7a (2026-12-13): this Err used to be dropped (`let _ =`), so a
+        // run failing before the first event (e.g. the root check) ended
+        // with "run finished with errors ✘ — see log" over an EMPTY log.
+        // Capture it; finish_run renders the full context chain.
+        let result = plan::run(&p, &prof, &ev, false);
         if let Ok(mut st) = s3.lock() {
-            st.running = false;
-            if st.run_done.is_none() {
-                st.run_done = Some(false);
-            }
-            st.msg = if st.run_done == Some(true) {
-                "run finished ✔ — see log".into()
-            } else {
-                "run finished with errors ✘ — see log".into()
-            };
+            finish_run(&mut st, &result);
         }
     });
     {
@@ -251,6 +247,36 @@ fn spawn_run(shared: Arc<Mutex<State>>) -> Result<()> {
         st.msg = "run started — streaming…".into();
     }
     Ok(())
+}
+
+/// End-of-run finalization: #7a (2026-12-13) — surface `plan::run`'s error
+/// in the log instead of dropping it. Two failure shapes:
+///
+/// * **Err before the first event** (root check, destination mount/write
+///   failure): the log used to stay EMPTY while the status line claimed
+///   "see log". Now the full anyhow context chain lands in the log, red.
+/// * **Err after `Done`** (`plan::run` emits Done BEFORE it bails on
+///   failed sources): Done set run_done=true, so the status bar said DONE
+///   and the message ✔. An Err now overrides that — the run ended WITH
+///   failures, and the log gets a red summary line explaining why.
+fn finish_run(st: &mut State, result: &anyhow::Result<()>) {
+    st.running = false;
+    if let Err(e) = result {
+        st.events.push(Line::styled(
+            format!("   ✘ run failed: {e:#}"),
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        ));
+        st.run_done = Some(false);
+    }
+    if st.run_done.is_none() {
+        // Defensive: Ok without a Done event (early return paths).
+        st.run_done = Some(result.is_ok());
+    }
+    st.msg = if st.run_done == Some(true) {
+        "run finished ✔ — see log".into()
+    } else {
+        "run finished with errors ✘ — see log".into()
+    };
 }
 
 /// Short human description of a destination candidate (status messages).
@@ -1277,5 +1303,88 @@ retention:
         );
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // ---- #7a: run errors are surfaced, never dropped -----------------------
+
+    /// Concatenate a rendered Line's text (for asserting on log content).
+    fn line_text(l: &Line) -> String {
+        l.spans.iter().map(|s| s.content.as_ref()).collect()
+    }
+
+    /// The core #7a bug: `plan::run` returned Err before emitting any event
+    /// (e.g. the root check). The Err used to be dropped, leaving an EMPTY
+    /// log under "run finished with errors ✘ — see log". Now the full
+    /// context chain lands in the log, in red, and the status is FAILED.
+    #[test]
+    fn finish_run_err_before_first_event_lands_in_the_log() {
+        let mut st = State::new(None);
+        assert!(st.events.is_empty());
+        let err: anyhow::Result<()> =
+            Err(anyhow!("keel needs root").context("destination mount failed"));
+
+        finish_run(&mut st, &err);
+
+        assert!(!st.events.is_empty(), "the Err must not vanish — log must not stay empty");
+        let last = st.events.last().unwrap();
+        let text = line_text(last);
+        assert!(text.contains("run failed"), "got: {text}");
+        // Full anyhow context chain, not just the outer message.
+        assert!(text.contains("destination mount failed"), "context lost: {text}");
+        assert!(text.contains("keel needs root"), "cause lost: {text}");
+        // Line::styled carries the style on the Line itself (ratatui 0.29),
+        // not on its spans.
+        assert_eq!(
+            last.style.fg,
+            Some(ratatui::style::Color::Red),
+            "the error line must be red"
+        );
+        assert_eq!(st.run_done, Some(false), "a failed run is FAILED, not DONE");
+        assert!(st.msg.contains("errors"), "status msg must say errors, got: {}", st.msg);
+        assert!(!st.running, "running must clear");
+    }
+
+    /// `plan::run` emits `Done` BEFORE it bails on failed sources. Done sets
+    /// run_done=true, so without the Err override the status bar would say
+    /// DONE and the message ✔ over a run that actually failed. Err wins.
+    #[test]
+    fn finish_run_err_overrides_a_preceding_done_event() {
+        let mut st = State::new(None);
+        // Simulate apply_event having already seen RunEvent::Done.
+        st.run_done = Some(true);
+        st.events.push(Line::from("   ✔ run complete"));
+
+        let err: anyhow::Result<()> =
+            Err(anyhow!("one or more sources have no successful method"));
+        finish_run(&mut st, &err);
+
+        assert_eq!(st.run_done, Some(false), "Err must override the Done flag");
+        let text = line_text(st.events.last().unwrap());
+        assert!(text.contains("run failed"), "got: {text}");
+        assert!(st.msg.contains("errors"), "msg must be the ✘ variant, got: {}", st.msg);
+    }
+
+    /// A clean run (Done seen, Ok) stays DONE / ✔ — the fix must not turn
+    /// successes into failures.
+    #[test]
+    fn finish_run_ok_after_done_stays_done() {
+        let mut st = State::new(None);
+        st.run_done = Some(true);
+        let ok: anyhow::Result<()> = Ok(());
+        finish_run(&mut st, &ok);
+        assert_eq!(st.run_done, Some(true));
+        assert!(st.msg.contains("✔"), "got: {}", st.msg);
+    }
+
+    /// Defensive: Ok with no Done event at all (early-return path) still
+    /// resolves to DONE rather than staying unset.
+    #[test]
+    fn finish_run_ok_without_done_resolves_to_done() {
+        let mut st = State::new(None);
+        assert_eq!(st.run_done, None);
+        let ok: anyhow::Result<()> = Ok(());
+        finish_run(&mut st, &ok);
+        assert_eq!(st.run_done, Some(true));
+        assert!(st.msg.contains("✔"), "got: {}", st.msg);
     }
 }
