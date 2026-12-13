@@ -1129,6 +1129,14 @@ fi
 
     // --- safety ----------------------------------------------------------------
     s.push_str(r#"
+# clean up mount points left by an interrupted earlier keel run — they are
+# ours by naming convention; anything ELSE mounted still dies below.
+for m in /mnt/keel-top /mnt/keel-root /mnt/keel-aux; do
+    if mountpoint -q "$m"; then
+        umount -R "$m" 2>/dev/null || umount "$m" 2>/dev/null || true
+    fi
+done
+
 [ -e "/sys/block/$NAME" ] || die "$NAME is not a whole disk (no /sys/block/$NAME)"
 
 # never touch a disk that is in use
@@ -1702,21 +1710,40 @@ say "post-provisioning (dracut, grub2, SELinux relabel)"
 cp -f /etc/resolv.conf "$MROOT/etc/resolv.conf" 2>/dev/null || true
 mkdir -p "$MROOT/dev" "$MROOT/proc" "$MROOT/sys" "$MROOT/run" "$MROOT/tmp"
 mount --bind /dev "$MROOT/dev"
+# hand the chroot the live image's syslog socket when it has one — dracut
+# logs "No '/dev/log' or 'logger'" without it (cosmetic, keeps the log clean)
+[ -e /dev/log ] && mount --bind /dev/log "$MROOT/dev/log" 2>/dev/null || true
 mount -t proc proc "$MROOT/proc"
 mount -t sysfs sysfs "$MROOT/sys"
 mount -t tmpfs none "$MROOT/run"
 
 chroot "$MROOT" /usr/bin/sh -c '
-    dracut --regenerate-all --force || echo "WARN: dracut regenerate failed (initramfs may be stale)"
-    if [ -d /boot/efi/EFI/fedora ]; then
-        grub2-mkconfig -o /boot/efi/EFI/fedora/grub.cfg || echo "WARN: UEFI grub2-mkconfig failed"
+    # rebuild each kernel initramfs individually so progress is visible
+    # (--regenerate-all is silent per kernel)
+    ks=$(ls /lib/modules 2>/dev/null | sort -V)
+    if [ -n "$ks" ]; then
+        n=$(printf "%s\n" "$ks" | wc -l | tr -d " ")
+        i=0
+        for k in $ks; do
+            i=$((i + 1))
+            echo "  initramfs: kernel $i/$n — $k"
+            dracut -f "/boot/initramfs-$k.img" "$k" || echo "  WARN: dracut failed for kernel $k"
+        done
+    else
+        echo "  WARN: no kernels under /lib/modules — initramfs rebuild skipped"
     fi
+    # modern Fedora grub2 refuses to overwrite the ESP wrapper
+    # (EFI/fedora/grub.cfg just chainloads /boot/grub2/grub.cfg) — regenerate
+    # the real config; the ESP payload itself came from the backup.
     if [ -d /boot/grub2 ]; then
-        grub2-mkconfig -o /boot/grub2/grub.cfg || echo "WARN: BIOS grub2-mkconfig failed"
+        grub2-mkconfig -o /boot/grub2/grub.cfg || echo "WARN: grub2-mkconfig failed"
+    elif [ -d /boot/grub ]; then
+        grub2-mkconfig -o /boot/grub/grub.cfg || echo "WARN: grub2-mkconfig failed"
     fi
     touch /.autorelabel && echo "SELinux: full relabel queued for first boot (/.autorelabel)"
 ' || echo "WARN: chroot provisioning hit an error — inspect $MROOT"
 
+if mountpoint -q "$MROOT/dev/log"; then umount "$MROOT/dev/log" 2>/dev/null || true; fi
 if mountpoint -q "$MROOT/run"; then umount "$MROOT/run"; fi
 if mountpoint -q "$MROOT/sys"; then umount "$MROOT/sys"; fi
 if mountpoint -q "$MROOT/proc"; then umount "$MROOT/proc"; fi
@@ -1795,9 +1822,9 @@ umount -R "$MROOT" 2>/dev/null || true
 rm -rf "$MROOT" 2>/dev/null || true
 say 'restore complete — reboot into the restored system'
 echo
-echo "SELinux relabels on first boot (/.autorelabel) — that boot is slow, wait it out.\n"
-echo "If it does not boot: boot the live image, re-run the restore, and check\n"
-echo "the ESP layout and the restored /boot/grub2/grub.cfg.\n"
+echo "SELinux relabels on first boot (/.autorelabel) — that boot is slow, wait it out."
+echo "If it does not boot: boot the live image, re-run the restore, and check"
+echo "the ESP layout and the restored /boot/grub2/grub.cfg."
 exit 0
 "#,
     );
@@ -2660,6 +2687,26 @@ entries:
             !s.contains("zstd -dc \""),
             "every zstd pipeline must be prefixed by keel_pv; got:\n{s}"
         );
+    }
+
+    #[test]
+    fn chroot_provisioning_progress_and_real_grub_cfg() {
+        // lab-PC run 2026-12-13: --regenerate-all showed no per-kernel progress,
+        // and modern Fedora refuses grub2-mkconfig -o /boot/efi/EFI/fedora/grub.cfg
+        // (the ESP file is a chainload wrapper). Also: stale /mnt/keel-* mounts
+        // from an interrupted run must be cleaned before the mounted-disk guard,
+        // and the finish message must not leak literal \n through echo.
+        let day = synth_day("postprov", OS_GPT_MANIFEST);
+        let s = generate(&day).unwrap();
+        let _ = std::fs::remove_dir_all(&day);
+        assert!(s.contains("initramfs: kernel $i/$n"), "per-kernel progress");
+        assert!(!s.contains("dracut --regenerate-all"), "silent --regenerate-all replaced by the loop");
+        assert!(!s.contains("/boot/efi/EFI/fedora/grub.cfg"), "ESP wrapper must not be written");
+        assert!(s.contains("grub2-mkconfig -o /boot/grub2/grub.cfg"));
+        assert!(!s.contains(r#"wait it out.\n"#), "literal backslash-n leaked into the finish message");
+        let guard = s.find("is not a whole disk").expect("guard");
+        let cleanup = s.find("/mnt/keel-top /mnt/keel-root /mnt/keel-aux").expect("stale-mount cleanup");
+        assert!(cleanup < guard, "stale keel mounts cleaned before the guard");
     }
 
     #[test]
