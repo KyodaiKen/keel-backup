@@ -722,6 +722,18 @@ pub fn load(explicit: Option<&str>) -> Result<(PathBuf, Profile)> {
     Ok((path, profile))
 }
 
+/// True when the profile backs up `/` (a tree source at the root) but has no
+/// `kind: gpt` companion source (TODO #6). A root backup without the GPT dump
+/// cannot recreate the partition table on a fresh disk — doctor warns on this.
+pub fn root_source_without_gpt(prof: &Profile) -> bool {
+    let has_root = prof
+        .sources
+        .iter()
+        .any(|s| matches!(s, SourceSpec::Tree { path, .. } if path == std::path::Path::new("/")));
+    let has_gpt = prof.sources.iter().any(|s| matches!(s, SourceSpec::Gpt { .. }));
+    has_root && !has_gpt
+}
+
 /// Load an `env_file` (KEY=VALUE lines) into the process environment.
 /// Returns the key names (never the values) for logging.
 pub fn load_env_file(path: &Path) -> Result<Vec<String>> {
@@ -1087,5 +1099,58 @@ sources:
     btrfs_only: true
 "#;
         assert!(serde_yaml::from_str::<Profile>(bad_field).is_err());
+    }
+
+    #[test]
+    fn root_source_without_gpt_flags_missing_companion() {
+        // root backed up, no gpt → warn
+        let no_gpt = r#"
+name: x
+destination:
+  mount_point: /m
+sources:
+  - path: /
+    category: os
+    name: rootfs
+"#;
+        let p: Profile = serde_yaml::from_str(no_gpt).unwrap();
+        assert!(root_source_without_gpt(&p));
+
+        // root + gpt companion → ok
+        let with_gpt = r#"
+name: x
+destination:
+  mount_point: /m
+sources:
+  - path: /
+    category: os
+    name: rootfs
+  - kind: gpt
+"#;
+        let p: Profile = serde_yaml::from_str(with_gpt).unwrap();
+        assert!(!root_source_without_gpt(&p));
+
+        // gpt only (no root) → not our concern
+        let gpt_only = r#"
+name: x
+destination:
+  mount_point: /m
+sources:
+  - kind: gpt
+"#;
+        let p: Profile = serde_yaml::from_str(gpt_only).unwrap();
+        assert!(!root_source_without_gpt(&p));
+
+        // non-root tree only → not our concern
+        let other = r#"
+name: x
+destination:
+  mount_point: /m
+sources:
+  - path: /home
+    category: home
+"#;
+        let p: Profile = serde_yaml::from_str(other).unwrap();
+        assert!(!root_source_without_gpt(&p));
     }
 }
