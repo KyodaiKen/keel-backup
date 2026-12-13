@@ -86,7 +86,8 @@ manifest so the restored fstab resolves.
 9. **btrfs-send progress invisible for extra/nested streams** (bedroom-PC, verified): the `extra` data stream showed no progress during the run (jumped near-done at completion); audit per-source progress wiring (SourceTotal/Progress keyed by idx) for standalone + nested btrfs streams.
 10. **Size estimates wrong — too large; pct stalls low; no visual bar** (bedroom-PC, verified): e.g. root stream displayed `15% · ETA 6m 24s` at the moment it finished (actual 38.9 GiB raw → 15.2 GiB compressed). Check estimate vs. progress denominators (raw vs compressed, per-source vs global) and add a real bar gauge to the CLI progress template.
 11. **TUI root elevation prompt**: when the plan needs root (btrfs-send/mount) and euid != 0, starting a run should ask for privileges (sudo/pkexec re-exec) instead of failing — pairs with #7a (surface the error).
-12. `musl` static binary, packaging
+12. **Dedup: nested prober vs explicit sources** (bedroom-PC, verified in manifest): os-root nested expansion captured `home` and `mnt/data` even though the profile already listed them as standalone sources → every subvolume sent twice (~33G wasted). The restore generator ignores the nested duplicates (os path takes the first ok method; `plan_aux` works off the standalone entries), so this is waste, not corruption — but `nested_send_targets` must skip discovered subvolumes whose mount point matches another profile source path.
+13. `musl` static binary, packaging
 
 ## Quick start
 
