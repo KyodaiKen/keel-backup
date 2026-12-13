@@ -183,3 +183,57 @@ impl RunManifest {
         Ok(())
     }
 }
+
+/// Decision 1 (2026-12-13): a run is `complete` iff every planned source has
+/// ≥1 ok method. Method-level failures on an otherwise-covered source (e.g.
+/// one nested subvolume stream failing while the source's base stream is ok)
+/// do NOT make the run incomplete — they are recorded per-method here and
+/// surfaced as SourceFail events. A source with zero ok methods makes the run
+/// incomplete (partial).
+pub fn all_sources_covered(entries: &[SourceEntry]) -> bool {
+    !entries.is_empty() && entries.iter().all(|e| e.methods.iter().any(|m| m.ok))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn me(ok: bool) -> MethodEntry {
+        MethodEntry {
+            engine: "btrfs-send".into(),
+            ok,
+            error: None,
+            snapshot: String::new(),
+            stream_rel: None,
+            raw_bytes: None,
+            size_bytes: None,
+            archive: None,
+            repo: None,
+            extra: BTreeMap::new(),
+        }
+    }
+
+    fn se(methods: Vec<MethodEntry>) -> SourceEntry {
+        SourceEntry {
+            name: "x".into(),
+            source: "/x".into(),
+            category: "extra".into(),
+            kind: "tree".into(),
+            fs: None,
+            subvol: None,
+            methods,
+        }
+    }
+
+    #[test]
+    fn covered_means_every_source_has_one_ok_method() {
+        assert!(!all_sources_covered(&[])); // no sources → nothing was backed up
+        assert!(all_sources_covered(&[se(vec![me(true)])]));
+        // bedroom-PC shape: os source with an ok base stream + failed nested
+        // streams → still complete (the source HAS a successful method).
+        assert!(all_sources_covered(&[se(vec![me(true), me(false)])]));
+        // a source with zero ok methods → incomplete (partial run).
+        assert!(!all_sources_covered(&[se(vec![me(true)]), se(vec![me(false)])]));
+    }
+}

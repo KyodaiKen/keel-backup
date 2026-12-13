@@ -1660,13 +1660,11 @@ pub fn run(plan: &Plan, profile: &Profile, ev: &EventArc, dry_run: bool) -> Resu
 
     // ---- manifest ---------------------------------------------------------
     let mf = day.join("manifest.yaml");
-    let all_ok = !manifest.entries.is_empty()
-        && manifest
-            .entries
-            .iter()
-            .flat_map(|e| e.methods.iter())
-            .all(|m| m.ok);
-    manifest.complete = all_ok && !any_fail;
+    // Decision 1 (2026-12-13): complete = every source has ≥1 ok method.
+    // Method-level failures (a bad nested stream, one failed packager) are
+    // recorded per-method and surfaced as events; they only make the run
+    // incomplete when a whole source ends up without a successful method.
+    manifest.complete = crate::manifest::all_sources_covered(&manifest.entries);
     manifest.write(&mf)?;
     if let Some((u, g)) = sudo_owner() {
         let _ = sh(&["chown".into(), format!("{u}:{g}"), mf.to_string_lossy().into_owned()]);
@@ -1740,7 +1738,16 @@ pub fn run(plan: &Plan, profile: &Profile, ev: &EventArc, dry_run: bool) -> Resu
     emit(ev, &RunEvent::Done);
 
     if any_fail {
-        bail!("one or more methods failed — see log (manifest marked incomplete)");
+        if manifest.complete {
+            bail!(
+                "some methods failed — every source still has a successful method \
+                 (see log; the manifest's per-method entries mark the failures)"
+            );
+        }
+        bail!(
+            "one or more sources have no successful method — manifest marked \
+             incomplete (see log)"
+        );
     }
     Ok(())
 }
