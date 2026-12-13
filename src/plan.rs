@@ -1370,6 +1370,24 @@ pub fn run(plan: &Plan, profile: &Profile, ev: &EventArc, dry_run: bool) -> Resu
                                 })();
                                 match res {
                                     Ok(s) => {
+                                        // #13: record where this nested stream belongs so
+                                        // the restore generator can place it as a named
+                                        // subvolume: `subvol` = the real btrfs name when
+                                        // the subvolume is mounted with a subvol= option
+                                        // (the normal case for data subvolumes), else the
+                                        // mount-path-relative name; `abs` = the original
+                                        // mount path.
+                                        let mut n_extra = base_extra.clone();
+                                        let real = crate::detect::subvol_of(std::path::Path::new(&t.abs_path));
+                                        let sv_name = real.clone().unwrap_or_else(|| t.name.clone());
+                                        if real.is_none() {
+                                            emit(ev, &RunEvent::Note(format!(
+                                                "subvolume {} is not mounted with a subvol= option — restore will place it as '{}' (from its mount path); if fstab uses another name, fix it after restore",
+                                                t.name, sv_name
+                                            )));
+                                        }
+                                        n_extra.insert("subvol".into(), sv_name);
+                                        n_extra.insert("abs".into(), t.abs_path.clone());
                                         m_entries.push(crate::manifest::MethodEntry {
                                             engine: "btrfs-send".into(),
                                             ok: true,
@@ -1380,7 +1398,7 @@ pub fn run(plan: &Plan, profile: &Profile, ev: &EventArc, dry_run: bool) -> Resu
                                             size_bytes: Some(s.size_bytes),
                                             archive: None,
                                             repo: None,
-                                            extra: base_extra.clone(),
+                                            extra: n_extra,
                                         });
                                         stream_cum += s.raw_bytes;
                                         emit(

@@ -559,6 +559,8 @@ keel_recv_rename() {
     after=$(btrfs subvolume list "$topmnt" 2>/dev/null | awk '{print $NF}' | sort)
     new=$(comm -13 <(printf '%s\n' "$before") <(printf '%s\n' "$after") | awk -F/ 'NF==1' | head -n1)
     if [ -n "$new" ]; then
+        # multi-level target names (mnt/data) need their parent to exist
+        mkdir -p "$(dirname "$topmnt/$target")"
         btrfs subvolume rename "$topmnt/$new" "$topmnt/$target"
         step "received $(basename "$art") -> subvolume '$target'"
     else
@@ -801,6 +803,43 @@ pub fn generate(day_dir: &Path) -> Result<String> {
         .and_then(|s| s.subvol.clone())
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty());
+
+    // #13 (decision 3): nested streams of the OS source — extra subvolumes
+    // captured as `<name>--<slug>.zst`. Each becomes a named subvolume on
+    // the target filesystem: `extra.subvol` carries the real btrfs name
+    // recorded at capture time; old manifests fall back to the slug (the
+    // capture slugified '/' to '_', so this is ambiguous for names that
+    // contain '_' — documented degradation, not corruption).
+    let os_nested: Vec<(String, String)> = os_entry
+        .map(|s| {
+            s.methods
+                .iter()
+                .filter(|m2| m2.ok && m2.engine == "btrfs-send")
+                .filter_map(|m2| {
+                    let rel = m2.stream_rel.as_deref()?;
+                    if rel == os_rel {
+                        return None; // the root stream — handled by the main path
+                    }
+                    let name = m2.extra.get("subvol").cloned().or_else(|| {
+                        let file = rel.rsplit('/').next().unwrap_or(rel);
+                        let (_, slug) = file.rsplit_once("--")?;
+                        Some(slug.strip_suffix(".zst")?.replace('_', "/"))
+                    })?;
+                    Some((rel.to_string(), name))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    // placement lines for the two btrfs shapes: TOPMNT (named root, fs top
+    // mounted separately) and $MROOT (top-level root, fs top IS the mount).
+    let nested_recv_top: String = os_nested
+        .iter()
+        .map(|(rel, name)| format!("keel_recv_rename \"{rel}\" \"$TOPMNT\" \"{name}\"\n"))
+        .collect();
+    let nested_recv_mroot: String = os_nested
+        .iter()
+        .map(|(rel, name)| format!("keel_recv_rename \"{rel}\" \"$MROOT\" \"{name}\"\n"))
+        .collect();
 
     // Step 7: classify every other capturable tree source (same-fs subvolume
     // → rename in place; separate filesystem → fresh target disks; anything
@@ -1172,7 +1211,7 @@ mkfs_one() {
         matches!(p, AuxPlan::IntoRoot { .. })
             || matches!(p, AuxPlan::FreshFs { subvol: Some(_), .. })
     });
-    if (os_engine == "btrfs-send" && root_subvol.is_some()) || aux_needs_recv {
+    if (os_engine == "btrfs-send" && root_subvol.is_some()) || aux_needs_recv || !os_nested.is_empty() {
         s.push_str(RECV_HELPER);
     }
     if os_engine == "btrfs-send" {
@@ -1186,7 +1225,7 @@ TOPMNT=/mnt/keel-top
 mkdir -p \"$TOPMNT\"
 mount -o subvolid=5 \"${{DISK}}p{rootnum}\" \"$TOPMNT\"
 keel_recv_rename \"{os_rel}\" \"$TOPMNT\" \"{sv}\"
-umount \"$TOPMNT\" && rm -rf \"$TOPMNT\"
+{nested_recv}umount \"$TOPMNT\" && rm -rf \"$TOPMNT\"
 mkdir -p \"$MROOT\"
 mount -o subvol={sv} \"${{DISK}}p{rootnum}\" \"$MROOT\"
 {mount_extra}
@@ -1194,14 +1233,17 @@ mount -o subvol={sv} \"${{DISK}}p{rootnum}\" \"$MROOT\"
                 sv = sv,
                 rootnum = rootnum,
                 os_rel = os_rel,
+                nested_recv = nested_recv_top,
                 mount_extra = mount_extra,
             ));
         } else {
             let mount_os = format!(
                 "zstd -dc \"{rel}\" | btrfs receive \"$MROOT\"\n\
                  RECV=$(find \"$MROOT\" -maxdepth 1 -mindepth 1 -type d | head -n1)\n\
-                 if [ -n \"$RECV\" ]; then cp -aT \"$RECV\" \"$MROOT\"; rm -rf \"$RECV\"; fi",
-                rel = os_rel
+                 if [ -n \"$RECV\" ]; then cp -aT \"$RECV\" \"$MROOT\"; rm -rf \"$RECV\"; fi\n\
+                 {nested}",
+                rel = os_rel,
+                nested = nested_recv_mroot,
             );
             s.push_str(&format!(
                 "
@@ -1219,6 +1261,15 @@ mount -o subvolid=5 \"${{DISK}}p{rootnum}\" \"$MROOT\"
             ));
         }
     } else {
+        if !os_nested.is_empty() {
+            // Defensive: nested streams are btrfs-only, so a tar/squashfs OS
+            // root with nested btrfs streams means a mixed-methods day —
+            // say so instead of silently dropping them.
+            s.push_str(&format!(
+                "\necho \"  WARN: {} nested btrfs stream(s) in this day, but the OS root restored as {os_engine} — they are NOT placed automatically; extract them manually from the day dir (btrfs receive)\"\n",
+                os_nested.len()
+            ));
+        }
         let mount_os = if os_engine == "squashfs" {
             format!("unsquashfs -d \"$MROOT\" \"{rel}\" -quiet", rel = os_rel)
         } else {
@@ -2044,6 +2095,90 @@ entries:
         let confirm = s.find("THIS WILL DESTROY").expect("confirmation");
         let wipe = s.find("WIPE + LAYOUT").expect("wipe");
         assert!(root < boot && boot < guards && guards < confirm && confirm < wipe);
+    }
+
+    const NESTED_MANIFEST: &str = r#"host: test
+completed_utc: 2026-01-01T00:00:00Z
+complete: true
+entries:
+- name: rootfs
+  source: /
+  category: os
+  kind: tree
+  subvol: root
+  methods:
+  - engine: btrfs-send
+    ok: true
+    stream_rel: os/rootfs.zst
+  - engine: btrfs-send
+    ok: true
+    stream_rel: os/rootfs--mnt_data.zst
+    extra:
+      subvol: mnt/data
+      abs: /mnt/data
+  - engine: btrfs-send
+    ok: false
+    stream_rel: os/rootfs--swap.zst
+    error: snapshot failed
+- name: gpt
+  source: gpt
+  category: boot
+  kind: gpt
+  methods:
+  - engine: plain
+    ok: true
+    extra:
+      capture_rel: boot/gpt-test
+"#;
+
+    #[test]
+    fn nested_streams_restore_as_named_subvols() {
+        let day = synth_day("nested", NESTED_MANIFEST);
+        let s = generate(&day).unwrap();
+        let _ = std::fs::remove_dir_all(&day);
+
+        // the ok nested stream is received into the fs-top mount and renamed
+        // to its captured subvolume name (multi-level: parent dir created)
+        assert!(
+            s.contains("keel_recv_rename \"os/rootfs--mnt_data.zst\" \"$TOPMNT\" \"mnt/data\""),
+            "nested stream must be placed as named subvolume; got:\n{s}"
+        );
+        // the helper must create the parent for multi-level names
+        assert!(s.contains("mkdir -p \"$(dirname \"$topmnt/$target\")\""));
+        // the root stream still goes first, into the captured name 'root'
+        assert!(s.contains("keel_recv_rename \"os/rootfs.zst\" \"$TOPMNT\" \"root\""));
+        // the FAILED nested stream must not be referenced at all
+        assert!(!s.contains("os/rootfs--swap.zst"), "failed nested stream must not be placed");
+    }
+
+    #[test]
+    fn nested_streams_old_manifest_falls_back_to_slug() {
+        // keel/2-style manifest: no extra.subvol — the slug 'mnt_data' was
+        // the capture's '/'→'_' slugification of 'mnt/data'.
+        let m = NESTED_MANIFEST
+            .replace("    extra:\n      subvol: mnt/data\n      abs: /mnt/data\n", "");
+        let day = synth_day("nested-old", &m);
+        let s = generate(&day).unwrap();
+        let _ = std::fs::remove_dir_all(&day);
+        assert!(
+            s.contains("keel_recv_rename \"os/rootfs--mnt_data.zst\" \"$TOPMNT\" \"mnt/data\""),
+            "slug fallback must reconstruct mnt/data"
+        );
+    }
+
+    #[test]
+    fn nested_streams_top_level_root_receive_into_mroot() {
+        // no subvol name on the os entry → top-level root path: nested
+        // streams land in $MROOT (which IS the fs top here).
+        let m = NESTED_MANIFEST.replace("  subvol: root\n", "");
+        let day = synth_day("nested-top", &m);
+        let s = generate(&day).unwrap();
+        let _ = std::fs::remove_dir_all(&day);
+        assert!(s.contains("btrfs, top level"), "expected the top-level root path");
+        assert!(
+            s.contains("keel_recv_rename \"os/rootfs--mnt_data.zst\" \"$MROOT\" \"mnt/data\""),
+            "nested stream must be received into $MROOT for a top-level root"
+        );
     }
 
     #[test]
