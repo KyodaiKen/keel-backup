@@ -61,6 +61,8 @@ struct State {
     plan: Option<Plan>,
     plan_err: Option<String>,
     profile_scroll: usize,
+    // Source-selection cursor on the plan tab (#14): index into plan.items.
+    plan_sel: usize,
     // run
     events: Vec<Line<'static>>,
     bars: BTreeMap<usize, (u64, u64)>,
@@ -86,6 +88,10 @@ struct State {
     // destination picker (#5b) + unsaved-profile flag
     picker: Option<Pick>,
     profile_dirty: bool,
+    // Source selection (#14): set when a source was removed, so `s` rewrites
+    // the `sources:` node. Left false when sources are untouched, so a save
+    // preserves the file's (e.g. suggested YAML's) comments verbatim.
+    sources_touched: bool,
     // Onboarding (#14): the verbatim `keel suggest` YAML this session seeded
     // from, when no profile file existed yet. `s` saves it to disk as-written
     // (comments intact); targeted node replacement takes over once the file
@@ -112,6 +118,7 @@ impl State {
             plan: None,
             plan_err: None,
             profile_scroll: 0,
+            plan_sel: 0,
             events: Vec::new(),
             bars: BTreeMap::new(),
             totals: BTreeMap::new(),
@@ -128,6 +135,7 @@ impl State {
             msg: String::new(),
             picker: None,
             profile_dirty: false,
+            sources_touched: false,
             seeded: None,
             is_root: detect::euid() == 0,
             pending_elevated: false,
@@ -142,6 +150,7 @@ impl State {
             self.msg = "reload discarded unsaved profile changes".into();
         }
         self.profile_dirty = false;
+        self.sources_touched = false;
         self.profile = None;
         self.plan = None;
         self.profile_err = None;
@@ -167,6 +176,12 @@ impl State {
         self.caps = detect::registry();
         if self.cap_sel >= self.visible_cap_idx().len() {
             self.cap_sel = 0;
+        }
+        // Keep the source-selection cursor inside the (possibly shorter)
+        // plan after a reload / source removal.
+        let n_items = self.plan.as_ref().map(|p| p.items.len()).unwrap_or(0);
+        if self.plan_sel >= n_items {
+            self.plan_sel = n_items.saturating_sub(1);
         }
     }
 
@@ -597,8 +612,26 @@ fn save_profile(st: &mut State) {
     // Base text for the targeted edit: the file on disk, else the seeded
     // suggestion (onboarding — not on disk yet).
     let original = std::fs::read_to_string(&pp).ok().or_else(|| st.seeded.clone());
-    let targeted = original.as_deref()
-        .and_then(|orig| profile::replace_top_level_node(orig, "destination", &prof.destination));
+    // Targeted node edits preserve the original file's comments. Always try
+    // `destination` (the picker edits it); rewrite `sources` only when a
+    // source was actually removed (#14), so an untouched save keeps the
+    // file's sources comments verbatim.
+    let mut targeted = None;
+    if let Some(orig) = original.as_deref() {
+        if let Some(after_dest) =
+            profile::replace_top_level_node(orig, "destination", &prof.destination)
+        {
+            let mut cur = after_dest;
+            if st.sources_touched {
+                if let Some(after_src) =
+                    profile::replace_top_level_node(&cur, "sources", &prof.sources)
+                {
+                    cur = after_src;
+                }
+            }
+            targeted = Some(cur);
+        }
+    }
     let text = match targeted {
         Some(t) => t,
         None => {
@@ -622,6 +655,7 @@ fn save_profile(st: &mut State) {
     match std::fs::write(&pp, text) {
         Ok(()) => {
             st.profile_dirty = false;
+            st.sources_touched = false;
             st.msg = format!("profile saved → {}", pp.display());
         }
         Err(e) => st.msg = format!("save failed: {e}"),
@@ -934,6 +968,57 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
     out
 }
 
+/// Source selection (#14): remove the source under the plan-tab cursor from
+/// the in-memory profile and rebuild the plan. In-memory only — `s` writes the
+/// reduced source list to profile.yaml; `r` reloads from disk and brings the
+/// source back. Never leaves the profile half-edited: a failed rebuild puts
+/// the source back.
+fn remove_selected_source(st: &mut State) {
+    if st.running {
+        return;
+    }
+    // Snapshot the selection (owned) first so the plan borrow ends before we
+    // mutably edit the profile's sources.
+    let Some((idx, label)) = st
+        .plan
+        .as_ref()
+        .and_then(|p| p.items.get(st.plan_sel))
+        .map(|it| (it.idx, it.source.clone()))
+    else {
+        st.msg = "no source selected".into();
+        return;
+    };
+    let Some((pp, prof)) = st.profile.as_mut() else {
+        st.msg = "no profile loaded — nothing to edit".into();
+        return;
+    };
+    if idx >= prof.sources.len() {
+        st.msg = "source index out of range — reload (r)".into();
+        return;
+    }
+    let spec = prof.sources.remove(idx);
+    let rebuilt = plan::build_plan(pp, prof);
+    match rebuilt {
+        Ok(p) => {
+            let n = p.items.len();
+            st.plan = Some(p);
+            st.plan_err = None;
+            if st.plan_sel >= n {
+                st.plan_sel = n.saturating_sub(1);
+            }
+            st.profile_dirty = true;
+            st.sources_touched = true;
+            st.msg =
+                format!("removed source '{label}' — [s] saves the reduced list, [r] reloads to bring it back");
+        }
+        Err(e) => {
+            prof.sources.insert(idx, spec);
+            st.plan_err = Some(format!("{e:#}"));
+            st.msg = format!("could not rebuild plan after removing '{label}': {e:#}");
+        }
+    }
+}
+
 fn render_plan(f: &mut Frame, st: &State, area: ratatui::layout::Rect) {
     let title = "backup plan";
     match &st.plan {
@@ -952,9 +1037,14 @@ fn render_plan(f: &mut Frame, st: &State, area: ratatui::layout::Rect) {
             lines.push(Line::styled(format!("   destination: {}", p.destination), Style::default().fg(Color::Cyan)));
             lines.push(Line::styled(format!("   day dir   : {}", p.day_dir.display()), Style::default().fg(Color::Cyan)));
             lines.push(Line::from(Span::raw("   ")));
-            for it in &p.items {
+            for (ii, it) in p.items.iter().enumerate() {
+                let sel = ii == st.plan_sel;
+                let cursor = if sel { "▶" } else { " " };
                 lines.push(Line::from(vec![
-                    Span::styled(format!("   {} → ", it.category), Style::default().fg(Color::Yellow)),
+                    Span::styled(
+                        format!("   {cursor} {} → ", it.category),
+                        Style::default().fg(if sel { Color::Cyan } else { Color::Yellow }),
+                    ),
                     Span::styled(format!("{}", it.source.as_str()), Style::default().add_modifier(Modifier::BOLD)),
                 ]));
                 for m in &it.methods {
@@ -975,6 +1065,10 @@ fn render_plan(f: &mut Frame, st: &State, area: ratatui::layout::Rect) {
             ));
             lines.push(Line::styled(
                 "   destination: press [d] anywhere to pick a backup device (Enter stamps, s saves).",
+                Style::default().fg(Color::DarkGray),
+            ));
+            lines.push(Line::styled(
+                "   sources: [↑↓] select · [space] remove from backup · [r] reload restores removed ones.",
                 Style::default().fg(Color::DarkGray),
             ));
             f.render_widget(
@@ -1465,6 +1559,14 @@ fn run_loop(
                     seed_suggested(&mut st);
                 }
             }
+            // Source selection (#14) on the plan tab: space/x removes the
+            // source under the cursor from the in-memory profile (s saves,
+            // r reloads to restore).
+            KeyCode::Char(' ') | KeyCode::Char('x') | KeyCode::Char('X') => {
+                if st.tab == 1 && !st.running {
+                    remove_selected_source(&mut st);
+                }
+            }
             KeyCode::Char('s') | KeyCode::Char('S') => {
                 if !st.running {
                     save_profile(&mut st);
@@ -1477,6 +1579,10 @@ fn run_loop(
                     }
                     if st.cap_sel < st.cap_scroll {
                         st.cap_scroll = st.cap_sel;
+                    }
+                } else if st.tab == 1 {
+                    if st.plan_sel > 0 {
+                        st.plan_sel -= 1;
                     }
                 } else if st.tab == 2 {
                     st.profile_scroll = st.profile_scroll.saturating_sub(1);
@@ -1498,6 +1604,12 @@ fn run_loop(
                     let inner_h = 30; // good enough heuristic; clamped at render
                     if st.cap_sel >= st.cap_scroll + inner_h {
                         st.cap_scroll = st.cap_sel;
+                    }
+                } else if st.tab == 1 {
+                    if let Some(p) = &st.plan {
+                        if st.plan_sel + 1 < p.items.len() {
+                            st.plan_sel += 1;
+                        }
                     }
                 } else if st.tab == 2 {
                     st.profile_scroll += 1;
@@ -2008,6 +2120,64 @@ retention:
             st.msg.contains("already loaded"),
             "msg must explain the refusal, got: {}", st.msg
         );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Source selection (#14): removing the source under the cursor prunes it
+    /// from the in-memory profile, rebuilds the plan, and marks dirty —
+    /// WITHOUT touching disk until `s`. Reload (`r`) is the restore path.
+    #[test]
+    fn remove_selected_source_prunes_profile_and_rebuilds_plan() {
+        let dir = std::env::temp_dir().join(format!("keel-tui-srcsel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pp = dir.join("profile.yaml");
+        std::fs::write(
+            &pp,
+            r#"
+name: srcsel
+destination:
+  candidates:
+    - kind: uuid
+      uuid: DEST-UUID
+  mount_point: /mnt/backup
+sources:
+  - path: /
+    name: root
+  - path: /etc
+    name: etc
+"#,
+        )
+        .unwrap();
+
+        let mut st = State::new(Some(pp.display().to_string()));
+        assert!(st.profile.is_some(), "profile must load: {:?}", st.profile_err);
+        assert_eq!(st.plan.as_ref().unwrap().items.len(), 2, "both sources planned");
+
+        // Select the second source (etc) and remove it.
+        st.plan_sel = 1;
+        remove_selected_source(&mut st);
+
+        // In-memory profile now has only the root source; plan rebuilt.
+        let prof = st.profile.as_ref().unwrap().1.clone();
+        assert_eq!(prof.sources.len(), 1, "source must be pruned in memory");
+        assert_eq!(st.plan.as_ref().unwrap().items.len(), 1, "plan must rebuild to one item");
+        assert_eq!(st.plan_sel, 0, "cursor clamps back into range");
+        assert!(st.profile_dirty, "removal must mark dirty");
+        assert!(st.msg.contains("removed source"), "msg must confirm, got: {}", st.msg);
+
+        // Nothing on disk yet — the removal is in-memory until `s`.
+        let on_disk: profile::Profile =
+            serde_yaml::from_str(&std::fs::read_to_string(&pp).unwrap()).unwrap();
+        assert_eq!(on_disk.sources.len(), 2, "removal must NOT touch disk before s");
+
+        // `s` writes the reduced list.
+        save_profile(&mut st);
+        let on_disk: profile::Profile =
+            serde_yaml::from_str(&std::fs::read_to_string(&pp).unwrap()).unwrap();
+        assert_eq!(on_disk.sources.len(), 1, "save must persist the reduced list");
+        assert!(!st.profile_dirty, "save clears dirty");
 
         std::fs::remove_dir_all(&dir).ok();
     }

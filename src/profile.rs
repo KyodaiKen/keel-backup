@@ -706,14 +706,6 @@ fn profile_homes() -> Vec<PathBuf> {
     homes
 }
 
-/// True when [`resolve_path`] would find a profile (explicit ref,
-/// `$KEEL_PROFILE`, or the default `~/.config/keel/profile.yaml`). The TUI
-/// onboarding (#14) uses this to tell "fresh machine, no profile yet" from
-/// "profile exists but is broken" — only the former seeds automatically.
-pub fn exists(explicit: Option<&str>) -> bool {
-    resolve_path(explicit).is_ok()
-}
-
 /// True when ANY profile exists for this user — the default
 /// `~/.config/keel/profile.yaml` or any named `~/.config/keel/profiles/*.yaml`.
 /// The TUI onboarding (#14) auto-seeds only when this is false: a machine
