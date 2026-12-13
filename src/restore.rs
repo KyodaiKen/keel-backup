@@ -179,6 +179,8 @@ pub enum AuxPlan {
         members: usize,
         data_raid: Option<String>,
         meta_raid: Option<String>,
+        /// Captured subvolume name (None = top-level capture → flatten).
+        subvol: Option<String>,
     },
     /// Cannot be placed automatically — the script prints a manual hint.
     Manual {
@@ -266,10 +268,15 @@ pub fn plan_aux(entries: &[MSource], root_uuid: Option<&str>) -> Vec<AuxPlan> {
             }
         };
 
+        // A btrfs subvolume name can never be empty, so `Some("")` / whitespace
+        // is a data error meaning "top-level / unknown". Normalize to None so we
+        // never emit an empty `subvol=` mount option or an empty rename target.
+        let subvol = s.subvol.as_deref().map(str::trim).filter(|v| !v.is_empty());
+
         if fs.uuid == root_uuid {
             // Same filesystem as the OS root: a named single-level subvolume
             // can be renamed into place after receiving.
-            match s.subvol.as_deref() {
+            match subvol {
                 Some(sv) if !sv.contains('/') => out.push(AuxPlan::IntoRoot {
                     name: s.name.clone(),
                     source: s.source.clone(),
@@ -300,6 +307,7 @@ pub fn plan_aux(entries: &[MSource], root_uuid: Option<&str>) -> Vec<AuxPlan> {
                 members,
                 data_raid: fs.data_raid.clone(),
                 meta_raid: fs.meta_raid.clone(),
+                subvol: subvol.map(|v| v.to_string()),
             });
         }
     }
@@ -652,7 +660,10 @@ pub fn generate(day_dir: &Path) -> Result<String> {
     // (None = top-level). The restore renames the received stream to this so
     // the first boot finds it instead of panicking over a missing subvol.
     let os_entry = m.entries.iter().find(|s| s.source == "/");
-    let root_subvol: Option<String> = os_entry.and_then(|s| s.subvol.clone());
+    let root_subvol: Option<String> = os_entry
+        .and_then(|s| s.subvol.clone())
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
 
     // Step 7: classify every other capturable tree source (same-fs subvolume
     // → rename in place; separate filesystem → fresh target disks; anything
@@ -724,6 +735,7 @@ pub fn generate(day_dir: &Path) -> Result<String> {
     s.push_str("#   ./RESTORE.sh --disk /dev/nvme0n2 [--yes]\n");
     s.push_str("#\n");
     s.push_str("# --yes   skip the typed WIPE confirmation (mounted-disk guard still applies)\n");
+    s.push_str("# --fs-disk name=/dev/disk  target device(s) for a captured separate filesystem; repeat once per device\n");
     s.push_str("set -euo pipefail\n\n");
     s.push_str("# work from the day dir this script lives in (artifacts are relative)\n");
     s.push_str("cd \"$(dirname \"$0\")\"\n\n");
@@ -733,12 +745,24 @@ pub fn generate(day_dir: &Path) -> Result<String> {
     s.push_str(r#"
 DISK=""
 YES=0
+declare -A FS_DISKS=()
 while [ $# -gt 0 ]; do
     case "$1" in
         --disk) [ $# -ge 2 ] || { echo "error: --disk needs a value" >&2; exit 2; }
                 DISK="$2"; shift 2 ;;
+        --fs-disk) [ $# -ge 2 ] || { echo "error: --fs-disk needs a value" >&2; exit 2; }
+                shift
+                case "$1" in *=*) ;; *) echo "error: --fs-disk wants name=/dev/disk (got $1)" >&2; exit 2 ;; esac
+                FS_ARG_NAME="${1%%=*}"; FS_ARG_DEV="${1#*=}"
+                case "$FS_ARG_DEV" in /dev/*) ;; *) FS_ARG_DEV="/dev/$FS_ARG_DEV" ;; esac
+                if [ -z "${FS_DISKS[$FS_ARG_NAME]:-}" ]; then
+                    FS_DISKS[$FS_ARG_NAME]="$FS_ARG_DEV"
+                else
+                    FS_DISKS[$FS_ARG_NAME]="${FS_DISKS[$FS_ARG_NAME]} $FS_ARG_DEV"
+                fi
+                shift ;;
         --yes)  YES=1; shift ;;
-        -h|--help) sed -n '2,10p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,9p' "$0"; exit 0 ;;
         *) echo "error: unknown argument: $1 (see --help)" >&2; exit 2 ;;
     esac
 done
@@ -915,10 +939,14 @@ mkfs_one() {
     // resolves on first boot. Top-level btrfs roots, squashfs and tar keep
     // the legacy receive-and-flatten / unpack path.
     let rootnum = root.num;
-    // The receive+rename helper is needed for a named-subvolume OS root and
-    // for any same-fs aux subvolume (IntoRoot). Push it once, up front.
-    let aux_intoroot = aux_plans.iter().any(|p| matches!(p, AuxPlan::IntoRoot { .. }));
-    if (os_engine == "btrfs-send" && root_subvol.is_some()) || aux_intoroot {
+    // The receive+rename helper is needed for a named-subvolume OS root, any
+    // same-fs aux subvolume (IntoRoot), and any separate-fs capture that was
+    // itself a named subvolume (FreshFs{subvol:Some}). Push it once, up front.
+    let aux_needs_recv = aux_plans.iter().any(|p| {
+        matches!(p, AuxPlan::IntoRoot { .. })
+            || matches!(p, AuxPlan::FreshFs { subvol: Some(_), .. })
+    });
+    if (os_engine == "btrfs-send" && root_subvol.is_some()) || aux_needs_recv {
         s.push_str(RECV_HELPER);
     }
     if os_engine == "btrfs-send" {
@@ -1025,13 +1053,64 @@ fi
                         art = artifact, name = name, src = source, sv = subvol, rootnum = rootnum
                     ));
                 }
-                AuxPlan::FreshFs { name, source, uuid, members, data_raid, meta_raid, .. } => {
+                AuxPlan::FreshFs { name, source, artifact, uuid, members, data_raid, meta_raid, subvol, .. } => {
                     let dr = data_raid.as_deref().unwrap_or("single");
                     let mr = meta_raid.as_deref().unwrap_or("single");
-                    aux.push_str(&format!(
-                        "echo \"  MANUAL: {name} ({src}) — separate {members}-device btrfs (data {dr}/meta {mr}, UUID {uuid}); fresh multi-device restore is not generated yet — build it manually (mkfs.btrfs -d {dr} -m {mr} <disks>; btrfstune -U {uuid} <dev>; mount; btrfs receive)\"\n",
-                        name = name, src = source, members = members, dr = dr, mr = mr, uuid = uuid
-                    ));
+                    // bash-safe variable / mount names derived from the source name
+                    let safe: String = name
+                        .chars()
+                        .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+                        .collect();
+                    let devvar = format!("{safe}_DEV");
+                    let mountpt = format!("/mnt/keel-{safe}");
+                    // Named subvolume → receive + rename; top-level → receive + flatten.
+                    let place = match subvol {
+                        Some(sv) => format!(
+                            "        keel_recv_rename \"{artifact}\" \"{mountpt}\" \"{sv}\""
+                        ),
+                        None => format!(
+                            "        zstd -dc \"{artifact}\" | btrfs receive \"{mountpt}\"\n        RECV=$(find \"{mountpt}\" -maxdepth 1 -mindepth 1 -type d | head -n1)\n        if [ -n \"$RECV\" ]; then cp -aT \"$RECV\" \"{mountpt}\"; rm -rf \"$RECV\"; fi"
+                        ),
+                    };
+                    // Template with {placeholder} tokens (plain .replace, NOT format!) so
+                    // bash's ${...}/$(...) and the array syntax pass through untouched.
+                    let tmpl = r#"
+# --- FRESH FILESYSTEM: {name} ({source}) — {members}-device btrfs, data {dr}/meta {mr} ---
+say "building the captured '{name}' filesystem on its --fs-disk devices"
+IFS=' ' read -ra {devvar} <<< "${FS_DISKS[{name}]:-}" || true
+if [ "${#{devvar}[@]}" -lt {members} ]; then
+    echo "  SKIP: {name} needs {members} --fs-disk device(s), got ${#{devvar}[@]} — pass one --fs-disk {name}=/dev/diskN per device"
+else
+    for d in "${{devvar}[@]}"; do
+        findmnt -rn "$d" >/dev/null && die "$d is mounted — unmount it first"
+        wipefs -a "$d"
+    done
+    mkfs.btrfs -f -d {dr} -m {mr} "${{devvar}[@]}"
+    for d in "${{devvar}[@]}"; do btrfstune -U {uuid} "$d" >/dev/null 2>&1 || true; done
+    mkdir -p "{mountpt}"
+    mount "${{devvar}[0]}" "{mountpt}"
+    if [ -f "{artifact}" ]; then
+{place}
+    else
+        echo "  (no btrfs stream for {name} — filesystem created empty)"
+    fi
+    sync
+    umount "{mountpt}" && rm -rf "{mountpt}"
+fi
+"#;
+                    aux.push_str(
+                        &tmpl
+                            .replace("{name}", name)
+                            .replace("{source}", source)
+                            .replace("{members}", &members.to_string())
+                            .replace("{dr}", dr)
+                            .replace("{mr}", mr)
+                            .replace("{devvar}", &devvar)
+                            .replace("{mountpt}", &mountpt)
+                            .replace("{artifact}", artifact)
+                            .replace("{uuid}", uuid)
+                            .replace("{place}", &place),
+                    );
                 }
                 AuxPlan::Manual { name, source, reason } => {
                     aux.push_str(&format!(
@@ -1321,6 +1400,27 @@ mod tests {
             }
             other => panic!("expected FreshFs, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn plan_aux_empty_subvol_is_treated_as_top_level() {
+        // `subvol: ""` (a data error — btrfs names are never empty) on a
+        // separate fs must normalize to top-level (FreshFs subvol None), not
+        // an empty rename target.
+        let fs = btrfs_fs("4e9169ee-0de2-4cb8-bab9-a1b109ea26cc",
+            vec![fs_member("/dev/nvme0n1"), fs_member("/dev/nvme2n1")],
+            Some("raid0"), Some("raid1"));
+        let entries = vec![tree_src("data", "/mnt/data", Some(fs), Some(""), "btrfs-send", true)];
+        let plans = plan_aux(&entries, Some(ROOT_UUID));
+        match &plans[0] {
+            AuxPlan::FreshFs { subvol, .. } => assert!(subvol.is_none(), "empty subvol → top-level, got {subvol:?}"),
+            other => panic!("expected FreshFs, got {other:?}"),
+        }
+        // Same on the OS filesystem → top-level → Manual (content in rootfs stream).
+        let fs_root = btrfs_fs(ROOT_UUID, vec![fs_member("/dev/nvme1n1p3")], Some("single"), Some("single"));
+        let entries = vec![tree_src("x", "/mnt/x", Some(fs_root), Some("   "), "btrfs-send", true)];
+        let plans = plan_aux(&entries, Some(ROOT_UUID));
+        assert!(matches!(&plans[0], AuxPlan::Manual { .. }), "whitespace subvol on root fs → manual");
     }
 
     #[test]
