@@ -1174,24 +1174,48 @@ mkfs_one() {
             step "mkfs.btrfs $dev $LFLAG"
             # shellcheck disable=SC2086
             mkfs.btrfs -f -q $LFLAG "$dev"
-            [ -n "$uuid" ] && btrfstune -U "$uuid" "$dev" || true
+            if [ -n "$uuid" ]; then
+                btrfstune -U "$uuid" "$dev" || echo "  WARN: could not stamp btrfs UUID on $dev — fstab UUID= may not match"
+            fi
             ;;
         ext4)
             step "mkfs.ext4 $dev $LFLAG"
             # shellcheck disable=SC2086
             mkfs.ext4 -F -q $LFLAG "$dev"
-            [ -n "$uuid" ] && tune2fs -q -U "$uuid" "$dev" || true
+            # NOTE: tune2fs lacks -q (that's mke2fs); a failed stamp must be
+            # loud, not swallowed — an unstamped UUID breaks the restored
+            # fstab's UUID= entries and drops the first boot into emergency.
+            if [ -n "$uuid" ]; then
+                tune2fs -U "$uuid" "$dev" || echo "  WARN: could not stamp ext4 UUID on $dev — fstab UUID= may not match"
+            fi
             ;;
         xfs)
             step "mkfs.xfs $dev $LFLAG"
             # shellcheck disable=SC2086
             mkfs.xfs -f -q $LFLAG "$dev"
-            [ -n "$uuid" ] && xfs_admin -U "$uuid" "$dev" || true
+            if [ -n "$uuid" ]; then
+                xfs_admin -U "$uuid" "$dev" || echo "  WARN: could not stamp xfs UUID on $dev — fstab UUID= may not match"
+            fi
             ;;
         vfat)
-            step "mkfs.vfat $dev (vfat has no real UUID — the GPT partition GUID is what boots)"
+            # dosfstools has no -q and no -L: the label goes in via -n (≤11
+            # chars), and the captured "XXXX-XXXX" FAT serial becomes the
+            # volume ID via -i (8 hex digits, dash stripped) so a restored
+            # fstab's UUID= entry for the ESP still resolves. FAT type: let
+            # mkfs.vfat pick from the size (firmware accepts any valid FAT).
+            step "mkfs.vfat $dev"
+            VFAT=""
+            [ -n "$label" ] && VFAT="-n $(printf '%.11s' "$label")"
+            case "$uuid" in
+                "")
+                    ;;
+                [0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]-[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f])
+                    VFAT="$VFAT -i $(printf '%s' "$uuid" | tr -d '-' | tr 'a-f' 'A-F')" ;;
+                *)
+                    echo "  WARN: vfat UUID '$uuid' is not XXXX-XXXX — cannot stamp the volume ID; fstab UUID= may not match" ;;
+            esac
             # shellcheck disable=SC2086
-            mkfs.vfat -F 32 -q $LFLAG "$dev"
+            mkfs.vfat $VFAT "$dev"
             ;;
         swap)
             step "mkswap $dev"
@@ -2299,6 +2323,50 @@ entries:
         );
         assert!(!s.contains("$mountpt"), "no $mountpt bash variable exists in the template");
         assert!(!s.contains("${{"), "no template brace leaks");
+    }
+
+    #[test]
+    fn mkfs_branches_use_valid_tool_flags() {
+        // The lab-PC smoke test died on `mkfs.vfat -F 32 -q`: dosfstools has
+        // no -q (and no -L — vfat labels are -n, volume IDs -i). tune2fs
+        // likewise has no -q (that's mke2fs), and the old `|| true` would
+        // have swallowed the failure silently: an unstamped UUID breaks the
+        // restored fstab and drops first boot into emergency shell. Pin the
+        // flags every branch passes to the real tools.
+        let day = synth_day("mkfs-flags", OS_GPT_MANIFEST);
+        let s = generate(&day).unwrap();
+        let _ = std::fs::remove_dir_all(&day);
+
+        // vfat: label via -n, FAT serial → volume ID via -i; never -q/-L/-F
+        assert!(s.contains("mkfs.vfat $VFAT \"$dev\""), "vfat invocation pinned");
+        assert!(!s.contains("mkfs.vfat -F 32 -q"), "dosfstools has no -q");
+        assert!(
+            s.contains("VFAT=\"$VFAT -i $(printf '%s' \"$uuid\" | tr -d '-' | tr 'a-f' 'A-F')\""),
+            "FAT serial → 8-hex volume ID"
+        );
+        assert!(
+            s.contains("VFAT=\"-n $(printf '%.11s' \"$label\")\""),
+            "vfat label truncated to the 11 chars dosfstools accepts"
+        );
+        assert!(s.contains("WARN: vfat UUID"), "non-XXXX-XXXX vfat UUID warns loudly");
+
+        // ext4: mke2fs keeps -F -q, but tune2fs must NOT get -q
+        assert!(s.contains("mkfs.ext4 -F -q $LFLAG \"$dev\""));
+        assert!(!s.contains("tune2fs -q"), "tune2fs has no -q");
+        assert!(s.contains("tune2fs -U \"$uuid\" \"$dev\""));
+
+        // xfs: -f -q -L are all valid per mkfs.xfs usage
+        assert!(s.contains("mkfs.xfs -f -q $LFLAG \"$dev\""));
+        assert!(s.contains("xfs_admin -U \"$uuid\" \"$dev\""));
+
+        // btrfs + swap
+        assert!(s.contains("mkfs.btrfs -f -q $LFLAG \"$dev\""));
+        assert!(s.contains("mkswap -U \"$uuid\" \"$dev\""));
+
+        // UUID-stamp failures are loud, never a silent `|| true`
+        assert!(s.contains("WARN: could not stamp btrfs UUID"));
+        assert!(s.contains("WARN: could not stamp ext4 UUID"));
+        assert!(s.contains("WARN: could not stamp xfs UUID"));
     }
 
     const NESTED_MANIFEST: &str = r#"host: test
