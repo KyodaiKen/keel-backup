@@ -145,6 +145,22 @@ fn first_ok_artifact(s: &MSource) -> Option<(String, String)> {
         .map(|m| (m.engine.clone(), m.stream_rel.clone().unwrap()))
 }
 
+/// (engine, artifact-rel) of the first successful method whose engine is in
+/// `engines` — checked in *priority order*, so `[squashfs, tar]` in the
+/// manifest still yields tar when both succeeded.
+fn pick_artifact(s: &MSource, engines: &[&str]) -> Option<(String, String)> {
+    for e in engines {
+        if let Some(m) = s
+            .methods
+            .iter()
+            .find(|m| m.ok && m.stream_rel.is_some() && m.engine == *e)
+        {
+            return Some((m.engine.clone(), m.stream_rel.clone().unwrap()));
+        }
+    }
+    None
+}
+
 // ---------------------------------------------------------------------------
 // Aux-source placement planning (step 7): where does each captured tree
 // source go on a scratch restore?
@@ -182,6 +198,21 @@ pub enum AuxPlan {
         /// Captured subvolume name (None = top-level capture → flatten).
         subvol: Option<String>,
     },
+    /// Separate non-btrfs filesystem (ext4/xfs) → build a fresh single-device
+    /// FS on a user-selected target disk (`--fs-disk <name>=/dev/…`), stamp
+    /// the captured UUID + label, then unpack the tar (or unsquashfs) artifact
+    /// into it. The tree capture is whole-tree (tar from the mount root), so
+    /// no flattening/renaming is needed — the archive unpacks straight in.
+    FreshGeneric {
+        name: String,
+        source: String,
+        artifact: String,
+        /// Packager of the artifact: `tar` or `squashfs`.
+        engine: String,
+        fstype: String,
+        uuid: String,
+        label: Option<String>,
+    },
     /// Cannot be placed automatically — the script prints a manual hint.
     Manual {
         name: String,
@@ -217,26 +248,6 @@ pub fn plan_aux(entries: &[MSource], root_uuid: Option<&str>) -> Vec<AuxPlan> {
             continue;
         }
 
-        // The only engine this planner can place is the btrfs stream; other
-        // packagers (and borg-only sources) get a manual hint.
-        let artifact = match first_ok_artifact(s) {
-            Some((eng, a)) if eng == "btrfs-send" => a,
-            Some((eng, _)) => {
-                let reason = if eng == "borg" {
-                    "only a borg archive — offsite by design; extract it from the repo manually (borg extract <repo>::<archive>)".to_string()
-                } else {
-                    format!("only a '{eng}' artifact — place it manually (the generated script only receives btrfs streams)")
-                };
-                out.push(AuxPlan::Manual { name: s.name.clone(), source: s.source.clone(), reason });
-                continue;
-            }
-            None => {
-                let reason = "no successful method produced a restorable artifact".to_string();
-                out.push(AuxPlan::Manual { name: s.name.clone(), source: s.source.clone(), reason });
-                continue;
-            }
-        };
-
         let fs = match &s.fs {
             Some(f) => f,
             None => {
@@ -248,67 +259,146 @@ pub fn plan_aux(entries: &[MSource], root_uuid: Option<&str>) -> Vec<AuxPlan> {
                 continue;
             }
         };
-        if fs.fstype != "btrfs" {
-            out.push(AuxPlan::Manual {
-                name: s.name.clone(),
-                source: s.source.clone(),
-                reason: format!("source filesystem is '{}' — this planner receives btrfs streams only", fs.fstype),
-            });
-            continue;
-        }
-        let root_uuid = match root_uuid {
-            Some(u) => u,
-            None => {
-                out.push(AuxPlan::Manual {
-                    name: s.name.clone(),
-                    source: s.source.clone(),
-                    reason: "no root filesystem UUID in the manifest — cannot tell same-fs subvolume from separate filesystem".into(),
-                });
-                continue;
-            }
-        };
 
         // A btrfs subvolume name can never be empty, so `Some("")` / whitespace
         // is a data error meaning "top-level / unknown". Normalize to None so we
         // never emit an empty `subvol=` mount option or an empty rename target.
         let subvol = s.subvol.as_deref().map(str::trim).filter(|v| !v.is_empty());
 
-        if fs.uuid == root_uuid {
-            // Same filesystem as the OS root: a named single-level subvolume
-            // can be renamed into place after receiving.
-            match subvol {
-                Some(sv) if !sv.contains('/') => out.push(AuxPlan::IntoRoot {
+        if fs.fstype == "btrfs" {
+            // The btrfs planner places btrfs streams; other packagers (and
+            // borg-only sources) get a manual hint.
+            let artifact = match pick_artifact(s, &["btrfs-send"]) {
+                Some((_, a)) => a,
+                None => {
+                    let reason = if s.methods.iter().any(|m| m.ok && m.engine == "borg") {
+                        "only a borg archive — offsite by design; extract it from the repo manually (borg extract <repo>::<archive>)".to_string()
+                    } else if s.methods.iter().any(|m| m.ok) {
+                        let found: Vec<&str> = s.methods.iter().filter(|m| m.ok).map(|m| m.engine.as_str()).collect();
+                        format!("btrfs source but this day only has {} artifact(s) — re-capture with a btrfs stream, or place {} manually", found.join(", "), found.join(", "))
+                    } else {
+                        "no successful method produced a restorable artifact".to_string()
+                    };
+                    out.push(AuxPlan::Manual { name: s.name.clone(), source: s.source.clone(), reason });
+                    continue;
+                }
+            };
+            let root_uuid = match root_uuid {
+                Some(u) => u,
+                None => {
+                    out.push(AuxPlan::Manual {
+                        name: s.name.clone(),
+                        source: s.source.clone(),
+                        reason: "no root filesystem UUID in the manifest — cannot tell same-fs subvolume from separate filesystem".into(),
+                    });
+                    continue;
+                }
+            };
+
+            if fs.uuid == root_uuid {
+                // Same filesystem as the OS root: a named single-level subvolume
+                // can be renamed into place after receiving.
+                match subvol {
+                    Some(sv) if !sv.contains('/') => out.push(AuxPlan::IntoRoot {
+                        name: s.name.clone(),
+                        source: s.source.clone(),
+                        artifact,
+                        subvol: sv.to_string(),
+                    }),
+                    Some(sv) => out.push(AuxPlan::Manual {
+                        name: s.name.clone(),
+                        source: s.source.clone(),
+                        reason: format!("nested subvolume path '{sv}' — create the subvolume chain manually after receiving"),
+                    }),
+                    None => out.push(AuxPlan::Manual {
+                        name: s.name.clone(),
+                        source: s.source.clone(),
+                        reason: "top-level capture on the OS filesystem — its content is already part of the rootfs stream".into(),
+                    }),
+                }
+            } else {
+                // Separate filesystem → fresh target disks, captured UUID stamped.
+                let members = fs.members.len().max(1);
+                out.push(AuxPlan::FreshFs {
                     name: s.name.clone(),
                     source: s.source.clone(),
                     artifact,
-                    subvol: sv.to_string(),
-                }),
-                Some(sv) => out.push(AuxPlan::Manual {
-                    name: s.name.clone(),
-                    source: s.source.clone(),
-                    reason: format!("nested subvolume path '{sv}' — create the subvolume chain manually after receiving"),
-                }),
-                None => out.push(AuxPlan::Manual {
-                    name: s.name.clone(),
-                    source: s.source.clone(),
-                    reason: "top-level capture on the OS filesystem — its content is already part of the rootfs stream".into(),
-                }),
+                    uuid: fs.uuid.clone(),
+                    fstype: fs.fstype.clone(),
+                    label: fs.label.clone(),
+                    members,
+                    data_raid: fs.data_raid.clone(),
+                    meta_raid: fs.meta_raid.clone(),
+                    subvol: subvol.map(|v| v.to_string()),
+                });
             }
-        } else {
-            // Separate filesystem → fresh target disks, captured UUID stamped.
-            let members = fs.members.len().max(1);
-            out.push(AuxPlan::FreshFs {
+        } else if matches!(fs.fstype.as_str(), "ext4" | "xfs") {
+            // Separate single-device ext4/xfs → fresh target disk, UUID +
+            // label stamped, tar/squashfs artifact unpacked straight in.
+            let (engine, artifact) = match pick_artifact(s, &["tar", "squashfs"]) {
+                Some(pair) => pair,
+                None => {
+                    let reason = if s.methods.iter().any(|m| m.ok && m.engine == "borg") {
+                        "only a borg archive — offsite by design; extract it from the repo manually (borg extract <repo>::<archive>)".to_string()
+                    } else if s.methods.iter().any(|m| m.ok) {
+                        let found: Vec<&str> = s.methods.iter().filter(|m| m.ok).map(|m| m.engine.as_str()).collect();
+                        format!("{} filesystem — restore needs a tar/squashfs archive, this day only has: {}", fs.fstype, found.join(", "))
+                    } else {
+                        format!("{} filesystem — no successful method produced a restorable artifact", fs.fstype)
+                    };
+                    out.push(AuxPlan::Manual { name: s.name.clone(), source: s.source.clone(), reason });
+                    continue;
+                }
+            };
+            // Same filesystem as the OS root: the tree lives inside the
+            // restored root, not on its own disk (automatic placement is
+            // step 8b — until then, give the exact manual path).
+            if let Some(ru) = root_uuid {
+                if fs.uuid == ru {
+                    out.push(AuxPlan::Manual {
+                        name: s.name.clone(),
+                        source: s.source.clone(),
+                        reason: format!("same {} filesystem as the OS root — after the OS restore, unpack {} into $MROOT{}", fs.fstype, artifact, s.source),
+                    });
+                    continue;
+                }
+            }
+            // ext4/xfs are single-device; >1 member means a stacked array
+            // (mdraid/LVM/zpool) under the FS — assembly is out of scope.
+            if fs.members.len() != 1 {
+                out.push(AuxPlan::Manual {
+                    name: s.name.clone(),
+                    source: s.source.clone(),
+                    reason: format!("{} devices under a {} filesystem — a stacked array (mdraid/LVM/zpool); assemble it manually, then re-run restore with --fs-disk {}=<assembled device>", fs.members.len(), fs.fstype, s.name),
+                });
+                continue;
+            }
+            out.push(AuxPlan::FreshGeneric {
                 name: s.name.clone(),
                 source: s.source.clone(),
                 artifact,
-                uuid: fs.uuid.clone(),
+                engine,
                 fstype: fs.fstype.clone(),
+                uuid: fs.uuid.clone(),
                 label: fs.label.clone(),
-                members,
-                data_raid: fs.data_raid.clone(),
-                meta_raid: fs.meta_raid.clone(),
-                subvol: subvol.map(|v| v.to_string()),
             });
+        } else {
+            // zfs / f2fs / ufs / … — no generator yet; give the exact manual
+            // path (create + mount the FS on the target, then unpack).
+            let reason = match pick_artifact(s, &["tar", "squashfs"]) {
+                Some((eng, a)) => format!(
+                    "{} filesystem — no automatic generator; on the target create/mount the {} filesystem, then unpack {a} ({eng}) into it",
+                    fs.fstype, fs.fstype
+                ),
+                None => {
+                    if s.methods.iter().any(|m| m.ok && m.engine == "borg") {
+                        "only a borg archive — offsite by design; extract it from the repo manually (borg extract <repo>::<archive>)".to_string()
+                    } else {
+                        format!("{} filesystem — no successful method produced a restorable artifact", fs.fstype)
+                    }
+                }
+            };
+            out.push(AuxPlan::Manual { name: s.name.clone(), source: s.source.clone(), reason });
         }
     }
     out
@@ -1112,6 +1202,88 @@ fi
                             .replace("{place}", &place),
                     );
                 }
+                AuxPlan::FreshGeneric { name, source, artifact, engine, fstype, uuid, label } => {
+                    let safe: String = name
+                        .chars()
+                        .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+                        .collect();
+                    let devvar = format!("{safe}_DEV");
+                    let mountpt = format!("/mnt/keel-{safe}");
+                    // bash-safe label inside double quotes: escape \ " $ and backtick.
+                    let blabel = match label {
+                        Some(l) => l
+                            .replace('\\', "\\\\")
+                            .replace('"', "\\\"")
+                            .replace('$', "\\$")
+                            .replace('`', "\\`"),
+                        None => String::new(),
+                    };
+                    // Whole-tree archives unpack straight into the mount —
+                    // no flatten/rename dance like the btrfs paths need.
+                    let place = if engine == "squashfs" {
+                        format!("unsquashfs -d \"{mountpt}\" \"{artifact}\" -quiet")
+                    } else {
+                        format!("zstd -dc \"{artifact}\" | tar -x -C \"{mountpt}\" --numeric-owner")
+                    };
+                    // Template with {placeholder} tokens (plain .replace, NOT format!)
+                    // so bash's ${...}/$(...) and array syntax pass through untouched.
+                    let tmpl = r#"
+# --- FRESH FILESYSTEM: {name} ({source}) — {fstype}, single device ---
+say "building the captured '{name}' {fstype} filesystem"
+IFS=' ' read -ra {devvar} <<< "${FS_DISKS[{name}]:-}" || true
+if [ "${#{devvar}[@]}" -lt 1 ]; then
+    echo "  SKIP: {name} needs --fs-disk {name}=/dev/diskN — pass the target device"
+else
+    d="${{devvar}[0]}"
+    if [ "${#{devvar}[@]}" -gt 1 ]; then
+        echo "  note: extra --fs-disk devices ignored — {fstype} is single-device"
+    fi
+    findmnt -rn "$d" >/dev/null && die "$d is mounted — unmount it first"
+    wipefs -a "$d"
+    case "{fstype}" in
+        ext4)
+            step "mkfs.ext4 $d"
+            mkfs_args=(-F -q)
+            if [ -n "{label}" ]; then mkfs_args+=(-L "{label}"); fi
+            mkfs.ext4 "${mkfs_args[@]}" "$d"
+            [ -n "{uuid}" ] && tune2fs -q -U "{uuid}" "$d" || true
+            ;;
+        xfs)
+            step "mkfs.xfs $d"
+            mkfs_args=(-f -q)
+            if [ -n "{label}" ]; then mkfs_args+=(-L "{label}"); fi
+            mkfs.xfs "${mkfs_args[@]}" "$d"
+            [ -n "{uuid}" ] && xfs_admin -U "{uuid}" "$d" || true
+            ;;
+        *)
+            step "skipping $d (fstype '{fstype}' — not restorable by this script)"
+            ;;
+    esac
+    mkdir -p "{mountpt}"
+    mount "$d" "{mountpt}"
+    if [ -f "{artifact}" ]; then
+        {place}
+    else
+        echo "  (no {engine} archive for {name} — filesystem created empty)"
+    fi
+    sync
+    umount "{mountpt}" && rm -rf "{mountpt}"
+fi
+"#;
+                    aux.push_str(
+                        &tmpl
+                            .replace("{name}", name)
+                            .replace("{source}", source)
+                            .replace("{fstype}", fstype)
+                            .replace("{engine}", engine)
+                            .replace("{devvar}", &devvar)
+                            .replace("{mountpt}", &mountpt)
+                            .replace("{artifact}", artifact)
+                            .replace("{uuid}", uuid)
+                            .replace("{label}", &blabel)
+                            .replace("{place}", &place),
+                    );
+                }
                 AuxPlan::Manual { name, source, reason } => {
                     aux.push_str(&format!(
                         "echo \"  MANUAL: {name} ({src}) — {reason}\"\n",
@@ -1484,13 +1656,102 @@ mod tests {
     }
 
     #[test]
-    fn plan_aux_non_btrfs_is_manual() {
+    fn plan_aux_non_btrfs_without_tar_is_manual() {
+        // xfs source whose only artifact is a btrfs stream (nonsensical combo,
+        // but a hand-edited/old manifest could carry it) → manual naming xfs.
         let mut fs = btrfs_fs("some-uuid", vec![fs_member("/dev/sda1")], None, None);
         fs.fstype = "xfs".into();
         let entries = vec![tree_src("x", "/mnt/x", Some(fs), None, "btrfs-send", true)];
         let plans = plan_aux(&entries, Some(ROOT_UUID));
         match &plans[0] {
             AuxPlan::Manual { reason, .. } => assert!(reason.contains("xfs"), "hint should name the fstype: {reason}"),
+            other => panic!("expected Manual, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn plan_aux_xfs_with_tar_is_fresh_generic() {
+        // Separate xfs filesystem with a tar archive → automatic single-device
+        // restore block (FreshGeneric), UUID + label carried through.
+        let mut fs = btrfs_fs("xfs-uuid-123", vec![fs_member("/dev/sda2")], None, None);
+        fs.fstype = "xfs".into();
+        fs.label = Some("datadx".into());
+        let entries = vec![tree_src("x", "/mnt/x", Some(fs), None, "tar", true)];
+        let plans = plan_aux(&entries, Some(ROOT_UUID));
+        match &plans[0] {
+            AuxPlan::FreshGeneric { engine, fstype, uuid, label, artifact, .. } => {
+                assert_eq!(engine, "tar");
+                assert_eq!(fstype, "xfs");
+                assert_eq!(uuid, "xfs-uuid-123");
+                assert_eq!(label.as_deref(), Some("datadx"));
+                assert!(!artifact.is_empty());
+            }
+            other => panic!("expected FreshGeneric, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn plan_aux_ext4_prefers_tar_over_squashfs() {
+        // Both archives present → tar wins (priority order, not manifest order).
+        let mut fs = btrfs_fs("ext4-uuid", vec![fs_member("/dev/sdb1")], None, None);
+        fs.fstype = "ext4".into();
+        let mut s = tree_src("srv", "/srv", Some(fs), None, "squashfs", true);
+        s.methods.insert(
+            0,
+            MMethod { engine: "squashfs".into(), ok: true, stream_rel: Some("extra/srv.squashfs".into()), extra: Default::default() },
+        );
+        // methods = [squashfs(manifest-first), tar]; tar must still win.
+        s.methods.push(MMethod { engine: "tar".into(), ok: true, stream_rel: Some("extra/srv.tar.zst".into()), extra: Default::default() });
+        let plans = plan_aux(&[s], Some(ROOT_UUID));
+        match &plans[0] {
+            AuxPlan::FreshGeneric { engine, .. } => assert_eq!(engine, "tar", "tar preferred over squashfs"),
+            other => panic!("expected FreshGeneric, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn plan_aux_ext4_same_fs_as_root_is_manual() {
+        // ext4 aux on the SAME filesystem as the OS root lives inside the
+        // restored root — not its own disk. (Automatic placement: step 8b.)
+        let mut fs = btrfs_fs(ROOT_UUID, vec![fs_member("/dev/nvme1n1p3")], None, None);
+        fs.fstype = "ext4".into();
+        let entries = vec![tree_src("srv", "/srv", Some(fs), None, "tar", true)];
+        let plans = plan_aux(&entries, Some(ROOT_UUID));
+        match &plans[0] {
+            AuxPlan::Manual { reason, .. } => {
+                assert!(reason.contains("same"), "reason should say same-fs: {reason}");
+                assert!(reason.contains("/srv"), "reason should name the source path: {reason}");
+            }
+            other => panic!("expected Manual, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn plan_aux_ext4_multi_member_is_manual() {
+        // >1 member under ext4 = stacked array (mdraid/LVM) — out of scope.
+        let mut fs = btrfs_fs("ext4-uuid", vec![fs_member("/dev/md0")], None, None);
+        fs.fstype = "ext4".into();
+        fs.members = vec![fs_member("/dev/md0"), fs_member("/dev/sdb1")];
+        let entries = vec![tree_src("x", "/mnt/x", Some(fs), None, "tar", true)];
+        let plans = plan_aux(&entries, Some(ROOT_UUID));
+        match &plans[0] {
+            AuxPlan::Manual { reason, .. } => assert!(reason.contains("stacked"), "reason should explain: {reason}"),
+            other => panic!("expected Manual, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn plan_aux_zfs_is_manual_with_hint() {
+        // zfs has no generator yet — manual hint must name zfs + the artifact.
+        let mut fs = btrfs_fs("tank-uuid", vec![fs_member("/dev/sda")], None, None);
+        fs.fstype = "zfs".into();
+        let entries = vec![tree_src("tankdata", "/tank/data", Some(fs), None, "tar", true)];
+        let plans = plan_aux(&entries, Some(ROOT_UUID));
+        match &plans[0] {
+            AuxPlan::Manual { reason, .. } => {
+                assert!(reason.contains("zfs"), "hint should name the fstype: {reason}");
+                assert!(reason.contains("unpack"), "hint should say how to unpack: {reason}");
+            }
             other => panic!("expected Manual, got {other:?}"),
         }
     }
