@@ -429,6 +429,29 @@ fn pick_role<'a>(parts: &'a [InfoPart], role: &str, fallback_fs: &[&str]) -> Opt
 }
 
 /// Build the RESTORE.sh text for the day directory.
+/// Bash helper (pushed verbatim into the generated script): receive a btrfs
+/// stream into a top-level mount and rename the newly-created subvolume to a
+/// captured name. Identifies the new subvolume by diffing `btrfs subvolume
+/// list` before/after, so it is robust even when the top level already holds
+/// other subvolumes (e.g. the OS root placed just before it).
+const RECV_HELPER: &str = r#"
+# receive a btrfs stream into a top-level mount, then rename the new subvolume
+keel_recv_rename() {
+    # $1=artifact  $2=top-level mountpoint  $3=target subvolume name
+    local art="$1" topmnt="$2" target="$3" before after new
+    before=$(btrfs subvolume list "$topmnt" 2>/dev/null | awk '{print $NF}' | sort)
+    zstd -dc "$art" | btrfs receive "$topmnt"
+    after=$(btrfs subvolume list "$topmnt" 2>/dev/null | awk '{print $NF}' | sort)
+    new=$(comm -13 <(printf '%s\n' "$before") <(printf '%s\n' "$after") | awk -F/ 'NF==1' | head -n1)
+    if [ -n "$new" ]; then
+        btrfs subvolume rename "$topmnt/$new" "$topmnt/$target"
+        step "received $(basename "$art") -> subvolume '$target'"
+    else
+        echo "  WARN: could not identify the received subvolume for '$target'" >&2
+    fi
+}
+"#;
+
 pub fn generate(day_dir: &Path) -> Result<String> {
     let manifest_path = day_dir.join("manifest.yaml");
     let mtext = std::fs::read_to_string(&manifest_path)
@@ -624,6 +647,12 @@ pub fn generate(day_dir: &Path) -> Result<String> {
         None
     });
     let (os_engine, os_rel) = os.context("no restorable OS capture (source `/` with btrfs-send, squashfs or tar) in this day")?;
+
+    // Step 7: the subvolume name fstab's `subvol=` expects for the OS root
+    // (None = top-level). The restore renames the received stream to this so
+    // the first boot finds it instead of panicking over a missing subvol.
+    let os_entry = m.entries.iter().find(|s| s.source == "/");
+    let root_subvol: Option<String> = os_entry.and_then(|s| s.subvol.clone());
 
     // boot/efi content trees (captured under /boot)
     let mut boot_blocks = String::new();
@@ -873,24 +902,65 @@ mkfs_one() {
         ));
     }
 
-    let mount_os = match os_engine.as_str() {
-        "btrfs-send" => format!(
-            "zstd -dc \"{rel}\" | btrfs receive \"$MROOT\"\n\
-             # btrfs receive created the subvolume as a subdirectory; flatten to /\n\
-             RECV=$(find \"$MROOT\" -maxdepth 1 -mindepth 1 -type d | head -n1)\n\
-             if [ -n \"$RECV\" ]; then cp -aT \"$RECV\" \"$MROOT\"; rm -rf \"$RECV\"; fi",
-            rel = os_rel
-        ),
-        "squashfs" => format!("unsquashfs -d \"$MROOT\" \"{rel}\" -quiet", rel = os_rel),
-        _ => format!(
-            "zstd -dc \"{rel}\" | tar -x -C \"$MROOT\" --numeric-owner",
-            rel = os_rel
-        ),
-    };
-
-    s.push_str(&format!(
-        "
-# --- MOUNT + RESTORE OS -------------------------------------------------------------
+    // Step 7: preserve the captured subvolume name for the OS root. A named
+    // subvolume is received into a scratch top-level mount, renamed to the
+    // captured name, then mounted at $MROOT — so fstab's `subvol=<name>`
+    // resolves on first boot. Top-level btrfs roots, squashfs and tar keep
+    // the legacy receive-and-flatten / unpack path.
+    let rootnum = root.num;
+    if os_engine == "btrfs-send" {
+        if let Some(sv) = &root_subvol {
+            s.push_str(RECV_HELPER);
+            s.push_str(&format!(
+                "
+# --- MOUNT + RESTORE OS (named subvolume '{sv}') ---------------------------------------
+MROOT=/mnt/keel-root
+say \"restoring the operating system onto ${{DISK}}p{rootnum} (btrfs subvolume '{sv}')\"
+TOPMNT=/mnt/keel-top
+mkdir -p \"$TOPMNT\"
+mount -o subvolid=5 \"${{DISK}}p{rootnum}\" \"$TOPMNT\"
+keel_recv_rename \"{os_rel}\" \"$TOPMNT\" \"{sv}\"
+umount \"$TOPMNT\" && rm -rf \"$TOPMNT\"
+mkdir -p \"$MROOT\"
+mount -o subvol={sv} \"${{DISK}}p{rootnum}\" \"$MROOT\"
+{mount_extra}
+",
+                sv = sv,
+                rootnum = rootnum,
+                os_rel = os_rel,
+                mount_extra = mount_extra,
+            ));
+        } else {
+            let mount_os = format!(
+                "zstd -dc \"{rel}\" | btrfs receive \"$MROOT\"\n\
+                 RECV=$(find \"$MROOT\" -maxdepth 1 -mindepth 1 -type d | head -n1)\n\
+                 if [ -n \"$RECV\" ]; then cp -aT \"$RECV\" \"$MROOT\"; rm -rf \"$RECV\"; fi",
+                rel = os_rel
+            );
+            s.push_str(&format!(
+                "
+# --- MOUNT + RESTORE OS (top-level btrfs) ---------------------------------------------
+MROOT=/mnt/keel-root
+say \"restoring the operating system onto ${{DISK}}p{rootnum} (btrfs, top level)\"
+mkdir -p \"$MROOT\"
+mount -o subvolid=5 \"${{DISK}}p{rootnum}\" \"$MROOT\"
+{mount_os}
+{mount_extra}
+",
+                rootnum = rootnum,
+                mount_os = mount_os,
+                mount_extra = mount_extra,
+            ));
+        }
+    } else {
+        let mount_os = if os_engine == "squashfs" {
+            format!("unsquashfs -d \"$MROOT\" \"{rel}\" -quiet", rel = os_rel)
+        } else {
+            format!("zstd -dc \"{rel}\" | tar -x -C \"$MROOT\" --numeric-owner", rel = os_rel)
+        };
+        s.push_str(&format!(
+            "
+# --- MOUNT + RESTORE OS ({engine}) --------------------------------------------------------
 MROOT=/mnt/keel-root
 say \"restoring the operating system onto ${{DISK}}p{rootnum} ({engine})\"
 mkdir -p \"$MROOT\"
@@ -898,11 +968,12 @@ mount \"${{DISK}}p{rootnum}\" \"$MROOT\"
 {mount_os}
 {mount_extra}
 ",
-        rootnum = root.num,
-        engine = os_engine,
-        mount_os = mount_os,
-        mount_extra = mount_extra,
-    ));
+            rootnum = rootnum,
+            engine = os_engine,
+            mount_os = mount_os,
+            mount_extra = mount_extra,
+        ));
+    }
 
     // --- boot/efi content ---------------------------------------------------------------
     if !boot_blocks.is_empty() {
