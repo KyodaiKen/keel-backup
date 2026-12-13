@@ -81,7 +81,8 @@ manifest so the restored fstab resolves.
 4. **Swap auto-exclusion** (bug, found on bedroom-PC): `suggest`/`doctor` must never offer swap partitions or swap directories as sources. Detect active swap root-free (`/proc/swaps`, `swapon --output=NAME,TYPE`), plus fstab swap entries and conventional swap paths (`/swap*`, swapfiles), and filter them out of the suggestion list.
 5. **Destination UUID + TUI device picker**: `suggest` gains an option to stamp the target backup device's partition UUID into the profile's `destination:`; when not given, the TUI lists candidate block devices (lsblk/sysfs, root-free) and lets the user pick one interactively.
 6. **`suggest` must emit bare-metal sources**: it currently only emits btrfs subvolumes, so `/boot` trees, `kind: gpt` and `kind: efi` are missing from generated profiles — yet generated RESTORE.sh *hard-requires* the gpt dump ("no partition info found in this day") and needs /boot+ESP trees for a bootable clone. `suggest` should auto-add them when detected (gpt: disk holding `/`; efi: `efibootmgr` present; /boot: separate-partition trees), and `doctor` should warn when an OS root exists without a companion gpt source.
-7. `musl` static binary, packaging
+7. **TUI log tab: colors + no swallowed errors** (bug found in bedroom-PC smoke test): (a) `spawn_run` drops `plan::run`'s `Err` (`let _ =`), so a run failing before the first event (e.g. the root check) shows "run finished with errors ✘ — see log" over an *empty* log — capture the error and render it (red, full context chain); (b) log lines should print in color in the TUI (errors red, ✔ green, destinations/notes styled — mirror the CLI output).
+8. `musl` static binary, packaging
 
 ## Quick start
 
