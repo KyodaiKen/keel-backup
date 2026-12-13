@@ -636,6 +636,31 @@ fn engine_tools(engine: &str) -> &'static [&'static str] {
     }
 }
 
+/// Partition number from a member device path (`/dev/nvme0n1p3` → 3,
+/// `/dev/sda3` → 3). Whole-disk paths (`/dev/sda`, `/dev/nvme0n1`) yield
+/// None — their trailing digits are the disk instance, not a partition.
+fn part_num_from_device(dev: &str) -> Option<u32> {
+    let base = dev.rsplit('/').next().unwrap_or(dev);
+    let digits_start = base.rfind(|c: char| !c.is_ascii_digit()).map_or(0, |i| i + 1);
+    if digits_start >= base.len() {
+        return None;
+    }
+    let num: u32 = base[digits_start..].parse().ok()?;
+    let prefix = &base[..digits_start];
+    // "<disk>p<N>" (nvme0n1p3, mmcblk0p2, loop0p1) or "<disk><N>"
+    // (sda3, vdb2, hda1, xvda1).
+    if prefix.ends_with('p')
+        || prefix.starts_with("sd")
+        || prefix.starts_with("vd")
+        || prefix.starts_with("hd")
+        || prefix.starts_with("xvd")
+    {
+        Some(num)
+    } else {
+        None
+    }
+}
+
 pub fn generate(day_dir: &Path) -> Result<String> {
     let manifest_path = day_dir.join("manifest.yaml");
     let mtext = std::fs::read_to_string(&manifest_path)
@@ -1227,20 +1252,52 @@ mkfs_one() {
     esac
 }
 "#);
+    // The keel/3 GPT capture stores no per-partition UUIDs — they live in
+    // the manifest's `fs:` identities, matched to partitions by member
+    // device. The restored fstab and the ESP's grub.cfg reference these
+    // UUIDs, so mkfs_one must stamp them or first boot lands in an
+    // emergency shell.
+    let mut part_uuid: BTreeMap<u32, String> = BTreeMap::new();
+    let mut part_label: BTreeMap<u32, String> = BTreeMap::new();
+    for src in &m.entries {
+        if let Some(fs) = &src.fs {
+            for mem in &fs.members {
+                if let Some(n) = part_num_from_device(&mem.device) {
+                    if !fs.uuid.is_empty() {
+                        part_uuid.entry(n).or_insert_with(|| fs.uuid.clone());
+                    }
+                    if let Some(l) = &fs.label {
+                        part_label.entry(n).or_insert_with(|| l.clone());
+                    }
+                }
+            }
+        }
+    }
     for p in &info.partitions {
         let fs = if p.fstype.is_empty() { "swap" } else { p.fstype.as_str() };
-        let label = match p.role.as_str() {
-            "efi" => "EFI-SYSTEM",
-            "boot" => "boot",
-            "root" => "root",
-            _ => "",
-        };
+        // UUID: the capture's own field (keel/2 style) wins, else the
+        // manifest fs identity matched via the member device path.
+        let uuid = p
+            .uuid
+            .as_deref()
+            .filter(|u| !u.is_empty())
+            .or_else(|| part_uuid.get(&p.num).map(String::as_str))
+            .unwrap_or("");
+        // Label: manifest identity wins; role defaults keep keel/2 days working.
+        let label = part_label.get(&p.num).map(String::as_str).unwrap_or_else(|| {
+            match p.role.as_str() {
+                "efi" => "EFI-SYSTEM",
+                "boot" => "boot",
+                "root" => "root",
+                _ => "",
+            }
+        });
         s.push_str(&format!(
             "mkfs_one \"${{DISK}}p{num}\" \"{fs}\" \"{label}\" \"{uuid}\"\n",
             num = p.num,
             fs = fs,
             label = label,
-            uuid = p.uuid.as_deref().unwrap_or(""),
+            uuid = uuid,
         ));
     }
 
@@ -2367,6 +2424,124 @@ entries:
         assert!(s.contains("WARN: could not stamp btrfs UUID"));
         assert!(s.contains("WARN: could not stamp ext4 UUID"));
         assert!(s.contains("WARN: could not stamp xfs UUID"));
+    }
+
+    #[test]
+    fn part_num_from_device_parses_partition_suffixes() {
+        assert_eq!(part_num_from_device("/dev/nvme0n1p3"), Some(3));
+        assert_eq!(part_num_from_device("/dev/nvme0n1p10"), Some(10));
+        assert_eq!(part_num_from_device("/dev/mmcblk0p2"), Some(2));
+        assert_eq!(part_num_from_device("/dev/sda3"), Some(3));
+        assert_eq!(part_num_from_device("/dev/vdb2"), Some(2));
+        assert_eq!(part_num_from_device("/dev/xvda1"), Some(1));
+        // whole disks: the trailing digits are the instance, not a partition
+        assert_eq!(part_num_from_device("/dev/sda"), None);
+        assert_eq!(part_num_from_device("/dev/nvme0n1"), None);
+        assert_eq!(part_num_from_device("/dev/disk/by-partuuid/deadc0de1234"), None);
+    }
+
+    /// Like synth_day, but the GPT capture omits per-partition uuids — the
+    /// real keel/3 shape, where identities come only from the manifest.
+    fn synth_day_nouuid(tag: &str, manifest: &str) -> std::path::PathBuf {
+        let day = std::env::temp_dir().join(format!("keel-gen-test-{}-{}", std::process::id(), tag));
+        let _ = std::fs::remove_dir_all(&day);
+        std::fs::create_dir_all(day.join("boot/gpt-test")).unwrap();
+        std::fs::write(day.join("boot/gpt-test/gpt.txt"), "label: gpt\n").unwrap();
+        std::fs::write(
+            day.join("boot/gpt-test/gpt.info.yaml"),
+            r#"disk: /dev/test
+size_bytes: 1000000000
+partitions:
+- num: 1
+  start: 2048
+  size: 1000000
+  fstype: vfat
+  role: efi
+- num: 2
+  start: 1024000
+  size: 1000000
+  fstype: ""
+  role: swap
+- num: 3
+  start: 2048000
+  size: 900000000
+  fstype: btrfs
+  role: root
+"#,
+        )
+        .unwrap();
+        std::fs::write(day.join("manifest.yaml"), manifest).unwrap();
+        day
+    }
+
+    /// Real bedroom-pc shape: keel/3 capture without uuids, identities in
+    /// the manifest `fs:` blocks with member device paths.
+    const FS_IDENT_MANIFEST: &str = r#"host: test
+completed_utc: 2026-01-01T00:00:00Z
+complete: true
+entries:
+- name: rootfs
+  source: /
+  category: os
+  kind: tree
+  fs:
+    fstype: btrfs
+    uuid: 627aed4d-8373-4a13-8085-e35c19b8f6c3
+    label: fedora
+    members:
+    - device: /dev/nvme0n1p3
+  methods:
+  - engine: btrfs-send
+    ok: true
+    stream_rel: os/rootfs.zst
+- name: esp
+  source: /boot/efi
+  category: boot
+  kind: tree
+  fs:
+    fstype: vfat
+    uuid: 3212-5144
+    members:
+    - device: /dev/nvme0n1p1
+  methods:
+  - engine: tar
+    ok: true
+    stream_rel: boot/esp.tar.zst
+- name: gpt
+  source: gpt
+  category: boot
+  kind: gpt
+  methods:
+  - engine: plain
+    ok: true
+    extra:
+      capture_rel: boot/gpt-test
+"#;
+
+    #[test]
+    fn mkfs_one_calls_carry_manifest_fs_identities() {
+        // The keel/3 GPT capture stores no per-partition UUIDs — the lab-PC
+        // run generated `mkfs_one ... ""` for every partition. Unstamped
+        // UUIDs break the restored fstab and the ESP's grub.cfg, dropping
+        // first boot into an emergency shell. Pin the wiring: manifest
+        // uuid/label (matched via the member device path) must reach the
+        // generated calls.
+        let day = synth_day_nouuid("fs-ident", FS_IDENT_MANIFEST);
+        let s = generate(&day).unwrap();
+        let _ = std::fs::remove_dir_all(&day);
+
+        assert!(
+            s.contains("mkfs_one \"${DISK}p1\" \"vfat\" \"EFI-SYSTEM\" \"3212-5144\""),
+            "ESP: manifest FAT serial stamped, role-default label kept"
+        );
+        assert!(
+            s.contains("mkfs_one \"${DISK}p3\" \"btrfs\" \"fedora\" \"627aed4d-8373-4a13-8085-e35c19b8f6c3\""),
+            "root: manifest label + uuid stamped"
+        );
+        assert!(
+            s.contains("mkfs_one \"${DISK}p2\" \"swap\" \"\" \"\""),
+            "swap without an fs identity stays unstamped"
+        );
     }
 
     const NESTED_MANIFEST: &str = r#"host: test
