@@ -223,7 +223,7 @@ pub fn plan_aux(entries: &[MSource], root_uuid: Option<&str>) -> Vec<AuxPlan> {
                 let reason = if eng == "borg" {
                     "only a borg archive — offsite by design; extract it from the repo manually (borg extract <repo>::<archive>)".to_string()
                 } else {
-                    format!("only a `{eng}` artifact — place it manually (the generated script only receives btrfs streams)")
+                    format!("only a '{eng}' artifact — place it manually (the generated script only receives btrfs streams)")
                 };
                 out.push(AuxPlan::Manual { name: s.name.clone(), source: s.source.clone(), reason });
                 continue;
@@ -250,7 +250,7 @@ pub fn plan_aux(entries: &[MSource], root_uuid: Option<&str>) -> Vec<AuxPlan> {
             out.push(AuxPlan::Manual {
                 name: s.name.clone(),
                 source: s.source.clone(),
-                reason: format!("source filesystem is `{}` — this planner receives btrfs streams only", fs.fstype),
+                reason: format!("source filesystem is '{}' — this planner receives btrfs streams only", fs.fstype),
             });
             continue;
         }
@@ -279,7 +279,7 @@ pub fn plan_aux(entries: &[MSource], root_uuid: Option<&str>) -> Vec<AuxPlan> {
                 Some(sv) => out.push(AuxPlan::Manual {
                     name: s.name.clone(),
                     source: s.source.clone(),
-                    reason: format!("nested subvolume path `{sv}` — create the subvolume chain manually after receiving"),
+                    reason: format!("nested subvolume path '{sv}' — create the subvolume chain manually after receiving"),
                 }),
                 None => out.push(AuxPlan::Manual {
                     name: s.name.clone(),
@@ -654,6 +654,13 @@ pub fn generate(day_dir: &Path) -> Result<String> {
     let os_entry = m.entries.iter().find(|s| s.source == "/");
     let root_subvol: Option<String> = os_entry.and_then(|s| s.subvol.clone());
 
+    // Step 7: classify every other capturable tree source (same-fs subvolume
+    // → rename in place; separate filesystem → fresh target disks; anything
+    // else → a manual hint). The OS-root filesystem UUID is what separates
+    // "same fs, rename" from "separate fs, build fresh".
+    let root_uuid: Option<String> = os_entry.and_then(|s| s.fs.as_ref()).map(|f| f.uuid.clone());
+    let aux_plans = plan_aux(&m.entries, root_uuid.as_deref());
+
     // boot/efi content trees (captured under /boot)
     let mut boot_blocks = String::new();
     for s in m.entries.iter().filter(|s| s.source.starts_with("/boot") && s.source != "/") {
@@ -908,9 +915,14 @@ mkfs_one() {
     // resolves on first boot. Top-level btrfs roots, squashfs and tar keep
     // the legacy receive-and-flatten / unpack path.
     let rootnum = root.num;
+    // The receive+rename helper is needed for a named-subvolume OS root and
+    // for any same-fs aux subvolume (IntoRoot). Push it once, up front.
+    let aux_intoroot = aux_plans.iter().any(|p| matches!(p, AuxPlan::IntoRoot { .. }));
+    if (os_engine == "btrfs-send" && root_subvol.is_some()) || aux_intoroot {
+        s.push_str(RECV_HELPER);
+    }
     if os_engine == "btrfs-send" {
         if let Some(sv) = &root_subvol {
-            s.push_str(RECV_HELPER);
             s.push_str(&format!(
                 "
 # --- MOUNT + RESTORE OS (named subvolume '{sv}') ---------------------------------------
@@ -997,6 +1009,39 @@ fi
             .replace("{art}", art)
             .replace("{cmd}", cmd),
         );
+    }
+
+    // --- aux sources (step 7) -----------------------------------------------------------------
+    // Placed after the OS content so the top level already holds the root
+    // subvolume — the receive+rename diff then sees it as pre-existing.
+    if !aux_plans.is_empty() {
+        let mut aux = String::new();
+        aux.push_str("\n# --- AUX SOURCES (captured trees beyond the OS root) -------------------------\n");
+        for p in &aux_plans {
+            match p {
+                AuxPlan::IntoRoot { name, source, artifact, subvol } => {
+                    aux.push_str(&format!(
+                        "if [ -f \"{art}\" ]; then\n    say \"placing {name} ({src}) as subvolume '{sv}'\"\n    AUXMNT=/mnt/keel-aux\n    mkdir -p \"$AUXMNT\"\n    mount -o subvolid=5 \"${{DISK}}p{rootnum}\" \"$AUXMNT\"\n    keel_recv_rename \"{art}\" \"$AUXMNT\" \"{sv}\"\n    umount \"$AUXMNT\" && rm -rf \"$AUXMNT\"\nelse\n    echo \"  (no btrfs stream for {name} — skipped)\"\nfi\n",
+                        art = artifact, name = name, src = source, sv = subvol, rootnum = rootnum
+                    ));
+                }
+                AuxPlan::FreshFs { name, source, uuid, members, data_raid, meta_raid, .. } => {
+                    let dr = data_raid.as_deref().unwrap_or("single");
+                    let mr = meta_raid.as_deref().unwrap_or("single");
+                    aux.push_str(&format!(
+                        "echo \"  MANUAL: {name} ({src}) — separate {members}-device btrfs (data {dr}/meta {mr}, UUID {uuid}); fresh multi-device restore is not generated yet — build it manually (mkfs.btrfs -d {dr} -m {mr} <disks>; btrfstune -U {uuid} <dev>; mount; btrfs receive)\"\n",
+                        name = name, src = source, members = members, dr = dr, mr = mr, uuid = uuid
+                    ));
+                }
+                AuxPlan::Manual { name, source, reason } => {
+                    aux.push_str(&format!(
+                        "echo \"  MANUAL: {name} ({src}) — {reason}\"\n",
+                        name = name, src = source, reason = reason
+                    ));
+                }
+            }
+        }
+        s.push_str(&aux);
     }
 
     // --- chroot provisioning ----------------------------------------------------------------
