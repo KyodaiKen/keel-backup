@@ -291,6 +291,10 @@ fn picker_stamp(st: &mut State) {
             return;
         }
     };
+    // Where the chosen device is mounted right now (desktop auto-mounts
+    // show up here) — reported in the stamp message so the plan's mount
+    // point doesn't look disconnected from reality (Kyo, 2026-12-13).
+    let mounted_now = dev.mounted_at.clone();
     let Some((pp, prof)) = st.profile.as_mut() else {
         st.msg = "no profile loaded — nothing to stamp".into();
         return;
@@ -310,13 +314,20 @@ fn picker_stamp(st: &mut State) {
     st.picker = None;
     // Persist immediately; on failure save_profile keeps dirty set + says why.
     save_profile(st);
-    st.msg = format!("destination → {} · {}", cand_desc(&cand), st.msg);
+    let note = mounted_now
+        .map(|m| format!(" (device currently mounted at {m})"))
+        .unwrap_or_default();
+    st.msg = format!("destination → {}{note} · {}", cand_desc(&cand), st.msg);
 }
 
-/// Write the in-memory profile back to its file (YAML; the TUI editor does
-/// not preserve comments — said out loud in the header it writes). Called
-/// by `s` and automatically after a picker stamp; no-ops when nothing is
-/// dirty.
+/// Write the in-memory profile back to its file. Targeted edit: only the
+/// `destination` node is replaced in the file as written, so the `keel
+/// suggest` comments and every other field survive byte-for-byte (Kyo,
+/// 2026-12-13). Whole-document re-serialization is the fallback for files
+/// without a top-level `destination:` key — there the header says comments
+/// are lost. Future TUI editing phases extend the same mechanism to their
+/// own nodes. Called by `s` and automatically after a picker stamp; no-ops
+/// when nothing is dirty.
 fn save_profile(st: &mut State) {
     let Some((pp, prof)) = st.profile.clone() else {
         st.msg = "no profile loaded".into();
@@ -326,18 +337,26 @@ fn save_profile(st: &mut State) {
         st.msg = "nothing to save — profile unchanged".into();
         return;
     }
-    match serde_yaml::to_string(&prof) {
-        Ok(yaml) => {
-            let text = format!(
-                "# keel profile — saved from the TUI (the TUI editor does not preserve comments)\n{yaml}"
-            );
-            match std::fs::write(&pp, text) {
-                Ok(()) => {
-                    st.profile_dirty = false;
-                    st.msg = format!("profile saved → {}", pp.display());
-                }
-                Err(e) => st.msg = format!("save failed: {e}"),
-            }
+    let targeted = std::fs::read_to_string(&pp)
+        .ok()
+        .and_then(|orig| profile::replace_top_level_node(&orig, "destination", &prof.destination));
+    let text = match targeted {
+        Some(t) => t,
+        None => {
+            let Ok(yaml) = serde_yaml::to_string(&prof) else {
+                st.msg = "save failed: profile does not serialize".into();
+                return;
+            };
+            format!(
+                "# keel profile — re-serialized from the TUI (no top-level `destination:` node in\n\
+                 # the original file, so comments could not be preserved)\n{yaml}"
+            )
+        }
+    };
+    match std::fs::write(&pp, text) {
+        Ok(()) => {
+            st.profile_dirty = false;
+            st.msg = format!("profile saved → {}", pp.display());
         }
         Err(e) => st.msg = format!("save failed: {e}"),
     }
@@ -359,11 +378,17 @@ fn render(f: &mut Frame, st: &State) {
             .fg(Color::DarkGray)
             .bg(Color::Reset),
     );
+    // Status messages (picker stamp, save results, errors) get their own
+    // line on EVERY tab — they used to render only inside the log panel,
+    // so stamping the destination from the plan/profile tab showed nothing
+    // (Kyo, 2026-12-13: "I thought it would show the mount point").
+    let msg_h = u16::from(!st.msg.is_empty());
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(3),
             Constraint::Min(8),
+            Constraint::Length(msg_h),
             Constraint::Length(1),
         ])
         .split(f.area());
@@ -375,6 +400,18 @@ fn render(f: &mut Frame, st: &State) {
         1 => render_plan(f, st, chunks[1]),
         2 => render_profile(f, st, chunks[1]),
         _ => render_log(f, st, chunks[1]),
+    }
+
+    if msg_h > 0 {
+        let w = chunks[2].width.saturating_sub(3) as usize;
+        let text: String = st.msg.chars().take(w).collect();
+        f.render_widget(
+            Paragraph::new(Line::styled(
+                format!("   {text}"),
+                Style::default().add_modifier(Modifier::BOLD),
+            )),
+            chunks[2],
+        );
     }
 
     if st.picker.is_some() {
@@ -402,7 +439,9 @@ fn render(f: &mut Frame, st: &State) {
         Style::default().fg(Color::White).bg(Color::Black).add_modifier(Modifier::BOLD),
     )]))
     .style(Style::default().bg(Color::DarkGray).fg(Color::White));
-    f.render_widget(status_line, chunks[2]);
+    // chunks[3] — the LAST row: chunks[2] is the (possibly zero-height)
+    // status-message line rendered above.
+    f.render_widget(status_line, chunks[3]);
 }
 
 fn render_caps(f: &mut Frame, st: &State, area: ratatui::layout::Rect) {
@@ -630,9 +669,8 @@ fn render_log(f: &mut Frame, st: &State, area: ratatui::layout::Rect) {
             Style::default().fg(Color::DarkGray),
         ));
     }
-    if !st.msg.is_empty() {
-        lines.push(Line::styled(format!("   {msg}", msg = st.msg), Style::default().add_modifier(Modifier::BOLD)));
-    }
+    // st.msg renders on the global status line (see render()) — not here,
+    // so it stays visible no matter which tab is active.
 
     let inner_h = (area.height as usize).saturating_sub(4);
     let n = lines.len();
@@ -1126,6 +1164,85 @@ sources:
         assert!(st.msg.contains("save failed"), "msg must report the save failure, got: {}", st.msg);
 
         std::fs::remove_dir(&pp).ok();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Kyo's profile came from `keel suggest` — full of comments. A TUI save
+    /// must replace ONLY the destination node: every comment and other
+    /// field survives byte-for-byte, and no "saved from the TUI" header
+    /// gets prepended.
+    #[test]
+    fn save_preserves_suggest_comments_outside_destination() {
+        let dir = std::env::temp_dir().join(format!("keel-tui-cmt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pp = dir.join("profile.yaml");
+        let orig = r#"# keel profile — generated by `keel suggest` on TEST (2026-12-13).
+# Secrets go into the env_file, NEVER into this file.
+
+name: TEST
+description: daily system backup
+
+# where backups go
+destination:
+  # inner note that goes WITH the replaced node
+  candidates:
+  - kind: uuid
+    uuid: OLD-UUID
+  mount_point: /mnt/backup
+
+# the stuff we back up
+sources: []
+retention:
+  keep: 4
+"#;
+        std::fs::write(&pp, orig).unwrap();
+
+        let mut st = State::new(Some(pp.display().to_string()));
+        assert!(st.profile.is_some(), "profile must load");
+        st.picker = Some(Pick {
+            devices: vec![detect::BlockDev {
+                name: "sde1".into(),
+                disk: "sde".into(),
+                size: 0,
+                model: None,
+                removable: false,
+                is_disk: false,
+                fs_uuid: Some("NEW-UUID".into()),
+                fs_label: None,
+                mounted_at: None,
+                dm_holder: false,
+            }],
+            sel: 0,
+            scroll: 0,
+        });
+        picker_stamp(&mut st);
+
+        let text = std::fs::read_to_string(&pp).unwrap();
+        // Comments and other fields survive byte-for-byte…
+        assert!(text.contains("# keel profile — generated by `keel suggest` on TEST"));
+        assert!(text.contains("# Secrets go into the env_file"));
+        assert!(text.contains("name: TEST"));
+        assert!(text.contains("# where backups go"));
+        assert!(text.contains("# the stuff we back up"));
+        assert!(text.contains("sources: []"));
+        assert!(text.contains("keep: 4"));
+        // …the old UUID is replaced by the new one…
+        assert!(!text.contains("OLD-UUID"));
+        assert!(text.contains("uuid: NEW-UUID"));
+        // …the replaced node's own inner comment goes with it…
+        assert!(!text.contains("inner note that goes WITH"));
+        // …and no re-serialization header is prepended.
+        assert!(!text.contains("saved from the TUI"));
+        // The file still parses and carries the change.
+        let re: profile::Profile = serde_yaml::from_str(&text).unwrap();
+        assert_eq!(re.name, "TEST");
+        assert_eq!(re.retention.keep, Some(4));
+        assert_eq!(
+            re.destination.candidates,
+            vec![DestinationCandidate::Uuid { uuid: "NEW-UUID".into() }]
+        );
+
         std::fs::remove_dir_all(&dir).ok();
     }
 }

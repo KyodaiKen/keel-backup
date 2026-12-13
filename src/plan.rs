@@ -589,16 +589,10 @@ pub fn run(plan: &Plan, profile: &Profile, ev: &EventArc, dry_run: bool) -> Resu
     }
 
     // ---- destination ---------------------------------------------------
+    // mount_destination creates the mount point (`mkdir -p`) before its
+    // first mount attempt, so it always exists by the time we get here.
     let mounted = mount_destination(&profile.destination, ev)?;
     let mp = profile.destination.mount_point.clone();
-    if !mp.is_dir() {
-        bail!(
-            "destination {} does not exist (mount point missing and no candidate mounted)",
-            mp.display()
-        );
-    }
-    std::fs::create_dir_all(&mp)
-        .with_context(|| format!("creating mount point {}", mp.display()))?;
 
     // Write test: prove writability BEFORE any snapshot exists.
     let probe = mp.join(format!(".keel-write-test-{}", std::process::id()));
@@ -1972,10 +1966,19 @@ fn nested_send_targets(
 /// mounted something (and must unmount it later), `None` when we used an
 /// already-mounted `path` candidate (or no candidates at all).
 fn mount_destination(dest: &Destination, ev: &EventArc) -> Result<Option<()>> {
+    let mp = dest.mount_point.clone();
+    // `mkdir -p` semantics first: mount(8) refuses a target directory that
+    // does not exist, so a fresh system with an absent mount point used to
+    // die with "could not mount any destination candidate" and no hint
+    // (Kyo, 2026-12-13 — /mnt/backup had to be created by hand). The
+    // Destination doc promises "created if missing" — make it true for
+    // every candidate kind, and for the no-candidates case too (the mount
+    // point is then used as-is).
+    std::fs::create_dir_all(&mp)
+        .with_context(|| format!("creating mount point {}", mp.display()))?;
     if dest.candidates.is_empty() {
         return Ok(None);
     }
-    let mp = dest.mount_point.clone();
     let mut last_err = String::from("no candidates");
     for c in &dest.candidates {
         let spec_desc: Option<(String, String)> = match c {
@@ -2217,6 +2220,32 @@ mod seal_tests {
             .output()
             .unwrap();
         String::from_utf8(out.stdout).unwrap().trim().to_string()
+    }
+
+    #[test]
+    fn mount_destination_creates_missing_mount_point() {
+        // Kyo, 2026-12-13: /mnt/backup did not exist; mount(8) refuses a
+        // missing target dir, so every UUID candidate failed with a
+        // confusing "could not mount any destination candidate". The mount
+        // point must be created (mkdir -p) BEFORE the first mount attempt.
+        let ev: EventArc = Arc::new(Mutex::new(|_: &RunEvent| {}));
+        let base = std::env::temp_dir().join(format!("keel-mpd-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let mp = base.join("mnt").join("backup"); // two levels missing
+        let dest = Destination {
+            candidates: vec![DestinationCandidate::Uuid {
+                uuid: "00000000-0000-0000-0000-0000deadbeef".into(),
+            }],
+            mount_point: mp.clone(),
+            backups_dir: "backups".into(),
+            min_free: None,
+        };
+        let r = mount_destination(&dest, &ev);
+        assert!(mp.is_dir(), "mount point must exist before mounting");
+        // The bogus UUID cannot mount in the test environment — that is
+        // fine; what matters is the directory was created first.
+        assert!(r.is_err(), "a bogus UUID must still fail to mount");
+        std::fs::remove_dir_all(&base).ok();
     }
 
     #[test]
