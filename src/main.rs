@@ -18,6 +18,7 @@ mod plan;
 mod profile;
 mod restore;
 mod subvol;
+mod swap;
 mod progress;
 mod estimate;
 mod tui;
