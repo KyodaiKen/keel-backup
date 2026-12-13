@@ -582,26 +582,48 @@ fn pick_role<'a>(parts: &'a [InfoPart], role: &str, fallback_fs: &[&str]) -> Opt
 
 /// Build the RESTORE.sh text for the day directory.
 /// Bash helper (pushed verbatim into the generated script): receive a btrfs
-/// stream into a top-level mount and rename the newly-created subvolume to a
-/// captured name. Identifies the new subvolume by diffing `btrfs subvolume
-/// list` before/after, so it is robust even when the top level already holds
-/// other subvolumes (e.g. the OS root placed just before it).
+/// stream into a top-level mount and "rename" the newly-created subvolume to
+/// the captured name. btrfs-progs has NO `subvolume rename` subcommand — the
+/// idiom is an instant CoW snapshot to the target name, then delete the
+/// received copy (the snapshot keeps every extent via shared refs). The new
+/// subvolume is identified by diffing `btrfs subvolume list` before/after, so
+/// it is robust even when the top level already holds other subvolumes (e.g.
+/// the OS root placed just before it).
 const RECV_HELPER: &str = r#"
-# receive a btrfs stream into a top-level mount, then rename the new subvolume
+# receive a btrfs stream into a top-level mount, then place the new subvolume
+# under its captured name (snapshot+delete — btrfs-progs cannot rename)
 keel_recv_rename() {
     # $1=artifact  $2=top-level mountpoint  $3=target subvolume name
     local art="$1" topmnt="$2" target="$3" before after new
     before=$(btrfs subvolume list "$topmnt" 2>/dev/null | awk '{print $NF}' | sort)
-    zstd -dc "$art" | btrfs receive "$topmnt"
+    keel_pv "$art" | zstd -dc | btrfs receive "$topmnt"
     after=$(btrfs subvolume list "$topmnt" 2>/dev/null | awk '{print $NF}' | sort)
     new=$(comm -13 <(printf '%s\n' "$before") <(printf '%s\n' "$after") | awk -F/ 'NF==1' | head -n1)
     if [ -n "$new" ]; then
         # multi-level target names (mnt/data) need their parent to exist
         mkdir -p "$(dirname "$topmnt/$target")"
-        btrfs subvolume rename "$topmnt/$new" "$topmnt/$target"
+        btrfs subvolume snapshot "$topmnt/$new" "$topmnt/$target"
+        # a leftover received copy is harmless; never abort the restore over it
+        btrfs subvolume delete "$topmnt/$new" || echo "  WARN: received subvolume '$new' kept as leftover" >&2
         step "received $(basename "$art") -> subvolume '$target'"
     else
         echo "  WARN: could not identify the received subvolume for '$target'" >&2
+    fi
+}
+"#;
+
+/// Progress pipe for stream restores, in the exact pv format the old backup
+/// restore scripts used. `-f` matters: pv ≥1.12 prints NOTHING when stderr is
+/// not a tty — and RESTORE.sh output is routinely piped/tee'd into a log.
+/// Falls back to a plain cat when pv is unavailable (pv is in BASE_TOOLS, so
+/// the dependency bootstrap installs it before the first destructive step).
+const PV_HELPER: &str = r#"
+# stream an artifact through pv with the old backup scripts' progress format
+keel_pv() {
+    if command -v pv >/dev/null 2>&1; then
+        pv -f -u shaded "$1" -F "%b %r %a %{bar-shaded} %{progress-amount-only} %e %I"
+    else
+        cat -- "$1"
     fi
 }
 "#;
@@ -611,7 +633,7 @@ keel_recv_rename() {
 /// installs what's missing BEFORE the first destructive step (#16).
 const BASE_TOOLS: &[&str] = &[
     "findmnt", "lsblk", "blockdev", "wipefs", "sfdisk", "partprobe",
-    "mount", "umount", "mountpoint", "sync", "mktemp",
+    "mount", "umount", "mountpoint", "sync", "mktemp", "pv",
 ];
 
 /// Extra tools a captured filesystem type needs (mkfs + uuid tuning).
@@ -807,20 +829,20 @@ pub fn generate(day_dir: &Path) -> Result<String> {
             let rel = m2.stream_rel.clone().unwrap();
             Some((
                 rel.clone(),
-                format!("zstd -dc \"{rel}\" | tar -x -C \"$MROOT\" --numeric-owner"),
+                format!("keel_pv \"{rel}\" | zstd -dc | tar -x -C \"$MROOT\" --numeric-owner"),
             ))
         } else if let Some((eng, art)) = first_ok_artifact(s) {
             match eng.as_str() {
                 "tar" => Some((
                     art.clone(),
-                    format!("zstd -dc \"{art}\" | tar -x -C \"$MROOT\" --numeric-owner"),
+                    format!("keel_pv \"{art}\" | zstd -dc | tar -x -C \"$MROOT\" --numeric-owner"),
                 )),
-                "squashfs" => Some((art.clone(), format!("unsquashfs -d \"$MROOT\" \"{art}\" -quiet"))),
+                "squashfs" => Some((art.clone(), format!("unsquashfs -d \"$MROOT\" \"{art}\""))),
                 "btrfs-send" => Some((art.clone(), format!(
                     "if command -v btrfs >/dev/null 2&1; then\n\
                      BTRFS_CAP=\"$MROOT/.keel-creds-cap\"\n\
                      mkdir -p \"$BTRFS_CAP\"\n\
-                     zstd -dc \"{art}\" | btrfs receive \"$BTRFS_CAP\"\n\
+                     keel_pv \"{art}\" | zstd -dc | btrfs receive \"$BTRFS_CAP\"\n\
                      CAPDIR=$(find \"$BTRFS_CAP\" -maxdepth 1 -mindepth 1 -type d | head -n1)\n\
                      [ -n \"$CAPDIR\" ] && cp -aT \"$CAPDIR/.\" \"$MROOT/\"\n\
                      rm -rf \"$BTRFS_CAP\"\n\
@@ -922,8 +944,8 @@ pub fn generate(day_dir: &Path) -> Result<String> {
                 let rel = m2.stream_rel.clone().unwrap();
                 let target = format!("$MROOT/{}", s.source.trim_start_matches('/'));
                 let cmd = match e {
-                    "squashfs" => format!("unsquashfs -d \"{target}\" \"{rel}\" -quiet"),
-                    _ => format!("zstd -dc \"{rel}\" | tar -x -C \"{target}\" --numeric-owner"),
+                    "squashfs" => format!("unsquashfs -d \"{target}\" \"{rel}\""),
+                    _ => format!("keel_pv \"{rel}\" | zstd -dc | tar -x -C \"{target}\" --numeric-owner"),
                 };
                 boot_blocks.push_str(&format!(
                     "if [ -f \"{rel}\" ]; then\n    step \"restoring {src} → {target}\"\n    {cmd}\nelse\n    echo \"  (no {e} capture for {src} — skipped)\"\nfi\n",
@@ -1015,6 +1037,7 @@ die()  { echo; echo "FATAL: $*" >&2; exit 1; }
 say()  { echo; echo "── $*"; }
 step() { echo "  $*"; }
 "#);
+    s.push_str(PV_HELPER);
 
     // Root check FIRST — the bootstrap's package install needs root, and the
     // error for a forgotten sudo must be the root error, not "tools missing".
@@ -1359,7 +1382,7 @@ mount -o subvol={sv} \"${{DISK}}p{rootnum}\" \"$MROOT\"
             ));
         } else {
             let mount_os = format!(
-                "zstd -dc \"{rel}\" | btrfs receive \"$MROOT\"\n\
+                "keel_pv \"{rel}\" | zstd -dc | btrfs receive \"$MROOT\"\n\
                  RECV=$(find \"$MROOT\" -maxdepth 1 -mindepth 1 -type d | head -n1)\n\
                  if [ -n \"$RECV\" ]; then cp -aT \"$RECV\" \"$MROOT\"; rm -rf \"$RECV\"; fi\n\
                  {nested}",
@@ -1392,9 +1415,9 @@ mount -o subvolid=5 \"${{DISK}}p{rootnum}\" \"$MROOT\"
             ));
         }
         let mount_os = if os_engine == "squashfs" {
-            format!("unsquashfs -d \"$MROOT\" \"{rel}\" -quiet", rel = os_rel)
+            format!("unsquashfs -d \"$MROOT\" \"{rel}\"", rel = os_rel)
         } else {
-            format!("zstd -dc \"{rel}\" | tar -x -C \"$MROOT\" --numeric-owner", rel = os_rel)
+            format!("keel_pv \"{rel}\" | zstd -dc | tar -x -C \"$MROOT\" --numeric-owner", rel = os_rel)
         };
         s.push_str(&format!(
             "
@@ -1456,8 +1479,8 @@ fi
                 // fstab's `subvol=<name>` resolves without any manual step.
                 AuxPlan::IntoRootPackaged { name, source, artifact, engine, subvol } => {
                     let unpack = match engine.as_str() {
-                        "squashfs" => format!("unsquashfs -d \"$AUXMNT/{subvol}\" \"{artifact}\" -quiet"),
-                        _ => format!("zstd -dc \"{artifact}\" | tar -x -C \"$AUXMNT/{subvol}\" --numeric-owner"),
+                        "squashfs" => format!("unsquashfs -d \"$AUXMNT/{subvol}\" \"{artifact}\""),
+                        _ => format!("keel_pv \"{artifact}\" | zstd -dc | tar -x -C \"$AUXMNT/{subvol}\" --numeric-owner"),
                     };
                     aux.push_str(&format!(
                         "if [ -f \"{art}\" ]; then\n    say \"placing {name} ({src}) as subvolume '{sv}' ({eng} image)\"\n    AUXMNT=/mnt/keel-aux\n    mkdir -p \"$AUXMNT\"\n    mount -o subvolid=5 \"${{DISK}}p{rootnum}\" \"$AUXMNT\"\n    btrfs subvolume create \"$AUXMNT/{sv}\"\n    {unpack}\n    umount \"$AUXMNT\" && rm -rf \"$AUXMNT\"\nelse\n    echo \"  (no {eng} capture for {name} — skipped)\"\nfi\n",
@@ -1480,8 +1503,8 @@ fi
                     // unpack the archive into it.
                     let (place, miss) = if let Some(eng) = packaged {
                         let unpack = |dir: String| match eng.as_str() {
-                            "squashfs" => format!("unsquashfs -d \"{dir}\" \"{artifact}\" -quiet"),
-                            _ => format!("zstd -dc \"{artifact}\" | tar -x -C \"{dir}\" --numeric-owner"),
+                            "squashfs" => format!("unsquashfs -d \"{dir}\" \"{artifact}\""),
+                            _ => format!("keel_pv \"{artifact}\" | zstd -dc | tar -x -C \"{dir}\" --numeric-owner"),
                         };
                         // NOTE: the template has no $mountpt bash variable — the
                         // mount point is a literal token resolved at generation
@@ -1504,7 +1527,7 @@ fi
                                 "        keel_recv_rename \"{artifact}\" \"{mountpt}\" \"{sv}\""
                             ),
                             None => format!(
-                                "        zstd -dc \"{artifact}\" | btrfs receive \"{mountpt}\"\n        RECV=$(find \"{mountpt}\" -maxdepth 1 -mindepth 1 -type d | head -n1)\n        if [ -n \"$RECV\" ]; then cp -aT \"$RECV\" \"{mountpt}\"; rm -rf \"$RECV\"; fi"
+                                "        keel_pv \"{artifact}\" | zstd -dc | btrfs receive \"{mountpt}\"\n        RECV=$(find \"{mountpt}\" -maxdepth 1 -mindepth 1 -type d | head -n1)\n        if [ -n \"$RECV\" ]; then cp -aT \"$RECV\" \"{mountpt}\"; rm -rf \"$RECV\"; fi"
                             ),
                         };
                         (place, format!("(no btrfs stream for {name} — filesystem created empty)"))
@@ -1569,9 +1592,9 @@ fi
                     // Whole-tree archives unpack straight into the mount —
                     // no flatten/rename dance like the btrfs paths need.
                     let place = if engine == "squashfs" {
-                        format!("unsquashfs -d \"{mountpt}\" \"{artifact}\" -quiet")
+                        format!("unsquashfs -d \"{mountpt}\" \"{artifact}\"")
                     } else {
-                        format!("zstd -dc \"{artifact}\" | tar -x -C \"{mountpt}\" --numeric-owner")
+                        format!("keel_pv \"{artifact}\" | zstd -dc | tar -x -C \"{mountpt}\" --numeric-owner")
                     };
                     // Template with {placeholder} tokens (plain .replace, NOT format!)
                     // so bash's ${...}/$(...) and array syntax pass through untouched.
@@ -1636,9 +1659,9 @@ fi
                     // Whole-tree archive unpacks into the restored root's tree
                     // at the source's path. Template + .replace (see FreshGeneric).
                     let place = if engine == "squashfs" {
-                        format!("unsquashfs -d \"$MROOT/{target}\" \"{artifact}\" -quiet")
+                        format!("unsquashfs -d \"$MROOT/{target}\" \"{artifact}\"")
                     } else {
-                        format!("zstd -dc \"{artifact}\" | tar -x -C \"$MROOT/{target}\" --numeric-owner")
+                        format!("keel_pv \"{artifact}\" | zstd -dc | tar -x -C \"$MROOT/{target}\" --numeric-owner")
                     };
                     let tmpl = r#"
 # --- INTO ROOT FS: {name} ({source}) — same {fstype} filesystem as the OS root ---
@@ -2378,7 +2401,7 @@ entries:
         let s = generate(&day).unwrap();
         let _ = std::fs::remove_dir_all(&day);
         assert!(
-            s.contains("unsquashfs -d \"/mnt/keel-data/data\" \"extra/data.squashfs\" -quiet"),
+            s.contains("unsquashfs -d \"/mnt/keel-data/data\" \"extra/data.squashfs\""),
             "packaged FreshFs must unpack into the resolved mount point, got:\n{s}"
         );
         assert!(!s.contains("$mountpt"), "no $mountpt bash variable exists in the template");
@@ -2600,6 +2623,43 @@ entries:
         assert!(s.contains("keel_recv_rename \"os/rootfs.zst\" \"$TOPMNT\" \"root\""));
         // the FAILED nested stream must not be referenced at all
         assert!(!s.contains("os/rootfs--swap.zst"), "failed nested stream must not be placed");
+    }
+
+    #[test]
+    fn recv_rename_snapshots_instead_of_bogus_rename() {
+        // btrfs-progs has NO `subvolume rename` subcommand (bug #6: the lab PC
+        // restore died with a usage dump). The helper must CoW-snapshot to the
+        // target name and delete the received copy instead.
+        let day = synth_day("rename-fix", NESTED_MANIFEST);
+        let s = generate(&day).unwrap();
+        let _ = std::fs::remove_dir_all(&day);
+        assert!(
+            !s.contains("subvolume rename"),
+            "btrfs-progs has no 'subvolume rename'; got:\n{s}"
+        );
+        assert!(s.contains("btrfs subvolume snapshot \"$topmnt/$new\" \"$topmnt/$target\""));
+        assert!(s.contains("btrfs subvolume delete \"$topmnt/$new\""));
+    }
+
+    #[test]
+    fn stream_restores_pipe_through_pv_progress() {
+        // pv in the old backup scripts' format, with -f so pv ≥1.12 still
+        // prints when stderr is piped/tee'd into RESTORE.log (it goes silent
+        // on a non-tty otherwise). pv is a required tool the bootstrap
+        // installs before the first destructive step.
+        assert!(BASE_TOOLS.contains(&"pv"), "pv must be in BASE_TOOLS");
+        let day = synth_day("pv-progress", NESTED_MANIFEST);
+        let s = generate(&day).unwrap();
+        let _ = std::fs::remove_dir_all(&day);
+        assert!(s.contains("pv -f -u shaded"));
+        assert!(s.contains("%{bar-shaded}"), "old backup scripts' pv format");
+        assert!(s.contains("keel_pv \"$art\" | zstd -dc | btrfs receive \"$topmnt\""));
+        // no raw zstd-decompress pipeline may remain — every stream goes
+        // through keel_pv first (cat fallback when pv is absent)
+        assert!(
+            !s.contains("zstd -dc \""),
+            "every zstd pipeline must be prefixed by keel_pv; got:\n{s}"
+        );
     }
 
     #[test]
