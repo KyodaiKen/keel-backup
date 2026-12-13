@@ -33,6 +33,7 @@ use crate::engine::human;
 use crate::plan::{self, EventArc, Plan, RunEvent};
 use crate::profile::{self, DestinationCandidate};
 use crate::progress;
+use crate::suggest;
 
 const TABS: [&str; 4] = [" capabilities ", " plan ", " profile ", " log "];
 
@@ -85,6 +86,11 @@ struct State {
     // destination picker (#5b) + unsaved-profile flag
     picker: Option<Pick>,
     profile_dirty: bool,
+    // Onboarding (#14): the verbatim `keel suggest` YAML this session seeded
+    // from, when no profile file existed yet. `s` saves it to disk as-written
+    // (comments intact); targeted node replacement takes over once the file
+    // exists. None whenever a real profile was loaded from disk.
+    seeded: Option<String>,
     // #11 root elevation: is_root cached at startup; pending_elevated is set
     // by run_app after `sudo -v` succeeds — run_loop then auto-starts the
     // elevated run (no second confirmation).
@@ -122,6 +128,7 @@ impl State {
             msg: String::new(),
             picker: None,
             profile_dirty: false,
+            seeded: None,
             is_root: detect::euid() == 0,
             pending_elevated: false,
         };
@@ -140,6 +147,7 @@ impl State {
         self.profile_err = None;
         self.plan_err = None;
         self.profile_yaml = String::new();
+        self.seeded = None;
         match profile::load(profile_ref.as_deref()) {
             Ok((pp, prof)) => {
                 self.profile_yaml =
@@ -524,10 +532,55 @@ fn picker_stamp(st: &mut State) {
     );
 }
 
+/// Onboarding (#14): seed a starting profile from this host's detection —
+/// the exact `keel suggest` code path the CLI uses, so what lands here is
+/// what `keel suggest` prints. In-memory only: the profile is marked dirty
+/// and the quit guard protects it; nothing touches disk until `s`. Refuses
+/// to clobber an already-loaded profile (delete/reload first).
+fn seed_suggested(st: &mut State) {
+    seed_suggested_into(st, profile::default_path());
+}
+
+/// [`seed_suggested`] against an explicit target path — the seam tests use
+/// to seed into a temp dir instead of the real `~/.config/keel/profile.yaml`.
+fn seed_suggested_into(st: &mut State, pp: PathBuf) {
+    if st.profile.is_some() {
+        st.msg = "a profile is already loaded — nothing to seed (r reloads)".into();
+        return;
+    }
+    match suggest::generate(None) {
+        Err(e) => st.msg = format!("onboarding failed: {e:#}"),
+        Ok(sug) => {
+            let prof: profile::Profile = match serde_yaml::from_str(&sug.yaml) {
+                Ok(p) => p,
+                Err(e) => {
+                    st.msg = format!("suggested profile failed to parse: {e}");
+                    return;
+                }
+            };
+            match plan::build_plan(&pp, &prof) {
+                Ok(p) => st.plan = Some(p),
+                Err(e) => st.plan_err = Some(format!("{e:#}")),
+            }
+            st.profile_yaml = sug.yaml.clone();
+            st.profile = Some((pp.clone(), prof));
+            st.profile_err = None;
+            st.seeded = Some(sug.yaml);
+            st.profile_dirty = true; // seeded — not on disk until saved
+            st.msg = format!(
+                "seeded a starting profile from detection (unsaved) — [d] pick a destination, [s] save to {}",
+                pp.display()
+            );
+        }
+    }
+}
+
 /// Write the in-memory profile back to its file. Targeted edit: only the
 /// `destination` node is replaced in the file as written, so the `keel
 /// suggest` comments and every other field survive byte-for-byte (Kyo,
-/// 2026-12-13). Whole-document re-serialization is the fallback for files
+/// 2026-12-13). For a freshly seeded onboarding profile (#14) that isn't on
+/// disk yet, the verbatim suggested YAML is the base — same comment
+/// preservation. Whole-document re-serialization is the fallback for files
 /// without a top-level `destination:` key — there the header says comments
 /// are lost. Future TUI editing phases extend the same mechanism to their
 /// own nodes. Called by `s` only (a picker stamp never auto-saves — Kyo,
@@ -541,9 +594,11 @@ fn save_profile(st: &mut State) {
         st.msg = "nothing to save — profile unchanged".into();
         return;
     }
-    let targeted = std::fs::read_to_string(&pp)
-        .ok()
-        .and_then(|orig| profile::replace_top_level_node(&orig, "destination", &prof.destination));
+    // Base text for the targeted edit: the file on disk, else the seeded
+    // suggestion (onboarding — not on disk yet).
+    let original = std::fs::read_to_string(&pp).ok().or_else(|| st.seeded.clone());
+    let targeted = original.as_deref()
+        .and_then(|orig| profile::replace_top_level_node(orig, "destination", &prof.destination));
     let text = match targeted {
         Some(t) => t,
         None => {
@@ -557,6 +612,13 @@ fn save_profile(st: &mut State) {
             )
         }
     };
+    // Onboarding saves to ~/.config/keel/profile.yaml, which may not exist
+    // yet — create the parent dir.
+    if let Some(parent) = pp.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+    }
     match std::fs::write(&pp, text) {
         Ok(()) => {
             st.profile_dirty = false;
@@ -662,7 +724,7 @@ fn render(f: &mut Frame, st: &State) {
     };
     let dirty = if st.profile_dirty { " · UNSAVED " } else { "" };
     let status = format!(
-        " keel {}  ·  profile: {profile_s}{run_s}{dirty}  ·  keys: 1-4 tabs · d destination · s save · i info · r reload · q quit ",
+        " keel {}  ·  profile: {profile_s}{run_s}{dirty}  ·  keys: 1-4 tabs · o seed · d destination · s save · i info · r reload · q quit ",
         env!("CARGO_PKG_VERSION")
     );
     let status_line = Paragraph::new(Line::from(vec![Span::styled(
@@ -926,11 +988,49 @@ fn render_plan(f: &mut Frame, st: &State, area: ratatui::layout::Rect) {
 }
 
 fn render_profile(f: &mut Frame, st: &State, area: ratatui::layout::Rect) {
-    let title = "profile (yaml)";
+    // A seeded-but-unsaved onboarding profile (#14) must not look like a
+    // saved one — the title says so until `s` commits it.
+    let title = if st.seeded.is_some() {
+        "profile (yaml) — SEEDED, NOT SAVED — s writes it"
+    } else {
+        "profile (yaml)"
+    };
     if st.profile.is_none() {
-        let msg = st.profile_err.clone().unwrap_or_else(|| "no profile".into());
+        // Onboarding panel (#14): fresh machine, no profile — say exactly
+        // what to do, in order. (run_app auto-seeds when it can; this is
+        // the visible fallback when that failed or was skipped.)
+        let mut lines = Vec::new();
+        if let Some(err) = &st.profile_err {
+            lines.push(Line::styled(format!("   {err}"), Style::default().fg(Color::Yellow)));
+            lines.push(Line::from(Span::raw("")));
+        }
+        lines.push(Line::styled(
+            "   No profile loaded — this is where keel starts on a fresh machine.",
+            Style::default().add_modifier(Modifier::BOLD),
+        ));
+        lines.push(Line::from(Span::raw("")));
+        lines.push(Line::styled(
+            "   [o]  seed a starting profile from this host's detection",
+            Style::default().fg(Color::Green),
+        ));
+        lines.push(Line::styled(
+            "        (root fs + subvolumes, /boot, ESP, GPT — what `keel suggest` prints)",
+            Style::default().fg(Color::DarkGray),
+        ));
+        lines.push(Line::styled(
+            "   [1]  review what this system can back up (capabilities/doctor)",
+            Style::default().fg(Color::Green),
+        ));
+        lines.push(Line::styled(
+            "   [2]  seed, then [d] pick the destination device",
+            Style::default().fg(Color::Green),
+        ));
+        lines.push(Line::styled(
+            "   [s]  saves — nothing is ever written without you pressing s",
+            Style::default().fg(Color::DarkGray),
+        ));
         f.render_widget(
-            Paragraph::new(format!("   {msg}"))
+            Paragraph::new(lines)
                 .block(Block::default().borders(ratatui::widgets::Borders::ALL).title(title)),
             area,
         );
@@ -1148,6 +1248,18 @@ enum LoopAction {
 pub fn run_app(profile_ref: Option<String>) -> Result<()> {
     let shared = Arc::new(Mutex::new(State::new(profile_ref.clone())));
 
+    // Onboarding (#14): a truly fresh machine — no default profile AND no
+    // named profiles — gets a starting profile seeded from detection
+    // automatically: in memory only, never written (the quit guard + `s`
+    // protect it). A machine that already has profiles (even named ones the
+    // default lookup doesn't load, or a broken profile) is left alone: an
+    // explicit --profile that's missing is the user's to fix, and a profile
+    // that exists but fails to parse must surface its error.
+    if profile_ref.is_none() && !profile::has_any() {
+        let mut guard = shared.lock().expect("state lock");
+        seed_suggested(&mut guard);
+    }
+
     loop {
         enable_raw_mode().context("enabling raw mode (is this a terminal?)")?;
         let mut stdout: Stdout = io::stdout();
@@ -1346,6 +1458,11 @@ fn run_loop(
             KeyCode::Char('d') | KeyCode::Char('D') => {
                 if !st.running {
                     open_picker(&mut st);
+                }
+            }
+            KeyCode::Char('o') | KeyCode::Char('O') => {
+                if !st.running {
+                    seed_suggested(&mut st);
                 }
             }
             KeyCode::Char('s') | KeyCode::Char('S') => {
@@ -1807,5 +1924,91 @@ retention:
         finish_run(&mut st, &ok);
         assert_eq!(st.run_done, Some(true));
         assert!(st.msg.contains("✔"), "got: {}", st.msg);
+    }
+
+    /// Onboarding (#14) end-to-end: no profile → seed from detection →
+    /// stamp a destination → `s` writes it. The saved file must carry the
+    /// suggested YAML's comments (targeted edit on the seeded text, not a
+    /// lossy re-serialize) and the new destination. Seeds into a nested temp
+    /// dir that does NOT exist yet, so the parent-dir creation is exercised.
+    #[test]
+    fn onboarding_seed_stamp_save_preserves_suggest_comments() {
+        let dir = std::env::temp_dir().join(format!("keel-tui-onboard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // Target lives in a not-yet-created subdir — save must mkdir -p it.
+        let pp = dir.join("nested").join("keel").join("profile.yaml");
+
+        // Start from a State with no profile (a missing explicit ref loads
+        // nothing; onboarding seeds from here).
+        let mut st = State::new(Some(pp.display().to_string()));
+        assert!(st.profile.is_none(), "must start with no profile");
+
+        seed_suggested_into(&mut st, pp.clone());
+        assert!(st.profile.is_some(), "seed must load a profile: {:?}", st.profile_err);
+        assert!(st.seeded.is_some(), "seed must remember the verbatim suggested YAML");
+        assert!(st.profile_dirty, "a seeded profile is unsaved until `s`");
+        assert!(st.msg.contains("seeded"), "msg must say seeded, got: {}", st.msg);
+        // Nothing on disk yet — the seed is in memory only.
+        assert!(!pp.exists(), "seeding must NOT write to disk");
+
+        // Stamp a destination (the #5b picker path) — in memory only.
+        st.profile
+            .as_mut()
+            .unwrap()
+            .1
+            .destination
+            .candidates = vec![DestinationCandidate::Uuid { uuid: "ONBOARD-UUID".into() }];
+        assert!(!pp.exists(), "stamping must NOT write to disk");
+
+        // `s` commits.
+        save_profile(&mut st);
+        assert!(!st.profile_dirty, "save clears dirty");
+        assert!(pp.is_file(), "save must create the file (and parent dirs)");
+        let text = std::fs::read_to_string(&pp).unwrap();
+        let reloaded: profile::Profile = serde_yaml::from_str(&text).unwrap();
+        assert_eq!(
+            reloaded.destination.candidates,
+            vec![DestinationCandidate::Uuid { uuid: "ONBOARD-UUID".into() }],
+            "save must persist the stamped candidate, got:\n{text}"
+        );
+        // The suggest comments survived (targeted edit on the seeded text).
+        assert!(
+            text.contains("generated by `keel suggest`"),
+            "suggest comments must survive the save, got:\n{text}"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Seeding must never clobber an already-loaded profile — it refuses and
+    /// says so, leaving the loaded profile untouched.
+    #[test]
+    fn seed_suggested_refuses_to_clobber_loaded_profile() {
+        let dir = std::env::temp_dir().join(format!("keel-tui-onboard-clobber-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pp = dir.join("profile.yaml");
+        std::fs::write(
+            &pp,
+            "name: keepme\ndestination:\n  mount_point: /mnt/backup\nsources:\n  - path: /\n",
+        )
+        .unwrap();
+
+        let mut st = State::new(Some(pp.display().to_string()));
+        assert!(st.profile.is_some(), "profile must load");
+        let name_before = st.profile.as_ref().unwrap().1.name.clone();
+
+        seed_suggested_into(&mut st, pp.clone());
+        assert_eq!(
+            st.profile.as_ref().unwrap().1.name, name_before,
+            "seed must not replace an already-loaded profile"
+        );
+        assert!(st.seeded.is_none(), "a refused seed must not set the seeded text");
+        assert!(
+            st.msg.contains("already loaded"),
+            "msg must explain the refusal, got: {}", st.msg
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

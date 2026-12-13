@@ -706,6 +706,50 @@ fn profile_homes() -> Vec<PathBuf> {
     homes
 }
 
+/// True when [`resolve_path`] would find a profile (explicit ref,
+/// `$KEEL_PROFILE`, or the default `~/.config/keel/profile.yaml`). The TUI
+/// onboarding (#14) uses this to tell "fresh machine, no profile yet" from
+/// "profile exists but is broken" — only the former seeds automatically.
+pub fn exists(explicit: Option<&str>) -> bool {
+    resolve_path(explicit).is_ok()
+}
+
+/// True when ANY profile exists for this user — the default
+/// `~/.config/keel/profile.yaml` or any named `~/.config/keel/profiles/*.yaml`.
+/// The TUI onboarding (#14) auto-seeds only when this is false: a machine
+/// that already has profiles (even named ones the default lookup doesn't
+/// load) is not "fresh", and seeding a generic profile there would be noise
+/// next to the operator's real ones.
+pub fn has_any() -> bool {
+    if resolve_path(None).is_ok() {
+        return true;
+    }
+    for home in profile_homes() {
+        let dir = home.join(".config/keel/profiles");
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for e in entries.flatten() {
+                let n = e.file_name().to_string_lossy().into_owned();
+                if n.ends_with(".yaml") || n.ends_with(".yml") {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// The default profile path for this user: `$HOME/.config/keel/profile.yaml`
+/// (first home from [`profile_homes`]). Where a seeded onboarding profile
+/// (keel #14) saves when no profile file existed yet — and where
+/// [`resolve_path`] falls back to when nothing else is given.
+pub fn default_path() -> PathBuf {
+    profile_homes()
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".config/keel/profile.yaml")
+}
+
 /// Resolve a profile reference to a file path.
 ///
 /// Order: explicit `--profile` (file path or name) → `$KEEL_PROFILE` (same)
