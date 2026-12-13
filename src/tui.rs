@@ -2,7 +2,9 @@
 //!
 //! Keys:
 //!   1-4 / ← →   tabs          i            toggle hidden capabilities
-//!   ↑ ↓         select/scroll Enter        start run (log tab)
+//!   ↑ ↓         select/scroll Enter        start run (log tab) / pick device
+//!   d           destination device picker (stamps a candidate into the
+//!               profile — TODO #5b); s saves the profile to disk
 //!   y / n       confirm / cancel  r        reload profile
 //!   q or Esc    quit (press twice while a run is going)
 
@@ -26,10 +28,19 @@ use ratatui::{Frame, Terminal};
 use crate::detect::{self, Capability};
 use crate::engine::human;
 use crate::plan::{self, EventArc, Plan, RunEvent};
-use crate::profile;
+use crate::profile::{self, DestinationCandidate};
 use crate::progress;
 
 const TABS: [&str; 4] = [" capabilities ", " plan ", " profile ", " log "];
+
+/// Open destination device picker (TODO #5b): the candidate block devices
+/// plus the current selection/scroll.
+#[derive(Debug, Clone)]
+struct Pick {
+    devices: Vec<detect::BlockDev>,
+    sel: usize,
+    scroll: usize,
+}
 
 #[derive(Debug, Clone)]
 struct State {
@@ -58,6 +69,9 @@ struct State {
     quit_confirm: bool,
     log_scroll: usize,
     msg: String,
+    // destination picker (#5b) + unsaved-profile flag
+    picker: Option<Pick>,
+    profile_dirty: bool,
 }
 
 impl State {
@@ -84,6 +98,8 @@ impl State {
             quit_confirm: false,
             log_scroll: 0,
             msg: String::new(),
+            picker: None,
+            profile_dirty: false,
         };
         st.reload(profile_ref);
         st
@@ -91,6 +107,10 @@ impl State {
 
     /// (Re)load the profile + rebuild the plan.
     fn reload(&mut self, profile_ref: Option<String>) {
+        if self.profile_dirty {
+            self.msg = "reload discarded unsaved profile changes".into();
+        }
+        self.profile_dirty = false;
         self.profile = None;
         self.plan = None;
         self.profile_err = None;
@@ -233,6 +253,94 @@ fn spawn_run(shared: Arc<Mutex<State>>) -> Result<()> {
     Ok(())
 }
 
+/// Short human description of a destination candidate (status messages).
+fn cand_desc(c: &DestinationCandidate) -> String {
+    match c {
+        DestinationCandidate::Uuid { uuid } => format!("uuid {uuid}"),
+        DestinationCandidate::Path { path } => format!("path {}", path.display()),
+        DestinationCandidate::Device { device } => format!("device {}", device.display()),
+        DestinationCandidate::Label { label } => format!("label {label}"),
+    }
+}
+
+/// Stamp the picker selection into the loaded profile (TODO #5b): the
+/// chosen candidate REPLACES the candidate list (the picker is "this is my
+/// backup destination"), the plan is rebuilt so the plan tab + run see it,
+/// and the profile is marked dirty — `s` writes it to disk.
+fn picker_stamp(st: &mut State) {
+    let Some(pick) = st.picker.as_ref() else { return };
+    let dev = &pick.devices[pick.sel.min(pick.devices.len().saturating_sub(1))];
+    let cand = match detect::candidate_for(dev, &pick.devices) {
+        Some(c) => c,
+        None => {
+            st.msg = if dev.is_disk {
+                format!(
+                    "{}: partitioned, but no partition carries a fs UUID — \
+                     pick a partition with a filesystem, or format the disk first",
+                    dev.name
+                )
+            } else {
+                format!(
+                    "{} carries no filesystem UUID — nothing stable to stamp (pick another device)",
+                    dev.name
+                )
+            };
+            return;
+        }
+    };
+    let Some((pp, prof)) = st.profile.as_mut() else {
+        st.msg = "no profile loaded — nothing to stamp".into();
+        return;
+    };
+    prof.destination.candidates = vec![cand.clone()];
+    st.profile_dirty = true;
+    match plan::build_plan(pp, prof) {
+        Ok(p) => st.plan = Some(p),
+        Err(e) => st.plan_err = Some(format!("{e:#}")),
+    }
+    st.profile_yaml = serde_yaml::to_string(prof).unwrap_or_else(|_| "<profile>".into());
+    st.picker = None;
+    st.msg = format!("destination → {} (unsaved — press s to write {})", cand_desc(&cand), pp.display());
+}
+
+/// Write the in-memory profile back to its file (YAML; the TUI editor does
+/// not preserve comments — said out loud in the header it writes).
+fn save_profile(st: &mut State) {
+    let Some((pp, prof)) = st.profile.clone() else {
+        st.msg = "no profile loaded".into();
+        return;
+    };
+    if !st.profile_dirty {
+        st.msg = "nothing to save — profile unchanged".into();
+        return;
+    }
+    match serde_yaml::to_string(&prof) {
+        Ok(yaml) => {
+            let text = format!(
+                "# keel profile — saved from the TUI (the TUI editor does not preserve comments)\n{yaml}"
+            );
+            match std::fs::write(&pp, text) {
+                Ok(()) => {
+                    st.profile_dirty = false;
+                    st.msg = format!("profile saved → {}", pp.display());
+                }
+                Err(e) => st.msg = format!("save failed: {e}"),
+            }
+        }
+        Err(e) => st.msg = format!("save failed: {e}"),
+    }
+}
+
+/// Open the destination picker: enumerate block devices root-free.
+fn open_picker(st: &mut State) {
+    let devs = detect::block_devices();
+    if devs.is_empty() {
+        st.msg = "no block devices visible (/sys/block unreadable — container?)".into();
+        return;
+    }
+    st.picker = Some(Pick { devices: devs, sel: 0, scroll: 0 });
+}
+
 fn render(f: &mut Frame, st: &State) {
     let tabs = Tabs::new(TABS).select(st.tab).style(
         Style::default()
@@ -257,6 +365,10 @@ fn render(f: &mut Frame, st: &State) {
         _ => render_log(f, st, chunks[1]),
     }
 
+    if st.picker.is_some() {
+        render_picker(f, st, chunks[1]);
+    }
+
     let profile_s = match &st.profile {
         Some((pp, p)) => format!("{} ({})", p.name, pp.display()),
         None => "— no profile —".to_string(),
@@ -268,8 +380,9 @@ fn render(f: &mut Frame, st: &State) {
     } else {
         ""
     };
+    let dirty = if st.profile_dirty { " · UNSAVED " } else { "" };
     let status = format!(
-        " keel {}  ·  profile: {profile_s}{run_s}  ·  keys: 1-4 tabs · i info · r reload · q quit ",
+        " keel {}  ·  profile: {profile_s}{run_s}{dirty}  ·  keys: 1-4 tabs · d destination · s save · i info · r reload · q quit ",
         env!("CARGO_PKG_VERSION")
     );
     let status_line = Paragraph::new(Line::from(vec![Span::styled(
@@ -418,6 +531,10 @@ fn render_plan(f: &mut Frame, st: &State, area: ratatui::layout::Rect) {
                 "   start: switch to the [log] tab and press Enter.",
                 Style::default().fg(Color::DarkGray),
             ));
+            lines.push(Line::styled(
+                "   destination: press [d] anywhere to pick a backup device.",
+                Style::default().fg(Color::DarkGray),
+            ));
             f.render_widget(
                 Paragraph::new(lines)
                     .block(Block::default().borders(ratatui::widgets::Borders::ALL).title(title))
@@ -520,6 +637,123 @@ fn render_log(f: &mut Frame, st: &State, area: ratatui::layout::Rect) {
     );
 }
 
+/// The destination picker overlay (TODO #5b): every physical disk with its
+/// partitions indented, fs UUID/label, mount point, removable/dm flags —
+/// and a live preview of what Enter would stamp.
+fn render_picker(f: &mut Frame, st: &State, area: ratatui::layout::Rect) {
+    let Some(pick) = &st.picker else { return };
+    let w = area.width.saturating_sub(4).clamp(40, 84);
+    let h = area.height.saturating_sub(4).clamp(8, (pick.devices.len() as u16) + 7);
+    let parea = ratatui::layout::Rect {
+        x: area.x + area.width.saturating_sub(w) / 2,
+        y: area.y + area.height.saturating_sub(h) / 2,
+        width: w,
+        height: h,
+    };
+
+    let mut lines: Vec<Line> = Vec::new();
+    lines.push(Line::styled(
+        " choose destination  —  ↑↓ move · Enter stamp · Esc/q cancel ",
+        Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+    ));
+    lines.push(Line::from(Span::raw("")));
+    for (row, d) in pick.devices.iter().enumerate() {
+        let sel = row == pick.sel;
+        let dim = if sel { Color::White } else { Color::DarkGray };
+        let mut spans: Vec<Span> = Vec::new();
+        spans.push(Span::styled(
+            if sel { "▸ " } else { "   " },
+            Style::default().fg(Color::Yellow),
+        ));
+        if d.is_disk {
+            spans.push(Span::styled(
+                format!("{:<11}", d.name),
+                Style::default().fg(if sel { Color::White } else { Color::Cyan }).add_modifier(Modifier::BOLD),
+            ));
+        } else {
+            spans.push(Span::styled(
+                format!("    {name:<11}", name = d.name),
+                Style::default().fg(if sel { Color::White } else { Color::Gray }),
+            ));
+        }
+        spans.push(Span::styled(
+            format!("{:>9}  ", human(d.size)),
+            Style::default().fg(dim),
+        ));
+        if let Some(m) = &d.model {
+            spans.push(Span::styled(format!("{m}  "), Style::default().fg(dim)));
+        }
+        if let Some(u) = &d.fs_uuid {
+            spans.push(Span::styled(
+                format!("uuid {u}"),
+                Style::default().fg(if sel { Color::White } else { Color::Green }),
+            ));
+        } else if let Some(l) = &d.fs_label {
+            spans.push(Span::styled(
+                format!("label {l}"),
+                Style::default().fg(if sel { Color::White } else { Color::Green }),
+            ));
+        } else if !d.is_disk {
+            spans.push(Span::styled("no fs uuid", Style::default().fg(Color::Red)));
+        }
+        if let Some(mp) = &d.mounted_at {
+            spans.push(Span::styled(
+                format!("  mounted {mp}"),
+                Style::default().fg(if sel { Color::White } else { Color::Yellow }),
+            ));
+        }
+        if d.removable {
+            spans.push(Span::styled("  [removable]", Style::default().fg(dim)));
+        }
+        if d.dm_holder {
+            spans.push(Span::styled("  [LVM/dm on top]", Style::default().fg(dim)));
+        }
+        let mut line = Line::from(spans);
+        if sel {
+            line = line.style(Style::default().bg(Color::Blue));
+        }
+        lines.push(line);
+    }
+
+    // Live preview of what Enter would stamp for the selected device.
+    let dev = &pick.devices[pick.sel.min(pick.devices.len().saturating_sub(1))];
+    let preview = match detect::candidate_for(dev, &pick.devices) {
+        Some(c) => format!(" Enter → stamp `kind: {}` ({}) into the profile", cand_kind(&c), cand_desc(&c)),
+        None => " Enter → nothing stable to stamp here (no fs UUID)".to_string(),
+    };
+    lines.push(Line::from(Span::raw("")));
+    lines.push(Line::styled(preview, Style::default().fg(Color::Cyan)));
+
+    // Keep the selection visible inside the inner box.
+    let inner_h = (h as usize).saturating_sub(4);
+    let n = lines.len();
+    let offset = pick
+        .scroll
+        .min(n.saturating_sub(1))
+        .min(inner_h.saturating_sub(1));
+    f.render_widget(
+        Paragraph::new(lines)
+            .block(
+                Block::default()
+                    .borders(ratatui::widgets::Borders::ALL)
+                    .title(" destination picker ")
+                    .border_style(Style::default().fg(Color::Yellow)),
+            )
+            .scroll((offset as u16, 0)),
+        parea,
+    );
+}
+
+/// `kind:` name of a candidate (for the picker preview line).
+fn cand_kind(c: &DestinationCandidate) -> &'static str {
+    match c {
+        DestinationCandidate::Uuid { .. } => "uuid",
+        DestinationCandidate::Path { .. } => "path",
+        DestinationCandidate::Device { .. } => "device",
+        DestinationCandidate::Label { .. } => "label",
+    }
+}
+
 pub fn run_app(profile_ref: Option<String>) -> Result<()> {
     let shared = Arc::new(Mutex::new(State::new(profile_ref.clone())));
 
@@ -554,6 +788,41 @@ fn run_loop(
         };
 
         let mut st = shared.lock().expect("state lock");
+
+        // destination picker layer (#5b) — swallows its own keys first, so
+        // q/Esc close the picker instead of quitting.
+        if st.picker.is_some() {
+            match ev.code {
+                KeyCode::Up => {
+                    if let Some(p) = st.picker.as_mut() {
+                        if p.sel > 0 {
+                            p.sel -= 1;
+                        }
+                        if p.sel < p.scroll {
+                            p.scroll = p.sel;
+                        }
+                    }
+                }
+                KeyCode::Down => {
+                    if let Some(p) = st.picker.as_mut() {
+                        if p.sel + 1 < p.devices.len() {
+                            p.sel += 1;
+                        }
+                        // heuristic window (clamped at render), mirrors caps
+                        if p.sel >= p.scroll + 12 {
+                            p.scroll = p.sel;
+                        }
+                    }
+                }
+                KeyCode::Enter => picker_stamp(&mut st),
+                KeyCode::Char('q') | KeyCode::Char('Q') | KeyCode::Esc => {
+                    st.picker = None;
+                    st.msg = "destination picker closed".into();
+                }
+                _ => {}
+            }
+            continue;
+        }
 
         // quit handling (double-press guard while running)
         if ev.code == KeyCode::Char('q') || ev.code == KeyCode::Esc {
@@ -609,8 +878,23 @@ fn run_loop(
             }
             KeyCode::Char('r') | KeyCode::Char('R') => {
                 if !st.running {
+                    let dirty = st.profile_dirty;
                     st.reload(profile_ref.clone());
-                    st.msg = "profile reloaded".into();
+                    st.msg = if dirty {
+                        "profile reloaded — unsaved changes discarded".into()
+                    } else {
+                        "profile reloaded".into()
+                    };
+                }
+            }
+            KeyCode::Char('d') | KeyCode::Char('D') => {
+                if !st.running {
+                    open_picker(&mut st);
+                }
+            }
+            KeyCode::Char('s') | KeyCode::Char('S') => {
+                if !st.running {
+                    save_profile(&mut st);
                 }
             }
             KeyCode::Up => {
