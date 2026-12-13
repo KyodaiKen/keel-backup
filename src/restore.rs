@@ -198,6 +198,20 @@ pub enum AuxPlan {
         /// Captured subvolume name (None = top-level capture → flatten).
         subvol: Option<String>,
     },
+    /// Same filesystem as the OS root, non-btrfs (ext4/xfs directory tree):
+    /// the tree belongs inside the restored root, not on its own disk — the
+    /// whole-tree archive is unpacked into `$MROOT/<target>` after the OS
+    /// restore (`target` = source path without the leading `/`).
+    IntoRootFs {
+        name: String,
+        source: String,
+        artifact: String,
+        /// Packager of the artifact: `tar` or `squashfs`.
+        engine: String,
+        fstype: String,
+        /// Path relative to `$MROOT` (e.g. `/srv` → `srv`).
+        target: String,
+    },
     /// Separate non-btrfs filesystem (ext4/xfs) → build a fresh single-device
     /// FS on a user-selected target disk (`--fs-disk <name>=/dev/…`), stamp
     /// the captured UUID + label, then unpack the tar (or unsquashfs) artifact
@@ -350,15 +364,18 @@ pub fn plan_aux(entries: &[MSource], root_uuid: Option<&str>) -> Vec<AuxPlan> {
                     continue;
                 }
             };
-            // Same filesystem as the OS root: the tree lives inside the
-            // restored root, not on its own disk (automatic placement is
-            // step 8b — until then, give the exact manual path).
+            // Same filesystem as the OS root: the tree belongs inside the
+            // restored root, not on its own disk — unpack the whole-tree
+            // archive into $MROOT<source> after the OS restore.
             if let Some(ru) = root_uuid {
                 if fs.uuid == ru {
-                    out.push(AuxPlan::Manual {
+                    out.push(AuxPlan::IntoRootFs {
                         name: s.name.clone(),
                         source: s.source.clone(),
-                        reason: format!("same {} filesystem as the OS root — after the OS restore, unpack {} into $MROOT{}", fs.fstype, artifact, s.source),
+                        artifact,
+                        engine,
+                        fstype: fs.fstype.clone(),
+                        target: s.source.trim_start_matches('/').to_string(),
                     });
                     continue;
                 }
@@ -1284,6 +1301,35 @@ fi
                             .replace("{place}", &place),
                     );
                 }
+                AuxPlan::IntoRootFs { name, source, artifact, engine, fstype, target } => {
+                    // Whole-tree archive unpacks into the restored root's tree
+                    // at the source's path. Template + .replace (see FreshGeneric).
+                    let place = if engine == "squashfs" {
+                        format!("unsquashfs -d \"$MROOT/{target}\" \"{artifact}\" -quiet")
+                    } else {
+                        format!("zstd -dc \"{artifact}\" | tar -x -C \"$MROOT/{target}\" --numeric-owner")
+                    };
+                    let tmpl = r#"
+# --- INTO ROOT FS: {name} ({source}) — same {fstype} filesystem as the OS root ---
+if [ -f "{artifact}" ]; then
+    step "placing {name} ({source}) into $MROOT/{target}"
+    mkdir -p "$MROOT/{target}"
+    {place}
+else
+    echo "  (no {engine} archive for {name} — skipped)"
+fi
+"#;
+                    aux.push_str(
+                        &tmpl
+                            .replace("{name}", name)
+                            .replace("{source}", source)
+                            .replace("{fstype}", fstype)
+                            .replace("{engine}", engine)
+                            .replace("{artifact}", artifact)
+                            .replace("{target}", target)
+                            .replace("{place}", &place),
+                    );
+                }
                 AuxPlan::Manual { name, source, reason } => {
                     aux.push_str(&format!(
                         "echo \"  MANUAL: {name} ({src}) — {reason}\"\n",
@@ -1710,19 +1756,30 @@ mod tests {
     }
 
     #[test]
-    fn plan_aux_ext4_same_fs_as_root_is_manual() {
+    fn plan_aux_ext4_same_fs_as_root_is_into_root_fs() {
         // ext4 aux on the SAME filesystem as the OS root lives inside the
-        // restored root — not its own disk. (Automatic placement: step 8b.)
+        // restored root — unpack into $MROOT/<source path>, not its own disk.
         let mut fs = btrfs_fs(ROOT_UUID, vec![fs_member("/dev/nvme1n1p3")], None, None);
         fs.fstype = "ext4".into();
         let entries = vec![tree_src("srv", "/srv", Some(fs), None, "tar", true)];
         let plans = plan_aux(&entries, Some(ROOT_UUID));
         match &plans[0] {
-            AuxPlan::Manual { reason, .. } => {
-                assert!(reason.contains("same"), "reason should say same-fs: {reason}");
-                assert!(reason.contains("/srv"), "reason should name the source path: {reason}");
+            AuxPlan::IntoRootFs { engine, fstype, target, artifact, .. } => {
+                assert_eq!(engine, "tar");
+                assert_eq!(fstype, "ext4");
+                assert_eq!(target, "srv", "leading slash stripped");
+                assert!(!artifact.is_empty());
             }
-            other => panic!("expected Manual, got {other:?}"),
+            other => panic!("expected IntoRootFs, got {other:?}"),
+        }
+        // Nested source path keeps its structure.
+        let mut fs2 = btrfs_fs(ROOT_UUID, vec![fs_member("/dev/nvme1n1p3")], None, None);
+        fs2.fstype = "xfs".into();
+        let entries = vec![tree_src("varlib", "/var/lib/data", Some(fs2), None, "tar", true)];
+        let plans = plan_aux(&entries, Some(ROOT_UUID));
+        match &plans[0] {
+            AuxPlan::IntoRootFs { target, .. } => assert_eq!(target, "var/lib/data"),
+            other => panic!("expected IntoRootFs, got {other:?}"),
         }
     }
 
