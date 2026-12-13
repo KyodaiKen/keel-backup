@@ -6,7 +6,7 @@
 //! rebuilds the filesystems with their original labels and UUIDs, restores
 //! the captured content (btrfs stream / squashfs / tar), puts back the
 //! credentials snapshot, replays the EFI NVRAM boot entries, and does the
-//! chroot post-provisioning (dracut, grub2, SELinux relabel).
+//! chroot post-provisioning (initramfs + boot config — distro-aware; SELinux relabel).
 //!
 //! Everything the script needs is read from the day dir at *generation* time
 //! and inlined (the sfdisk layout as a heredoc, the partition table as
@@ -1554,7 +1554,7 @@ else
         wipefs -a "$d"
     done
     mkfs.btrfs -f -d {dr} -m {mr} "${{devvar}[@]}"
-    for d in "${{devvar}[@]}"; do btrfstune -U {uuid} "$d" >/dev/null 2>&1 || true; done
+    for d in "${{devvar}[@]}"; do btrfstune -f -U {uuid} "$d" || echo "  WARN: could not stamp btrfs UUID on $d — fstab UUID= may not match"; done
     mkdir -p "{mountpt}"
     mount "${{devvar}[0]}" "{mountpt}"
     if [ -f "{artifact}" ]; then
@@ -1625,14 +1625,20 @@ else
             mkfs_args=(-F -q)
             if [ -n "{label}" ]; then mkfs_args+=(-L "{label}"); fi
             mkfs.ext4 "${mkfs_args[@]}" "$d"
-            [ -n "{uuid}" ] && tune2fs -q -U "{uuid}" "$d" || true
+            # tune2fs has NO -q (that is mke2fs) — and a swallowed failure
+            # here would leave an unstamped UUID that breaks fstab.
+            if [ -n "{uuid}" ]; then
+                tune2fs -U "{uuid}" "$d" || echo "  WARN: could not stamp ext4 UUID on $d — fstab UUID= may not match"
+            fi
             ;;
         xfs)
             step "mkfs.xfs $d"
             mkfs_args=(-f -q)
             if [ -n "{label}" ]; then mkfs_args+=(-L "{label}"); fi
             mkfs.xfs "${mkfs_args[@]}" "$d"
-            [ -n "{uuid}" ] && xfs_admin -U "{uuid}" "$d" || true
+            if [ -n "{uuid}" ]; then
+                xfs_admin -U "{uuid}" "$d" || echo "  WARN: could not stamp xfs UUID on $d — fstab UUID= may not match"
+            fi
             ;;
         *)
             step "skipping $d (fstype '{fstype}' — not restorable by this script)"
@@ -1704,9 +1710,13 @@ fi
     }
 
     // --- chroot provisioning ----------------------------------------------------------------
+    // Distro-aware: the initramfs tool and the grub entry point differ per
+    // distro family (dracut / update-initramfs / mkinitcpio; update-grub vs
+    // grub2-mkconfig). Detection happens INSIDE the chroot — the restored
+    // system's own tooling decides, never the live image's.
     s.push_str(r#"
 # --- POST-PROVISIONING (chroot of the restored system) -------------------------------
-say "post-provisioning (dracut, grub2, SELinux relabel)"
+say "post-provisioning (initramfs, boot config, SELinux relabel)"
 cp -f /etc/resolv.conf "$MROOT/etc/resolv.conf" 2>/dev/null || true
 mkdir -p "$MROOT/dev" "$MROOT/proc" "$MROOT/sys" "$MROOT/run" "$MROOT/tmp"
 mount --bind /dev "$MROOT/dev"
@@ -1718,10 +1728,13 @@ mount -t sysfs sysfs "$MROOT/sys"
 mount -t tmpfs none "$MROOT/run"
 
 chroot "$MROOT" /usr/bin/sh -c '
-    # rebuild each kernel initramfs individually so progress is visible
-    # (--regenerate-all is silent per kernel)
+    # initramfs: per-kernel progress where the tool supports it
+    # (dracut and update-initramfs do; mkinitcpio rebuilds every preset in
+    # one invocation and has no per-kernel hook).
     ks=$(ls /lib/modules 2>/dev/null | sort -V)
-    if [ -n "$ks" ]; then
+    if [ -z "$ks" ]; then
+        echo "  WARN: no kernels under /lib/modules — initramfs rebuild skipped"
+    elif command -v dracut >/dev/null 2>&1; then
         n=$(printf "%s\n" "$ks" | wc -l | tr -d " ")
         i=0
         for k in $ks; do
@@ -1729,18 +1742,41 @@ chroot "$MROOT" /usr/bin/sh -c '
             echo "  initramfs: kernel $i/$n — $k"
             dracut -f "/boot/initramfs-$k.img" "$k" || echo "  WARN: dracut failed for kernel $k"
         done
+    elif command -v update-initramfs >/dev/null 2>&1; then
+        n=$(printf "%s\n" "$ks" | wc -l | tr -d " ")
+        i=0
+        for k in $ks; do
+            i=$((i + 1))
+            echo "  initramfs: kernel $i/$n — $k"
+            update-initramfs -u -k "$k" || echo "  WARN: update-initramfs failed for kernel $k"
+        done
+    elif command -v mkinitcpio >/dev/null 2>&1; then
+        echo "  initramfs: mkinitcpio -P (all presets — no per-kernel hook)"
+        mkinitcpio -P || mkinitcpio -a || echo "  WARN: mkinitcpio failed"
     else
-        echo "  WARN: no kernels under /lib/modules — initramfs rebuild skipped"
+        echo "  WARN: no initramfs tool in the restored system (dracut / update-initramfs / mkinitcpio) — skipped"
     fi
-    # modern Fedora grub2 refuses to overwrite the ESP wrapper
-    # (EFI/fedora/grub.cfg just chainloads /boot/grub2/grub.cfg) — regenerate
-    # the real config; the ESP payload itself came from the backup.
-    if [ -d /boot/grub2 ]; then
-        grub2-mkconfig -o /boot/grub2/grub.cfg || echo "WARN: grub2-mkconfig failed"
-    elif [ -d /boot/grub ]; then
-        grub2-mkconfig -o /boot/grub/grub.cfg || echo "WARN: grub2-mkconfig failed"
+    # boot config: Debian family ships update-grub; Fedora/Arch/SUSE ship
+    # grub2-mkconfig. Modern Fedora refuses to overwrite the ESP wrapper
+    # (EFI/fedora/grub.cfg just chainloads the real config) — regenerate the
+    # real config; the ESP payload itself came from the backup.
+    if command -v update-grub >/dev/null 2>&1; then
+        update-grub || echo "WARN: update-grub failed"
+    elif command -v grub2-mkconfig >/dev/null 2>&1; then
+        if [ -d /boot/grub2 ]; then
+            grub2-mkconfig -o /boot/grub2/grub.cfg || echo "WARN: grub2-mkconfig failed"
+        elif [ -d /boot/grub ]; then
+            grub2-mkconfig -o /boot/grub/grub.cfg || echo "WARN: grub2-mkconfig failed"
+        fi
+    else
+        echo "  WARN: no grub tool in the restored system (update-grub / grub2-mkconfig) — skipped"
     fi
-    touch /.autorelabel && echo "SELinux: full relabel queued for first boot (/.autorelabel)"
+    # SELinux relabel only where SELinux exists — /.autorelabel is a
+    # Fedora/RHEL mechanism and is ignored elsewhere. The marker file lets
+    # the finish message speak only when a relabel was actually queued.
+    if [ -e /etc/selinux ] || command -v setfiles >/dev/null 2>&1; then
+        touch /.autorelabel && touch /.keel-autorelabel-queued && echo "SELinux: full relabel queued for first boot (/.autorelabel)"
+    fi
 ' || echo "WARN: chroot provisioning hit an error — inspect $MROOT"
 
 if mountpoint -q "$MROOT/dev/log"; then umount "$MROOT/dev/log" 2>/dev/null || true; fi
@@ -1765,6 +1801,7 @@ if mountpoint -q "$MROOT/dev"; then umount "$MROOT/dev"; fi
             .collect();
         let default_efi_part = efi.map(|e| e.num).unwrap_or(1);
         let mut creates = String::new();
+        let mut order_paths: Vec<String> = Vec::new();
         if loaders.is_empty() {
             creates.push_str("    echo \"  (no boot entries found in the capture)\"\n");
         }
@@ -1774,33 +1811,87 @@ if mountpoint -q "$MROOT/dev"; then umount "$MROOT/dev"; fi
                 .and_then(|g| gpt_to_num.get(g))
                 .copied()
                 .unwrap_or(default_efi_part);
+            // Stale registrations of the same loader file go first — they
+            // belong to the install being replaced — then the fresh create.
+            creates.push_str(&format!("    keel_nvram_drop_loader \"{l}\"\n"));
             creates.push_str(&format!(
                 "    efibootmgr -c -d \"$DISK\" -p {part} -l \"{l}\" --file-dev-path 2>/dev/null \\\n        && echo \"  + boot entry: {l}\" || echo \"  (could not create entry for {l})\"\n",
                 part = part,
             ));
+            order_paths.push(l.clone());
         }
-        let bootorder = nv
-            .lines()
-            .find(|l| l.trim_start().starts_with("BootOrder"))
-            .map(|l| {
-                let t = l.trim();
-                let rest = t.trim_start_matches("BootOrder");
-                let rest = rest.trim_start_matches(':').trim();
-                rest.split_whitespace().collect::<Vec<_>>().join(",")
-            })
-            .unwrap_or_default();
-        let order = if bootorder.is_empty() {
+        // Boot order: re-derived from the LIVE NVRAM after creation. The
+        // captured BootOrder ids belong to the source machine's firmware and
+        // mean nothing here — replaying them would order unrelated entries.
+        let order = if order_paths.is_empty() {
             String::new()
         } else {
-            format!(
-                "    efibootmgr -o {bootorder} 2>/dev/null && echo \"  + boot order restored: {bootorder}\" || echo \"  (boot order not restored)\"\n"
-            )
+            let args: String = order_paths.iter().map(|p| format!(" \"{p}\"")).collect();
+            format!("    keel_nvram_order{args}\n")
         };
         s.push_str(
             &r#"
 # --- EFI NVRAM (best effort — firmware-dependent) ------------------------------------
 if [ -d /sys/firmware/efi ] && command -v efibootmgr >/dev/null 2>&1; then
     say "replaying the captured EFI NVRAM boot entries (best effort)"
+    # NVRAM entries are firmware variables — they survive disk wipes,
+    # reformats and reinstalls, so registrations of the install being
+    # replaced stay behind as stale boot options unless removed. Before
+    # registering a captured loader, drop any existing entry pointing at
+    # the same loader file (case-insensitive: FAT is case-insensitive and
+    # firmware display case is not consistent).
+    keel_nvram_drop_loader() {
+        local want="${1,,}" out id rest path
+        [ -n "$want" ] || return 0
+        out="$(efibootmgr -v 2>/dev/null)" || return 0
+        while read -r id rest; do
+            case "$id" in Boot[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]*) ;; *) continue ;; esac
+            case "$rest" in *"File("*) ;; *) continue ;; esac
+            path="${rest#*"File("}"
+            path="${path%%")*"}"
+            path="${path//\\//}"
+            path="${path#/}"
+            [ "${path,,}" = "$want" ] || continue
+            id="${id#Boot}"
+            id="${id%\*}"
+            echo "  - dropping stale NVRAM entry $id (loader: $1)"
+            efibootmgr -b "$id" -B 2>/dev/null || echo "  WARN: could not drop NVRAM entry $id"
+        done <<< "$out"
+    }
+    # Order the entries we just created ahead of everything else: every live
+    # entry whose loader matches a freshly created one goes first (in creation
+    # order), any pre-existing order (other OSes) follows untouched.
+    keel_nvram_order() {
+        local want ids="" id rest path cur new out x
+        [ "$#" -gt 0 ] || return 0
+        out="$(efibootmgr -v 2>/dev/null)" || return 0
+        for want in "$@"; do
+            want="${want,,}"
+            while read -r id rest; do
+                case "$id" in Boot[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]*) ;; *) continue ;; esac
+                case "$rest" in *"File("*) ;; *) continue ;; esac
+                path="${rest#*"File("}"
+                path="${path%%")*"}"
+                path="${path//\\//}"
+                path="${path#/}"
+                [ "${path,,}" = "$want" ] || continue
+                id="${id#Boot}"
+                id="${id%\*}"
+                case " $ids " in *" $id "*) ;; *) ids="${ids:+$ids }$id" ;; esac
+            done <<< "$out"
+        done
+        [ -n "$ids" ] || { echo "  (no new boot entries found to order)"; return 0; }
+        cur="$(efibootmgr 2>/dev/null | sed -n 's/^BootOrder:[[:space:]]*//p' | tr -d '[:space:]')"
+        new="${ids// /,}"
+        for x in ${cur//,/ }; do
+            case ",$new," in *",$x,"*) ;; *) new="$new,$x" ;; esac
+        done
+        if efibootmgr -o "$new" 2>/dev/null; then
+            echo "  + boot order: $new (restored entries first)"
+        else
+            echo "  WARN: could not set boot order ($new)"
+        fi
+    }
 {creates}{order}else
     echo "  (no UEFI firmware or no efibootmgr — NVRAM replay skipped; the ESP layout itself was restored)"
 fi
@@ -1818,13 +1909,17 @@ fi
 # --- FINISH ----------------------------------------------------------------------------
 partprobe "$DISK" 2>/dev/null || true
 sync
+# the marker only exists when the chroot queued an SELinux relabel
+if [ -e "$MROOT/.keel-autorelabel-queued" ]; then
+    echo "SELinux relabels on first boot (/.autorelabel) — that boot is slow, wait it out."
+fi
 umount -R "$MROOT" 2>/dev/null || true
 rm -rf "$MROOT" 2>/dev/null || true
 say 'restore complete — reboot into the restored system'
 echo
-echo "SELinux relabels on first boot (/.autorelabel) — that boot is slow, wait it out."
 echo "If it does not boot: boot the live image, re-run the restore, and check"
-echo "the ESP layout and the restored /boot/grub2/grub.cfg."
+echo "the ESP layout and the restored grub config (/boot/grub2/grub.cfg,"
+echo "or /boot/grub/grub.cfg on Debian-family systems)."
 exit 0
 "#,
     );
@@ -2707,6 +2802,423 @@ entries:
         let guard = s.find("is not a whole disk").expect("guard");
         let cleanup = s.find("/mnt/keel-top /mnt/keel-root /mnt/keel-aux").expect("stale-mount cleanup");
         assert!(cleanup < guard, "stale keel mounts cleaned before the guard");
+        // /dev/log hand-off (dracut's "No '/dev/log'" noise): bind-mounted
+        // when the live image has one, unmounted before /dev itself.
+        assert!(s.contains("[ -e /dev/log ] && mount --bind /dev/log \"$MROOT/dev/log\""));
+        let logun = s.find("if mountpoint -q \"$MROOT/dev/log\"").expect("/dev/log unmount");
+        let devun = s.find("if mountpoint -q \"$MROOT/dev\"; then").expect("/dev unmount");
+        assert!(logun < devun, "/dev/log unmounted before /dev");
+        // the chroot runs /usr/bin/sh — /bin/sh does not exist on every distro
+        assert!(s.contains("chroot \"$MROOT\" /usr/bin/sh -c '"));
+        // the SELinux finish message is gated on the relabel actually queued
+        assert!(s.contains("touch /.autorelabel && touch /.keel-autorelabel-queued"));
+        assert!(s.contains("if [ -e \"$MROOT/.keel-autorelabel-queued\" ]"));
+    }
+
+    #[test]
+    fn provisioning_is_distro_agnostic() {
+        // dracut is Fedora/RHEL/SUSE — Debian family uses update-initramfs,
+        // Arch uses mkinitcpio; the grub entry point is update-grub on the
+        // Debian family, grub2-mkconfig elsewhere. Detection happens inside
+        // the chroot (the restored system's own tooling decides), every
+        // branch keeps visible progress, and a missing tool is a loud skip.
+        let day = synth_day("distro", OS_GPT_MANIFEST);
+        let s = generate(&day).unwrap();
+        let _ = std::fs::remove_dir_all(&day);
+
+        assert!(s.contains("command -v dracut"), "dracut branch (Fedora/RHEL/SUSE)");
+        assert!(s.contains("dracut -f \"/boot/initramfs-$k.img\" \"$k\""), "per-kernel dracut");
+        assert!(s.contains("command -v update-initramfs"), "update-initramfs branch (Debian/Ubuntu)");
+        assert!(s.contains("update-initramfs -u -k \"$k\""), "per-kernel update-initramfs");
+        assert!(s.contains("command -v mkinitcpio"), "mkinitcpio branch (Arch)");
+        assert!(s.contains("mkinitcpio -P || mkinitcpio -a"), "mkinitcpio all-presets invocation (with old-version fallback)");
+        assert!(s.contains("command -v update-grub"), "update-grub branch (Debian family)");
+        assert!(s.contains("grub2-mkconfig -o /boot/grub2/grub.cfg"), "grub2-mkconfig branch (Fedora/Arch/SUSE)");
+        assert!(s.contains("no initramfs tool in the restored system"), "loud skip when no initramfs tool exists");
+        assert!(s.contains("no grub tool in the restored system"), "loud skip when no grub tool exists");
+        // SELinux relabel only where SELinux exists
+        assert!(s.contains("[ -e /etc/selinux ] || command -v setfiles"), "relabel gated on SELinux existing");
+        // the old Fedora-only hardcoding is gone
+        assert!(!s.contains("dracut --regenerate-all"), "no silent --regenerate-all");
+        assert!(!s.contains("/boot/efi/EFI/fedora/grub.cfg"), "ESP wrapper never written");
+        assert!(!s.contains("${{"), "no template brace leaks");
+    }
+
+    // --- method coverage: tar / squashfs roots + packaged aux placement ----
+    // (Kyo 2026-12-13: "tar restore for root and home and extras should be
+    // tested — other methods, too")
+
+    /// A day where `/` was captured ONLY with tar (methods: [tar], or a root
+    /// keel could not stream). The restore must mount the partition plainly
+    /// and unpack the archive into it — no btrfs receive, no subvol mounts.
+    const TAR_ROOT_MANIFEST: &str = r#"host: test
+completed_utc: 2026-01-01T00:00:00Z
+complete: true
+entries:
+- name: rootfs
+  source: /
+  category: os
+  kind: tree
+  fs:
+    fstype: btrfs
+    uuid: BBBB-2222
+    members:
+    - device: /dev/nvme0n1p3
+  methods:
+  - engine: tar
+    ok: true
+    stream_rel: os/rootfs.tar.zst
+- name: gpt
+  source: gpt
+  category: boot
+  kind: gpt
+  methods:
+  - engine: plain
+    ok: true
+    extra:
+      capture_rel: boot/gpt-test
+"#;
+
+    #[test]
+    fn tar_root_restores_by_unpacking_into_the_fresh_mount() {
+        let day = synth_day("tar-root", TAR_ROOT_MANIFEST);
+        let s = generate(&day).unwrap();
+        let _ = std::fs::remove_dir_all(&day);
+
+        assert!(s.contains("# --- MOUNT + RESTORE OS (tar)"), "tar root section header");
+        // plain mount — no subvolid=5 / subvol= btrfs options for a tar root
+        assert!(s.contains("mount \"${DISK}p3\" \"$MROOT\""));
+        assert!(!s.contains("subvolid=5"), "tar root must not use btrfs subvolume mounts");
+        // pv-wrapped zstd|tar unpack into $MROOT, numeric owner preserved
+        assert!(
+            s.contains("keel_pv \"os/rootfs.tar.zst\" | zstd -dc | tar -x -C \"$MROOT\" --numeric-owner"),
+            "tar root unpack pipeline; got:\n{s}"
+        );
+        assert!(!s.contains("btrfs receive"), "no btrfs receive for a tar root");
+        assert!(!s.contains("${{"), "no template brace leaks");
+    }
+
+    #[test]
+    fn os_engine_priority_prefers_btrfs_send_over_packaged() {
+        // Same day with BOTH a btrfs stream and a tar archive for `/`:
+        // btrfs-send wins (exact fs semantics), tar stays the fallback.
+        let m = TAR_ROOT_MANIFEST.replace(
+            "  - engine: tar\n    ok: true\n    stream_rel: os/rootfs.tar.zst\n",
+            "  - engine: tar\n    ok: true\n    stream_rel: os/rootfs.tar.zst\n  - engine: btrfs-send\n    ok: true\n    stream_rel: os/rootfs-send.zst\n",
+        );
+        let day = synth_day("tar-prio", &m);
+        let s = generate(&day).unwrap();
+        let _ = std::fs::remove_dir_all(&day);
+        assert!(s.contains("btrfs receive"), "btrfs-send wins the priority");
+        assert!(!s.contains("os/rootfs.tar.zst"), "the tar fallback must not also be placed");
+        assert!(!s.contains("tar -x -C \"$MROOT\""), "no tar unpack when btrfs-send exists");
+    }
+
+    #[test]
+    fn squashfs_root_restores_with_unsquashfs() {
+        let m = TAR_ROOT_MANIFEST
+            .replace("engine: tar", "engine: squashfs")
+            .replace("os/rootfs.tar.zst", "os/rootfs.squashfs");
+        let day = synth_day("sqsh-root", &m);
+        let s = generate(&day).unwrap();
+        let _ = std::fs::remove_dir_all(&day);
+        assert!(s.contains("# --- MOUNT + RESTORE OS (squashfs)"));
+        assert!(
+            s.contains("unsquashfs -d \"$MROOT\" \"os/rootfs.squashfs\""),
+            "squashfs root unpack; got:\n{s}"
+        );
+        assert!(!s.contains("zstd -dc"), "squashfs needs no zstd pipeline");
+        assert!(!s.contains("subvolid=5"), "squashfs root needs no subvolume mounts");
+    }
+
+    /// Packaged-only day (TODO #19): root as tar, same-fs `home` as tar and
+    /// `srv` as squashfs — no btrfs streams anywhere. Every source must still
+    /// land fully automatically.
+    const PACKAGED_HOME_MANIFEST: &str = r#"host: test
+completed_utc: 2026-01-01T00:00:00Z
+complete: true
+entries:
+- name: rootfs
+  source: /
+  category: os
+  kind: tree
+  subvol: root
+  fs:
+    fstype: btrfs
+    uuid: BBBB-2222
+    members:
+    - device: /dev/nvme0n1p3
+  methods:
+  - engine: tar
+    ok: true
+    stream_rel: os/rootfs.tar.zst
+- name: home
+  source: /home
+  category: home
+  kind: tree
+  subvol: home
+  fs:
+    fstype: btrfs
+    uuid: BBBB-2222
+    members:
+    - device: /dev/nvme0n1p3
+  methods:
+  - engine: tar
+    ok: true
+    stream_rel: home/home.tar.zst
+- name: srv
+  source: /srv
+  category: extra
+  kind: tree
+  subvol: srv
+  fs:
+    fstype: btrfs
+    uuid: BBBB-2222
+    members:
+    - device: /dev/nvme0n1p3
+  methods:
+  - engine: squashfs
+    ok: true
+    stream_rel: extra/srv.squashfs
+- name: gpt
+  source: gpt
+  category: boot
+  kind: gpt
+  methods:
+  - engine: plain
+    ok: true
+    extra:
+      capture_rel: boot/gpt-test
+"#;
+
+    #[test]
+    fn packaged_home_and_extras_place_without_btrfs_streams() {
+        let day = synth_day("pkg-home", PACKAGED_HOME_MANIFEST);
+        let s = generate(&day).unwrap();
+        let _ = std::fs::remove_dir_all(&day);
+
+        // home: tar-only same-fs subvolume → create the subvolume on the OS
+        // disk and unpack the archive into it (pv-wrapped).
+        assert!(
+            s.contains("btrfs subvolume create \"$AUXMNT/home\""),
+            "packaged home must get its subvolume created; got:\n{s}"
+        );
+        assert!(
+            s.contains("keel_pv \"home/home.tar.zst\" | zstd -dc | tar -x -C \"$AUXMNT/home\" --numeric-owner"),
+            "home tar unpacks into the new subvolume"
+        );
+        // srv: squashfs-only same-fs subvolume → unsquashfs into it
+        assert!(s.contains("btrfs subvolume create \"$AUXMNT/srv\""));
+        assert!(s.contains("unsquashfs -d \"$AUXMNT/srv\" \"extra/srv.squashfs\""));
+        // both need the fs-top mount to create subvolumes
+        assert!(s.contains("mount -o subvolid=5 \"${DISK}p3\" \"$AUXMNT\""));
+        // the OS root itself is still a tar unpack into a plain mount
+        assert!(
+            s.contains("keel_pv \"os/rootfs.tar.zst\" | zstd -dc | tar -x -C \"$MROOT\" --numeric-owner"),
+            "tar root unpack alongside packaged aux"
+        );
+        assert!(!s.contains("${{"), "no template brace leaks");
+    }
+
+    /// Separate-device trees captured with tar only: an ext4 tree (fresh
+    /// single-device target) and a btrfs tree (fresh target, named subvolume).
+    /// Identities must be stamped with valid flags; archives unpacked.
+    const SEPARATE_FS_MANIFEST: &str = r#"host: test
+completed_utc: 2026-01-01T00:00:00Z
+complete: true
+entries:
+- name: rootfs
+  source: /
+  category: os
+  kind: tree
+  subvol: root
+  fs:
+    fstype: btrfs
+    uuid: BBBB-2222
+    members:
+    - device: /dev/nvme0n1p3
+  methods:
+  - engine: btrfs-send
+    ok: true
+    stream_rel: os/rootfs.zst
+- name: oldroot
+  source: /mnt/old-root
+  category: extra
+  kind: tree
+  fs:
+    fstype: ext4
+    uuid: d00d0000-1111-2222-3333-444444444444
+    label: oldroot
+    members:
+    - device: /dev/sda2
+  methods:
+  - engine: tar
+    ok: true
+    stream_rel: extra/oldroot.tar.zst
+- name: mntdata
+  source: /mnt/data
+  category: extra
+  kind: tree
+  subvol: data
+  fs:
+    fstype: btrfs
+    uuid: 4e9169ee-0de2-4cb8-bab9-a1b109ea26cc
+    members:
+    - device: /dev/nvme1n1p4
+  methods:
+  - engine: tar
+    ok: true
+    stream_rel: extra/mnt_data.tar.zst
+- name: gpt
+  source: gpt
+  category: boot
+  kind: gpt
+  methods:
+  - engine: plain
+    ok: true
+    extra:
+      capture_rel: boot/gpt-test
+"#;
+
+    #[test]
+    fn separate_fs_trees_restore_via_tar_with_stamped_identities() {
+        let day = synth_day("sep-fs", SEPARATE_FS_MANIFEST);
+        let s = generate(&day).unwrap();
+        let _ = std::fs::remove_dir_all(&day);
+
+        // ext4 tree on its own disk → FreshGeneric: mkfs.ext4, stamp UUID,
+        // unpack the whole-tree tar straight into the mount.
+        assert!(s.contains("mkfs.ext4"), "ext4 aux target gets mkfs.ext4");
+        assert!(
+            s.contains("tune2fs -U \"d00d0000-1111-2222-3333-444444444444\""),
+            "ext4 UUID stamped from the manifest"
+        );
+        assert!(!s.contains("tune2fs -q"), "tune2fs has no -q flag (that is mke2fs)");
+        assert!(
+            s.contains("keel_pv \"extra/oldroot.tar.zst\" | zstd -dc | tar -x -C \"/mnt/keel-oldroot\" --numeric-owner"),
+            "ext4 tree unpacks straight into its fresh mount"
+        );
+        // btrfs tree on its own disk, tar-only → FreshFs packaged: mkfs.btrfs,
+        // stamp UUID (btrfstune needs -f or it prompts), create the subvol,
+        // unpack the archive into it.
+        assert!(s.contains("mkfs.btrfs -f -d single -m single"));
+        assert!(
+            s.contains("btrfstune -f -U 4e9169ee-0de2-4cb8-bab9-a1b109ea26cc"),
+            "btrfs UUID stamp must carry -f (btrfstune prompts without it)"
+        );
+        assert!(s.contains("btrfs subvolume create \"/mnt/keel-mntdata/data\""));
+        assert!(
+            s.contains("keel_pv \"extra/mnt_data.tar.zst\" | zstd -dc | tar -x -C \"/mnt/keel-mntdata/data\" --numeric-owner"),
+            "btrfs tree tar unpacks into the created subvolume"
+        );
+        // --fs-disk plumbing for both fresh targets
+        assert!(s.contains("${FS_DISKS[oldroot]:-}"));
+        assert!(s.contains("${FS_DISKS[mntdata]:-}"));
+        // per-source device arrays (the name case is preserved: <name>_DEV)
+        assert!(s.contains("oldroot_DEV") && s.contains("mntdata_DEV"));
+        assert!(!s.contains("${{"), "no template brace leaks");
+    }
+
+    // --- NVRAM: stale registrations + boot order ------------------------------
+
+    /// Day dir with an efi/NVRAM capture added to the OS_GPT shape. The
+    /// loaders' GPT uuid AAAA-1111 maps to partition 1 (the ESP).
+    fn synth_day_nvram(tag: &str) -> std::path::PathBuf {
+        let mut day = synth_day(tag, OS_GPT_MANIFEST);
+        let manifest = OS_GPT_MANIFEST.replace(
+            "- name: gpt\n",
+            "- name: efi\n  source: efi\n  category: os\n  kind: efi\n  methods:\n  - engine: efi-nvram\n    ok: true\n    extra:\n      capture_rel: boot/efi-nvram\n- name: gpt\n",
+        );
+        std::fs::write(day.join("manifest.yaml"), manifest).unwrap();
+        std::fs::create_dir_all(day.join("boot/efi-nvram")).unwrap();
+        std::fs::write(
+            day.join("boot/efi-nvram/nvram.txt"),
+            "BootOrder: 0001,0000,0002\n\
+             Boot0001* fedora\tHD(1,GPT,AAAA-1111,0x1000,0x90000)/File(\\EFI\\fedora\\shimx64.efi)\n\
+             Boot0002* UEFI OS\tHD(1,GPT,AAAA-1111,0x800,0x100000)/File(\\EFI\\BOOT\\BOOTX64.EFI)\n",
+        )
+        .unwrap();
+        day
+    }
+
+    #[test]
+    fn nvram_replay_dedups_stale_entries_and_reorders_fresh_ones() {
+        // NVRAM entries are firmware variables: they survive disk wipes and
+        // reinstalls, so registrations of the replaced install would linger
+        // as stale boot options. The replay must (a) drop existing entries
+        // pointing at the same loader file before creating fresh ones, and
+        // (b) NOT replay the captured BootOrder ids — they belong to the
+        // source machine's firmware. The order is re-derived from the live
+        // NVRAM: fresh entries first, pre-existing order kept after them.
+        let day = synth_day_nvram("nvram");
+        let s = generate(&day).unwrap();
+        let _ = std::fs::remove_dir_all(&day);
+
+        // helpers emitted
+        assert!(s.contains("keel_nvram_drop_loader() {"));
+        assert!(s.contains("keel_nvram_order() {"));
+        // each captured loader: stale registration dropped BEFORE re-creating
+        let drop1 = s
+            .find("keel_nvram_drop_loader \"EFI/fedora/shimx64.efi\"")
+            .expect("drop fedora loader");
+        let create1 = s
+            .find("efibootmgr -c -d \"$DISK\" -p 1 -l \"EFI/fedora/shimx64.efi\" --file-dev-path")
+            .expect("create fedora entry");
+        assert!(drop1 < create1, "stale registration dropped before re-creating");
+        assert!(s.contains("keel_nvram_drop_loader \"EFI/BOOT/BOOTX64.EFI\""));
+        // the GPT partition uuid AAAA-1111 maps to partition 1
+        assert!(s.contains("-p 1 -l \"EFI/BOOT/BOOTX64.EFI\""));
+        // boot order re-derived from the live NVRAM — captured ids NOT replayed
+        assert!(
+            s.contains("keel_nvram_order \"EFI/fedora/shimx64.efi\" \"EFI/BOOT/BOOTX64.EFI\""),
+            "order call carries the fresh loader paths; got:\n{s}"
+        );
+        assert!(!s.contains("efibootmgr -o 0001"), "captured BootOrder ids must not be replayed");
+        // the order helper keeps pre-existing entries after the new ones
+        assert!(s.contains("case \",$new,\" in *\",$x,\"*)"), "existing boot order preserved");
+        assert!(!s.contains("${{"), "no template brace leaks");
+    }
+
+    // --- template syntax safety net -------------------------------------------
+
+    #[test]
+    fn generated_scripts_pass_bash_syntax_check() {
+        // bash -n catches the syntax-error class the brace-leak test cannot
+        // (unmatched quotes/parens/heredocs across every template). Skipped
+        // when bash is absent from the test environment.
+        let days = vec![
+            synth_day("syn-os", OS_GPT_MANIFEST),
+            synth_day("syn-nested", NESTED_MANIFEST),
+            synth_day("syn-fsident", FS_IDENT_MANIFEST),
+            synth_day("syn-tarroot", TAR_ROOT_MANIFEST),
+            synth_day("syn-packhome", PACKAGED_HOME_MANIFEST),
+            synth_day("syn-sepfs", SEPARATE_FS_MANIFEST),
+            synth_day_nvram("syn-nvram"),
+        ];
+        let tmp = std::env::temp_dir().join(format!("keel-bashn-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mut checked = 0;
+        for (i, day) in days.iter().enumerate() {
+            let script = generate(day).unwrap();
+            let path = tmp.join(format!("RESTORE-{i}.sh"));
+            std::fs::write(&path, &script).unwrap();
+            match std::process::Command::new("bash").arg("-n").arg(&path).output() {
+                Ok(o) if o.status.success() => checked += 1,
+                Ok(o) => panic!(
+                    "bash -n failed for fixture {i}:\n{}",
+                    String::from_utf8_lossy(&o.stderr)
+                ),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                Err(e) => panic!("running bash -n: {e}"),
+            }
+        }
+        for day in &days {
+            let _ = std::fs::remove_dir_all(day);
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+        if checked == 0 {
+            eprintln!("note: bash not available — syntax check skipped");
+        }
     }
 
     #[test]
