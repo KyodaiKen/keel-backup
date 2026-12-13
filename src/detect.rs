@@ -543,7 +543,9 @@ pub fn subvol_of(path: &Path) -> Option<String> {
 /// `subvol=/` (top-level) and absent → `None`; `/root` → `Some("root")`.
 /// The OPTIONS column is comma-separated (findmnt joins options with commas).
 fn parse_subvol_option(options: &str) -> Option<String> {
-    for tok in options.split([',', ' ']) {
+    // Split on newlines too: raw `findmnt` stdout carries a trailing '\n',
+    // and long OPTIONS lists wrap across lines.
+    for tok in options.split([',', ' ', '\n']) {
         if let Some(v) = tok.strip_prefix("subvol=") {
             let v = v.trim_start_matches('/');
             if v.is_empty() {
@@ -1225,6 +1227,12 @@ mod tests {
             Some("var/lib/machines".to_string())
         );
         assert_eq!(parse_subvol_option(""), None);
+        // regression: trailing newline from raw findmnt stdout must not leak
+        // into the value (live-host subvol_live_feline_layout caught this)
+        assert_eq!(
+            parse_subvol_option("rw,relatime,subvolid=257,subvol=/root\n"),
+            Some("root".to_string())
+        );
     }
 
     #[test]
