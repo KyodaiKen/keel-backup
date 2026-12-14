@@ -97,6 +97,11 @@ struct State {
     // (comments intact); targeted node replacement takes over once the file
     // exists. None whenever a real profile was loaded from disk.
     seeded: Option<String>,
+    // The profile this session works on: a path, or a name under profiles/
+    // (None = default lookup). Owned by State so reload, save and the
+    // elevated run all key off the SAME profile — switching (#18) is just
+    // "set active_ref + reload".
+    active_ref: Option<String>,
     // #11 root elevation: is_root cached at startup; pending_elevated is set
     // by run_app after `sudo -v` succeeds — run_loop then auto-starts the
     // elevated run (no second confirmation).
@@ -137,15 +142,16 @@ impl State {
             profile_dirty: false,
             sources_touched: false,
             seeded: None,
+            active_ref: profile_ref,
             is_root: detect::euid() == 0,
             pending_elevated: false,
         };
-        st.reload(profile_ref);
+        st.reload();
         st
     }
 
-    /// (Re)load the profile + rebuild the plan.
-    fn reload(&mut self, profile_ref: Option<String>) {
+    /// (Re)load the profile + rebuild the plan (from `self.active_ref`).
+    fn reload(&mut self) {
         if self.profile_dirty {
             self.msg = "reload discarded unsaved profile changes".into();
         }
@@ -157,7 +163,8 @@ impl State {
         self.plan_err = None;
         self.profile_yaml = String::new();
         self.seeded = None;
-        match profile::load(profile_ref.as_deref()) {
+        let ref_owned = self.active_ref.clone();
+        match profile::load(ref_owned.as_deref()) {
             Ok((pp, prof)) => {
                 self.profile_yaml =
                     serde_yaml::to_string(&prof).unwrap_or_else(|_| "<profile>".into());
@@ -387,12 +394,18 @@ fn parse_run_event(line: &str) -> Result<RunEvent> {
 /// Called from run_loop right after `sudo -v` succeeded (run_app re-entered
 /// the loop with `pending_elevated`). The child re-reads the profile from
 /// disk, so callers must have guarded against unsaved edits.
-fn spawn_elevated_run(shared: Arc<Mutex<State>>, profile_ref: Option<String>) -> Result<()> {
+fn spawn_elevated_run(shared: Arc<Mutex<State>>) -> Result<()> {
     let exe = std::env::current_exe().context("locating own binary")?;
     let mut cmd = Command::new("sudo");
     cmd.arg("--").arg(&exe);
-    if let Some(p) = &profile_ref {
-        cmd.args(["--profile", p]);
+    // The elevated child re-reads the profile from disk, so it must be told
+    // WHICH profile — the active one (possibly a named profile the user
+    // switched to), not whatever the default lookup happens to find.
+    {
+        let st = shared.lock().expect("state lock");
+        if let Some(p) = &st.active_ref {
+            cmd.args(["--profile", p]);
+        }
     }
     cmd.args(["run", "--json-events"]);
     // Auth already happened via `sudo -v`; never prompt mid-run (a prompt
@@ -1361,7 +1374,7 @@ pub fn run_app(profile_ref: Option<String>) -> Result<()> {
         let backend = CrosstermBackend::new(stdout);
         let mut term = Terminal::new(backend)?;
 
-        let result = run_loop(&mut term, &shared, profile_ref.clone());
+        let result = run_loop(&mut term, &shared);
 
         let _ = term.show_cursor();
         execute!(term.backend_mut(), LeaveAlternateScreen)?;
@@ -1388,7 +1401,6 @@ pub fn run_app(profile_ref: Option<String>) -> Result<()> {
 fn run_loop(
     term: &mut Terminal<CrosstermBackend<Stdout>>,
     shared: &Arc<Mutex<State>>,
-    profile_ref: Option<String>,
 ) -> Result<LoopAction> {
     loop {
         // #11: `sudo -v` succeeded and run_app re-entered the loop — start
@@ -1400,8 +1412,7 @@ fn run_loop(
             w
         };
         if want_elevated {
-            let pr = profile_ref.clone();
-            if let Err(e) = spawn_elevated_run(shared.clone(), pr) {
+            if let Err(e) = spawn_elevated_run(shared.clone()) {
                 let r: anyhow::Result<()> = Err(e);
                 let mut st = shared.lock().expect("state lock");
                 finish_run(&mut st, &r);
@@ -1541,7 +1552,7 @@ fn run_loop(
             KeyCode::Char('r') | KeyCode::Char('R') => {
                 if !st.running {
                     let dirty = st.profile_dirty;
-                    st.reload(profile_ref.clone());
+                    st.reload();
                     st.msg = if dirty {
                         "profile reloaded — unsaved changes discarded".into()
                     } else {
