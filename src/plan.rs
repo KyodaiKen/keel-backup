@@ -631,6 +631,25 @@ fn spec_kind(spec: &crate::profile::SourceSpec) -> &'static str {
     }
 }
 
+/// Cumulative bytes moved by ONE source's streams — the run-total bar's
+/// numerator (keel #9). Only successful streams advance it.
+#[derive(Default)]
+struct SourceProgress {
+    raw: u64,
+    written: u64,
+}
+
+/// Run-level mutable state shared by every source: failure bookkeeping
+/// plus the one-shot borg bootstrap/passphrase state (pruning runs once
+/// after the last source).
+#[derive(Default)]
+struct RunState {
+    any_fail: bool,
+    any_borg_ok: bool,
+    borg_pass: String,
+    borg_bootstrapped: bool,
+}
+
 pub fn run(plan: &Plan, profile: &Profile, ev: &EventArc, dry_run: bool) -> Result<()> {
     if euid() != 0 {
         bail!(
@@ -739,10 +758,7 @@ pub fn run(plan: &Plan, profile: &Profile, ev: &EventArc, dry_run: bool) -> Resu
 
     // ---- sources --------------------------------------------------------
     let mut manifest = crate::manifest::RunManifest::new(plan, profile);
-    let mut any_fail = false;
-    let mut any_borg_ok = false;
-    let mut borg_pass = String::new();
-    let mut borg_bootstrapped = false;
+    let mut state = RunState::default();
 
     for it in &plan.items {
         let mut m_entries: Vec<crate::manifest::MethodEntry> = Vec::new();
@@ -767,308 +783,7 @@ pub fn run(plan: &Plan, profile: &Profile, ev: &EventArc, dry_run: bool) -> Resu
         };
 
         // ---- phase 1: capture (once, shared by all methods) -----------------
-        // Tree source: the CoW snapshot of the subvolume is the capture; all
-        // methods read from it (btrfs-send requires it).
-        // Non-tree source: the capture engine runs once, writing its output
-        // into a per-source capture dir inside the day dir. Each method then
-        // packages that dir (tar / borg / squashfs / btrfs-send).
-        let cap_res: Result<(Capture, &'static str), (&'static str, String)> = match &it.spec {
-            SourceSpec::Tree { .. } => {
-                let snap_res = it.tree.as_ref().map(|t| engine::snapshot(t));
-                let snap_opt = match &snap_res {
-                    Some(Ok(s)) => Some(s.clone()),
-                    _ => None,
-                };
-                if let Some(s) = &snap_opt {
-                    guard.add(s.clone());
-                }
-                let cap = Capture::Tree {
-                    read_from: snap_opt
-                        .clone()
-                        .unwrap_or_else(|| it.tree.clone().unwrap_or_default()),
-                    snap: snap_opt,
-                    snap_err: snap_res.as_ref().and_then(|r| r.as_ref().err()).map(|e| e.to_string()),
-                };
-                Ok((cap, "tree"))
-            }
-            SourceSpec::PgDump { database, user, host, port, run_as, .. } => {
-                let dir = day.join(&it.category).join(&it.name);
-                match prep_capture_dir(&dir, run_as.as_deref()) {
-                    Err(e) => Err(("pg-dump", e)),
-                    Ok(()) => {
-                        let fname = format!("{}.dump", it.name);
-                        let out = dir.join(&fname);
-                        emit(
-                            ev,
-                            &RunEvent::SourceStart {
-                                idx: it.idx,
-                                label: it.source.clone(),
-                                engine: "pg-dump".into(),
-                                out_rel: format!("{}/{}", it.category, fname),
-                            },
-                        );
-                        let res = engine::pg_dump(&engine::PgDumpConfig {
-                            database,
-                            user: user.as_deref(),
-                            host: host.as_deref(),
-                            port: *port,
-                            run_as: run_as.as_deref(),
-                            out: &out,
-                        });
-                        match res {
-                            Ok(size) => {
-                                emit(
-                                    ev,
-                                    &RunEvent::SourceOk {
-                                        idx: it.idx,
-                                        engine: "pg-dump".into(),
-                                        note: format!(
-                                            "dumped database {database} ({})",
-                                            engine::human(size)
-                                        ),
-                                    },
-                                );
-                                let mut extra = std::collections::BTreeMap::new();
-                                extra.insert("database".into(), database.clone());
-                                if let Some(u) = user {
-                                    extra.insert("run_as".into(), u.clone());
-                                }
-                                Ok((Capture::Dir { dir, extra }, "pg-dump"))
-                            }
-                            Err(e) => Err(("pg-dump", format!("{e:#}"))),
-                        }
-                    }
-                }
-            }
-            SourceSpec::PodmanSave { images, commit, run_as, .. } => {
-                let dir = day.join(&it.category).join(&it.name);
-                match prep_capture_dir(&dir, run_as.as_deref()) {
-                    Err(e) => Err(("podman-save", e)),
-                    Ok(()) => {
-                        let fname = format!("{}.tar", it.name);
-                        let out = dir.join(&fname);
-                        emit(
-                            ev,
-                            &RunEvent::SourceStart {
-                                idx: it.idx,
-                                label: it.source.clone(),
-                                engine: "podman-save".into(),
-                                out_rel: format!("{}/{}", it.category, fname),
-                            },
-                        );
-                        let commit_c = commit.as_ref().map(|c| engine::PodmanCommitSpec {
-                            container: c.container.clone(),
-                            tag: c.tag.clone(),
-                        });
-                        let res = engine::podman_save(&engine::PodmanSaveConfig {
-                            images,
-                            commit: commit_c.as_ref(),
-                            run_as: run_as.as_deref(),
-                            out: &out,
-                        });
-                        match res {
-                            Ok(size) => {
-                                emit(
-                                    ev,
-                                    &RunEvent::SourceOk {
-                                        idx: it.idx,
-                                        engine: "podman-save".into(),
-                                        note: format!(
-                                            "saved image(s) {} ({})",
-                                            images.join(", "),
-                                            engine::human(size)
-                                        ),
-                                    },
-                                );
-                                let mut extra = std::collections::BTreeMap::new();
-                                extra.insert("images".into(), images.join(", "));
-                                if let Some(c) = commit {
-                                    extra.insert(
-                                        "commit".into(),
-                                        format!("{} → {}", c.container, c.tag),
-                                    );
-                                }
-                                if let Some(u) = run_as {
-                                    extra.insert("run_as".into(), u.clone());
-                                }
-                                Ok((Capture::Dir { dir, extra }, "podman-save"))
-                            }
-                            Err(e) => Err(("podman-save", format!("{e:#}"))),
-                        }
-                    }
-                }
-            }
-            SourceSpec::SystemdState { .. } => {
-                let dir = day.join(&it.category).join(&it.name);
-                match prep_capture_dir(&dir, None) {
-                    Err(e) => Err(("systemd-state", e)),
-                    Ok(()) => {
-                        let fname = format!("{}.yaml", it.name);
-                        let out = dir.join(&fname);
-                        emit(
-                            ev,
-                            &RunEvent::SourceStart {
-                                idx: it.idx,
-                                label: it.source.clone(),
-                                engine: "systemd-state".into(),
-                                out_rel: format!("{}/{}", it.category, fname),
-                            },
-                        );
-                        let res = engine::systemd_state(&out);
-                        match res {
-                            Ok(size) => {
-                                emit(
-                                    ev,
-                                    &RunEvent::SourceOk {
-                                        idx: it.idx,
-                                        engine: "systemd-state".into(),
-                                        note: format!(
-                                            "systemd unit states captured ({})",
-                                            engine::human(size)
-                                        ),
-                                    },
-                                );
-                                Ok((
-                                    Capture::Dir {
-                                        dir,
-                                        extra: Default::default(),
-                                    },
-                                    "systemd-state",
-                                ))
-                            }
-                            Err(e) => Err(("systemd-state", format!("{e:#}"))),
-                        }
-                    }
-                }
-            }
-            SourceSpec::Gpt { device, .. } => {
-                let dir = day.join(&it.category).join(&it.name);
-                match prep_capture_dir(&dir, None) {
-                    Err(e) => Err(("gpt", e)),
-                    Ok(()) => match resolve_gpt_disk(it.idx, device.as_deref()) {
-                        Err(e) => Err(("gpt", format!("resolving GPT disk: {e:#}"))),
-                        Ok(disk) => {
-                            let out = dir.join("gpt.txt");
-                            let info_out = dir.join("gpt.info.yaml");
-                            emit(
-                                ev,
-                                &RunEvent::SourceStart {
-                                    idx: it.idx,
-                                    label: it.source.clone(),
-                                    engine: "gpt".into(),
-                                    out_rel: format!("{}/gpt.txt", it.category),
-                                },
-                            );
-                            let disk_c = disk.clone();
-                            let res = engine::gpt(&disk_c, &out, &info_out);
-                            match res {
-                                Ok(size) => {
-                                    emit(
-                                        ev,
-                                        &RunEvent::SourceOk {
-                                            idx: it.idx,
-                                            engine: "gpt".into(),
-                                            note: format!(
-                                                "GPT layout of /dev/{disk} + partition info ({})",
-                                                engine::human(size)
-                                            ),
-                                        },
-                                    );
-                                    let mut extra = std::collections::BTreeMap::new();
-                                    extra.insert("device".into(), format!("/dev/{disk}"));
-                                    Ok((Capture::Dir { dir, extra }, "gpt"))
-                                }
-                                Err(e) => Err(("gpt", format!("{e:#}"))),
-                            }
-                        }
-                    },
-                }
-            }
-            SourceSpec::Efi { .. } => {
-                let dir = day.join(&it.category).join(&it.name);
-                match prep_capture_dir(&dir, None) {
-                    Err(e) => Err(("efi-nvram", e)),
-                    Ok(()) => {
-                        let out = dir.join("nvram.txt");
-                        emit(
-                            ev,
-                            &RunEvent::SourceStart {
-                                idx: it.idx,
-                                label: it.source.clone(),
-                                engine: "efi-nvram".into(),
-                                out_rel: format!("{}/nvram.txt", it.category),
-                            },
-                        );
-                        let res = engine::efi_nvram(&out);
-                        match res {
-                            Ok(size) => {
-                                emit(
-                                    ev,
-                                    &RunEvent::SourceOk {
-                                        idx: it.idx,
-                                        engine: "efi-nvram".into(),
-                                        note: format!(
-                                            "NVRAM boot variables ({})",
-                                            engine::human(size)
-                                        ),
-                                    },
-                                );
-                                Ok((
-                                    Capture::Dir {
-                                        dir,
-                                        extra: Default::default(),
-                                    },
-                                    "efi-nvram",
-                                ))
-                            }
-                            Err(e) => Err(("efi-nvram", format!("{e:#}"))),
-                        }
-                    }
-                }
-            }
-            SourceSpec::Creds { include, .. } => {
-                let dir = day.join(&it.category).join(&it.name);
-                match prep_capture_dir(&dir, None) {
-                    Err(e) => Err(("creds", e)),
-                    Ok(()) => {
-                        emit(
-                            ev,
-                            &RunEvent::SourceStart {
-                                idx: it.idx,
-                                label: it.source.clone(),
-                                engine: "creds".into(),
-                                out_rel: format!("{}/{}", it.category, it.name),
-                            },
-                        );
-                        let res = engine::creds(include, &dir);
-                        match res {
-                            Ok((size, present, missing)) => {
-                                emit(
-                                    ev,
-                                    &RunEvent::SourceOk {
-                                        idx: it.idx,
-                                        engine: "creds".into(),
-                                        note: format!(
-                                            "credentials snapshot ({} files, {} missing) ({})",
-                                            present.len(),
-                                            missing.len(),
-                                            engine::human(size)
-                                        ),
-                                    },
-                                );
-                                let mut extra = std::collections::BTreeMap::new();
-                                extra.insert("present".into(), present.join(", "));
-                                if !missing.is_empty() {
-                                    extra.insert("missing".into(), missing.join(", "));
-                                }
-                                Ok((Capture::Dir { dir, extra }, "creds"))
-                            }
-                            Err(e) => Err(("creds", format!("{e:#}"))),
-                        }
-                    }
-                }
-            }
-        };
+        let cap_res = capture_source(it, &day, ev, &mut guard);
 
         let (capture, _cap_engine) = match cap_res {
             Ok(c) => c,
@@ -1089,7 +804,7 @@ pub fn run(plan: &Plan, profile: &Profile, ev: &EventArc, dry_run: bool) -> Resu
                         extra: Default::default(),
                     });
                 }
-                any_fail = true;
+                state.any_fail = true;
                 emit(
                     ev,
                     &RunEvent::SourceFail {
@@ -1131,703 +846,29 @@ pub fn run(plan: &Plan, profile: &Profile, ev: &EventArc, dry_run: bool) -> Resu
         };
 
         // ---- preflight (keel #9): nested send targets + the finite total ----
-        // Both computed ONCE per source, before any stream starts: the
-        // per-source bar AND the run-total bar weight this source by the
-        // bytes its engines will actually move. The Btrfs arm below reuses
-        // the same target plan (one discovery, one selection).
-        let has_btrfs = it.methods.iter().any(|m| m.kind == MethodKind::Btrfs);
-        let nested_targets: Vec<crate::subvol::SendTargetResolved> = if has_btrfs {
-            let nested_plan: Vec<crate::subvol::SendTargetResolved> =
-                match &it.spec {
-                    SourceSpec::Tree { subvolumes, per, .. } => {
-                        // #12: every OTHER tree source's path counts as
-                        // coverage — its base stream owns that tree.
-                        let covered_by: Vec<String> = plan
-                            .items
-                            .iter()
-                            .filter(|o| o.idx != it.idx)
-                            .filter_map(|o| {
-                                o.tree.as_ref().map(|p| p.display().to_string())
-                            })
-                            .collect();
-                        nested_send_targets(
-                            &it
-                                .tree
-                                .as_ref()
-                                .map(|p| p.display().to_string())
-                                .unwrap_or_default(),
-                            subvolumes,
-                            per,
-                            profile.engines.zstd_level,
-                            &it.category,
-                            &it.name,
-                            &covered_by,
-                        )
-                    }
-                    _ => Vec::new(),
-                };
-            // Swap-aware exclusion (TODO #8b): btrfs refuses CoW snapshots
-            // of subvolumes whose own tree holds an active swapfile (EBUSY
-            // "Text file busy" — bedroom-PC `/swap`). Such targets are
-            // skipped with a loud note instead of killing the run; they are
-            // filtered before the estimate block so the progress total
-            // matches what will stream.
-            let active_swap = crate::swap::active();
-            if active_swap.is_empty() {
-                nested_plan
-            } else {
-                let (keep, skipped): (Vec<_>, Vec<_>) = nested_plan
-                    .into_iter()
-                    .partition(|t| !crate::swap::blocks_snapshot(&t.abs_path, &active_swap));
-                for t in &skipped {
-                    emit(
-                        ev,
-                        &RunEvent::Note(format!(
-                            "skipping {} — its tree holds active swap (snapshot would fail with EBUSY); swapoff it first if it must be backed up",
-                            t.abs_path
-                        )),
-                    );
-                }
-                keep
-            }
-        } else {
-            Vec::new()
-        };
-
-        // ---- finite total for the bars (keel #9) ---------------------------
-        // ONE SourceTotal per source, before any stream starts: the sum of
-        // the per-method estimates, so a source with several packaging
-        // methods is weighted by the bytes ALL of them will stream (btrfs +
-        // tar = both). borg has no byte signal (no on_progress, repo-side
-        // dedup) → contributes 0; its chunk of the run-total bar stays
-        // unfilled, honestly.
-        let mut est: u64 = 0;
-        if has_btrfs {
-            // Deterministic exclusion set (keel #10): the tree walk must
-            // never count bytes its own streams don't own. Nested
-            // subvolumes get their own send streams (counted below), other
-            // tree sources own their trees (#12 coverage), and every live
-            // mount point under the source tree is someone else's
-            // filesystem. The old st_dev-only xdev check was kernel
-            // behaviour, not a guarantee — bedroom-PC's rootfs estimate
-            // swept nested subvolumes in and the bar stalled at a fraction
-            // of the real total. st_dev stays as a second line of defence
-            // (unmounted subvolumes).
-            let mut excl: Vec<std::path::PathBuf> = Vec::new();
-            for t in &nested_targets {
-                excl.push(std::path::PathBuf::from(&t.abs_path));
-            }
-            for o in &plan.items {
-                if o.idx != it.idx {
-                    if let Some(t) = &o.tree {
-                        excl.push(t.clone());
-                    }
-                }
-            }
-            if let Some(tree) = &it.tree {
-                excl.extend(crate::estimate::mount_points_under(tree));
-            }
-            // OnDisk basis: btrfs send streams extents, not logical size —
-            // holes and fs-level compression must not inflate the
-            // denominator (hardlinks deduped).
-            let opts = crate::estimate::EstimateOpts {
-                exclude: &excl,
-                basis: crate::estimate::SizeBasis::OnDisk,
-                xdev: true,
-            };
-            if let Some(tree) = &it.tree {
-                est += crate::estimate::estimate_tree_bytes_with(tree, &opts);
-            }
-            for t in &nested_targets {
-                est += crate::estimate::estimate_tree_bytes_with(
-                    std::path::Path::new(&t.abs_path),
-                    &opts,
-                );
-            }
-        }
-        if it.methods.iter().any(|m| m.kind == MethodKind::Tar) {
-            // The tar archive layout, calibrated byte-exact against GNU
-            // tar 1.35 (headers + 512-rounded data + 10240 block padding,
-            // hardlinks once, sparse files at full size — tar to a pipe
-            // doesn't detect them). Walks what tar reads: the snapshot or
-            // capture dir, with the profile's tar excludes applied.
-            est += crate::estimate::estimate_tar_bytes(src, &it.excludes);
-        }
-        if it.methods.iter().any(|m| m.kind == MethodKind::Squashfs) {
-            // Matches the engine's `du -sb` raw estimate: apparent sizes,
-            // hardlinks deduped, mounts CROSSED (du -sb has no -x, and so
-            // does mksquashfs), excludes NOT pruned — the engine's du
-            // counts excluded files too, so denominator and numerator stay
-            // on the same basis.
-            est += crate::estimate::estimate_tree_bytes_with(
-                src,
-                &crate::estimate::EstimateOpts {
-                    exclude: &[],
-                    basis: crate::estimate::SizeBasis::Apparent,
-                    xdev: false,
-                },
-            );
-        }
-        emit(ev, &RunEvent::SourceTotal {
-            idx: it.idx,
-            total: if est > 0 { Some(est) } else { None },
-        });
+        let nested_targets = source_preflight(it, plan, profile, src, ev);
 
         // Cumulative raw bytes across this source's streams — every method,
         // base + nested: each stream's on_progress reports from 0, the
         // pipeline adds the offset before emitting. Also the SourceDone
         // payload — the run-total bar's numerator (keel #9). Only OK streams
         // accumulate: failed work doesn't advance the bar.
-        let mut src_raw_cum: u64 = 0;
-        let mut src_written_cum: u64 = 0;
+        let mut progress = SourceProgress::default();
 
-        for m in &it.methods {
-            match m.kind {
-                MethodKind::Plain => {
-                    // No packaging: the capture dir (plain files) is the
-                    // backup. It gets sealed like any artifact at run end.
-                    let snap_label = match &capture {
-                        Capture::Dir { dir, .. } => dir.display().to_string(),
-                        Capture::Tree { read_from, .. } => read_from.display().to_string(),
-                    };
-                    m_entries.push(crate::manifest::MethodEntry {
-                        engine: "plain".into(),
-                        ok: true,
-                        error: None,
-                        snapshot: snap_label,
-                        stream_rel: None,
-                        raw_bytes: None,
-                        size_bytes: None,
-                        archive: None,
-                        repo: None,
-                        extra: base_extra.clone(),
-                    });
-                    emit(
-                        ev,
-                        &RunEvent::SourceOk {
-                            idx: it.idx,
-                            engine: "plain".into(),
-                            note: "capture dir kept as the backup (no packaging, sealed at run end)".into(),
-                        },
-                    );
-                }
-                MethodKind::Btrfs => {
-                    // btrfs-send needs a CoW snapshot: the tree's shared one,
-                    // or (for a dir capture) a snapshot of the capture dir.
-                    let snap: PathBuf = match &capture {
-                        Capture::Tree { snap, snap_err, .. } => match snap {
-                            Some(s) => s.clone(),
-                            None => {
-                                let snap_err = snap_err
-                                    .clone()
-                                    .unwrap_or_else(|| "no snapshot (source is not a btrfs subvolume?)".to_string());
-                                let err =
-                                    format!("{snap_err} (method `btrfs` needs a btrfs subvolume)");
-                                any_fail = true;
-                                m_entries.push(crate::manifest::MethodEntry {
-                                    engine: "btrfs-send".into(),
-                                    ok: false,
-                                    error: Some(err.clone()),
-                                    snapshot: String::new(),
-                                    stream_rel: Some(m.artifact.clone()),
-                                    raw_bytes: None,
-                                    size_bytes: None,
-                                    archive: None,
-                                    repo: None,
-                                    extra: base_extra.clone(),
-                                });
-                                emit(ev, &RunEvent::SourceFail { idx: it.idx, err });
-                                continue;
-                            }
-                        },
-                        Capture::Dir { dir, .. } => match engine::snapshot(dir) {
-                            Ok(s) => {
-                                guard.add(s.clone());
-                                s
-                            }
-                            Err(e) => {
-                                let err = format!(
-                                    "{e:#} (method `btrfs` snapshots the capture dir — destination must be btrfs)"
-                                );
-                                any_fail = true;
-                                m_entries.push(crate::manifest::MethodEntry {
-                                    engine: "btrfs-send".into(),
-                                    ok: false,
-                                    error: Some(err.clone()),
-                                    snapshot: String::new(),
-                                    stream_rel: Some(m.artifact.clone()),
-                                    raw_bytes: None,
-                                    size_bytes: None,
-                                    archive: None,
-                                    repo: None,
-                                    extra: base_extra.clone(),
-                                });
-                                emit(ev, &RunEvent::SourceFail { idx: it.idx, err });
-                                continue;
-                            }
-                        },
-                    };
-                    let out = day.join(&m.artifact);
-                    if let Some(parent) = out.parent() {
-                        std::fs::create_dir_all(parent)?;
-                    }
-                    emit(
-                        ev,
-                        &RunEvent::SourceStart {
-                            idx: it.idx,
-                            label: it.source.clone(),
-                            engine: "btrfs-send".into(),
-                            out_rel: m.artifact.clone(),
-                        },
-                    );
-                    let name = it.name.clone();
-                    let out_c = out.clone();
-                    let res = (|| -> anyhow::Result<engine::SentStream> {
-                        engine::send_stream(&engine::SendStreamConfig {
-                            name: &name,
-                            snapshot: &snap,
-                            out: &out_c,
-                            zstd_level: profile.engines.zstd_level,
-                            zstd_threads: profile.engines.zstd_threads,
-                            on_progress: &|raw, written| {
-                                emit(ev, &RunEvent::Progress {
-                                    idx: it.idx,
-                                    raw: src_raw_cum + raw,
-                                    written,
-                                });
-                            },
-                        })
-                    })();
-                    match res {
-                        Ok(s) => {
-                            m_entries.push(crate::manifest::MethodEntry {
-                                engine: "btrfs-send".into(),
-                                ok: true,
-                                error: None,
-                                snapshot: s.snapshot.display().to_string(),
-                                stream_rel: Some(m.artifact.clone()),
-                                raw_bytes: Some(s.raw_bytes),
-                                size_bytes: Some(s.size_bytes),
-                                archive: None,
-                                repo: None,
-                                extra: base_extra.clone(),
-                            });
-                            src_raw_cum += s.raw_bytes;
-                            src_written_cum += s.size_bytes;
-                            emit(
-                                ev,
-                                &RunEvent::SourceOk {
-                                    idx: it.idx,
-                                    engine: "btrfs-send".into(),
-                                    note: format!(
-                                        "{} raw → {} compressed ({})",
-                                        engine::human(s.raw_bytes),
-                                        engine::human(s.size_bytes),
-                                        m.artifact
-                                    ),
-                                },
-                            );
-                        }
-                        Err(e) => {
-                            any_fail = true;
-                            m_entries.push(crate::manifest::MethodEntry {
-                                engine: "btrfs-send".into(),
-                                ok: false,
-                                error: Some(format!("{e:#}")),
-                                snapshot: snap.display().to_string(),
-                                stream_rel: Some(m.artifact.clone()),
-                                raw_bytes: None,
-                                size_bytes: None,
-                                archive: None,
-                                repo: None,
-                                extra: base_extra.clone(),
-                            });
-                            emit(ev, &RunEvent::SourceFail { idx: it.idx, err: format!("{e:#}") });
-                        }
-                    }
-                    // ---- multi-subvolume: each selected nested subvolume ----
-                    // gets its own send stream (the source's own stream above is
-                    // the base). Order: ancestors first (receive-safe); zstd
-                    // level: per-subvolume override else profile default. A
-                    // failure on one subvolume is recorded and isolated — the
-                    // rest still run.
-                    if let SourceSpec::Tree { .. } = &it.spec {
-                        // Targets were computed in the preflight above (same
-                        // discovery + same-fs filter + selection), so the
-                        // progress bar could know the total up front.
-                        if !nested_targets.is_empty() {
-                            for t in &nested_targets {
-                                let sub_snap =
-                                    match engine::snapshot(std::path::Path::new(&t.abs_path)) {
-                                        Ok(s) => {
-                                            guard.add(s.clone());
-                                            s
-                                        }
-                                        Err(e) => {
-                                            any_fail = true;
-                                            m_entries.push(crate::manifest::MethodEntry {
-                                                engine: "btrfs-send".into(),
-                                                ok: false,
-                                                error: Some(format!("{e:#} (subvolume {})", t.name)),
-                                                snapshot: String::new(),
-                                                stream_rel: Some(t.artifact.clone()),
-                                                raw_bytes: None,
-                                                size_bytes: None,
-                                                archive: None,
-                                                repo: None,
-                                                extra: base_extra.clone(),
-                                            });
-                                            emit(ev, &RunEvent::SourceFail {
-                                                idx: it.idx,
-                                                err: format!("subvolume {}: {e:#}", t.name),
-                                            });
-                                            continue;
-                                        }
-                                    };
-                                let out = day.join(&t.artifact);
-                                if let Some(parent) = out.parent() {
-                                    std::fs::create_dir_all(parent)?;
-                                }
-                                emit(
-                                    ev,
-                                    &RunEvent::SourceStart {
-                                        idx: it.idx,
-                                        label: format!("{} (subvolume {})", it.source, t.name),
-                                        engine: "btrfs-send".into(),
-                                        out_rel: t.artifact.clone(),
-                                    },
-                                );
-                                let name = format!("{}--{}", it.name, t.name.replace('/', "_"));
-                                let out_c = out.clone();
-                                let zstd_level = t.zstd_level;
-                                let res = (|| -> anyhow::Result<engine::SentStream> {
-                                    engine::send_stream(&engine::SendStreamConfig {
-                                        name: &name,
-                                        snapshot: &sub_snap,
-                                        out: &out_c,
-                                        zstd_level,
-                                        zstd_threads: profile.engines.zstd_threads,
-                                        on_progress: &|raw, written| {
-                                            emit(ev, &RunEvent::Progress {
-                                                idx: it.idx,
-                                                raw: src_raw_cum + raw,
-                                                written,
-                                            });
-                                        },
-                                    })
-                                })();
-                                match res {
-                                    Ok(s) => {
-                                        // #13: record where this nested stream belongs so
-                                        // the restore generator can place it as a named
-                                        // subvolume: `subvol` = the real btrfs name when
-                                        // the subvolume is mounted with a subvol= option
-                                        // (the normal case for data subvolumes), else the
-                                        // mount-path-relative name; `abs` = the original
-                                        // mount path.
-                                        let mut n_extra = base_extra.clone();
-                                        let real = crate::detect::subvol_of(std::path::Path::new(&t.abs_path));
-                                        let sv_name = real.clone().unwrap_or_else(|| t.name.clone());
-                                        if real.is_none() {
-                                            emit(ev, &RunEvent::Note(format!(
-                                                "subvolume {} is not mounted with a subvol= option — restore will place it as '{}' (from its mount path); if fstab uses another name, fix it after restore",
-                                                t.name, sv_name
-                                            )));
-                                        }
-                                        n_extra.insert("subvol".into(), sv_name);
-                                        n_extra.insert("abs".into(), t.abs_path.clone());
-                                        m_entries.push(crate::manifest::MethodEntry {
-                                            engine: "btrfs-send".into(),
-                                            ok: true,
-                                            error: None,
-                                            snapshot: s.snapshot.display().to_string(),
-                                            stream_rel: Some(t.artifact.clone()),
-                                            raw_bytes: Some(s.raw_bytes),
-                                            size_bytes: Some(s.size_bytes),
-                                            archive: None,
-                                            repo: None,
-                                            extra: n_extra,
-                                        });
-                                        src_raw_cum += s.raw_bytes;
-                                        src_written_cum += s.size_bytes;
-                                        emit(
-                                            ev,
-                                            &RunEvent::SourceOk {
-                                                idx: it.idx,
-                                                engine: "btrfs-send".into(),
-                                                note: format!(
-                                                    "subvolume {}: {} raw → {} compressed ({})",
-                                                    t.name,
-                                                    engine::human(s.raw_bytes),
-                                                    engine::human(s.size_bytes),
-                                                    t.artifact
-                                                ),
-                                            },
-                                        );
-                                    }
-                                    Err(e) => {
-                                        any_fail = true;
-                                        m_entries.push(crate::manifest::MethodEntry {
-                                            engine: "btrfs-send".into(),
-                                            ok: false,
-                                            error: Some(format!("{e:#}")),
-                                            snapshot: sub_snap.display().to_string(),
-                                            stream_rel: Some(t.artifact.clone()),
-                                            raw_bytes: None,
-                                            size_bytes: None,
-                                            archive: None,
-                                            repo: None,
-                                            extra: base_extra.clone(),
-                                        });
-                                        emit(ev, &RunEvent::SourceFail {
-                                            idx: it.idx,
-                                            err: format!("subvolume {}: {e:#}", t.name),
-                                        });
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                MethodKind::Tar => {
-                    let out = day.join(&m.artifact);
-                    if let Some(parent) = out.parent() {
-                        std::fs::create_dir_all(parent)?;
-                    }
-                    emit(
-                        ev,
-                        &RunEvent::SourceStart {
-                            idx: it.idx,
-                            label: it.source.clone(),
-                            engine: "tar".into(),
-                            out_rel: m.artifact.clone(),
-                        },
-                    );
-                    let name = it.name.clone();
-                    let out_c = out.clone();
-                    let excludes: Vec<String> = it.excludes.clone();
-                    let res = (|| -> anyhow::Result<engine::SentStream> {
-                        engine::tar_stream(&engine::TarStreamConfig {
-                            name: &name,
-                            src,
-                            excludes: &excludes,
-                            out: &out_c,
-                            zstd_level: profile.engines.zstd_level,
-                            zstd_threads: profile.engines.zstd_threads,
-                            on_progress: &|raw, written| {
-                                emit(ev, &RunEvent::Progress {
-                                    idx: it.idx,
-                                    raw: src_raw_cum + raw,
-                                    written,
-                                });
-                            },
-                        })
-                    })();
-                    match res {
-                        Ok(s) => {
-                            m_entries.push(crate::manifest::MethodEntry {
-                                engine: "tar".into(),
-                                ok: true,
-                                error: None,
-                                snapshot: s.snapshot.display().to_string(),
-                                stream_rel: Some(m.artifact.clone()),
-                                raw_bytes: Some(s.raw_bytes),
-                                size_bytes: Some(s.size_bytes),
-                                archive: None,
-                                repo: None,
-                                extra: base_extra.clone(),
-                            });
-                            src_raw_cum += s.raw_bytes;
-                            src_written_cum += s.size_bytes;
-                            emit(
-                                ev,
-                                &RunEvent::SourceOk {
-                                    idx: it.idx,
-                                    engine: "tar".into(),
-                                    note: format!(
-                                        "{} raw → {} compressed ({})",
-                                        engine::human(s.raw_bytes),
-                                        engine::human(s.size_bytes),
-                                        m.artifact
-                                    ),
-                                },
-                            );
-                        }
-                        Err(e) => {
-                            any_fail = true;
-                            m_entries.push(crate::manifest::MethodEntry {
-                                engine: "tar".into(),
-                                ok: false,
-                                error: Some(format!("{e:#}")),
-                                snapshot: src.display().to_string(),
-                                stream_rel: Some(m.artifact.clone()),
-                                raw_bytes: None,
-                                size_bytes: None,
-                                archive: None,
-                                repo: None,
-                                extra: base_extra.clone(),
-                            });
-                            emit(ev, &RunEvent::SourceFail { idx: it.idx, err: format!("{e:#}") });
-                        }
-                    }
-                }
-                MethodKind::Borg => {
-                    let bc = profile.methods.borg.as_ref().expect("validated in build_plan");
-                    emit(
-                        ev,
-                        &RunEvent::SourceStart {
-                            idx: it.idx,
-                            label: it.source.clone(),
-                            engine: "borg".into(),
-                            out_rel: format!("{}::{}", bc.repo.display(), m.artifact),
-                        },
-                    );
-                    let cfg = crate::borg::BorgCreateConfig {
-                        repo: bc.repo.clone(),
-                        passphrase_file: bc.passphrase_file.clone(),
-                        snapshot: src.to_path_buf(),
-                        archive: m.artifact.clone(),
-                        compression: bc.compression.clone(),
-                        excludes: it.excludes.clone(),
-                    };
-                    match crate::borg::create(&cfg) {
-                        Ok((pass, bootstrapped)) => {
-                            any_borg_ok = true;
-                            borg_pass = pass;
-                            if bootstrapped {
-                                borg_bootstrapped = true;
-                                emit(
-                                    ev,
-                                    &RunEvent::Note(format!(
-                                        "⚠ NEW borg passphrase generated at {} (0400) — it is the \
-                                         only key to this repo alongside the drive; store it safely",
-                                        bc.passphrase_file.display()
-                                    )),
-                                );
-                            }
-                            m_entries.push(crate::manifest::MethodEntry {
-                                engine: "borg".into(),
-                                ok: true,
-                                error: None,
-                                snapshot: src.display().to_string(),
-                                stream_rel: None,
-                                raw_bytes: None,
-                                size_bytes: None,
-                                archive: Some(m.artifact.clone()),
-                                repo: Some(bc.repo.display().to_string()),
-                                extra: base_extra.clone(),
-                            });
-                            emit(
-                                ev,
-                                &RunEvent::SourceOk {
-                                    idx: it.idx,
-                                    engine: "borg".into(),
-                                    note: format!("archive {} in {}", m.artifact, bc.repo.display()),
-                                },
-                            );
-                        }
-                        Err(e) => {
-                            any_fail = true;
-                            m_entries.push(crate::manifest::MethodEntry {
-                                engine: "borg".into(),
-                                ok: false,
-                                error: Some(format!("{e:#}")),
-                                snapshot: src.display().to_string(),
-                                stream_rel: None,
-                                raw_bytes: None,
-                                size_bytes: None,
-                                archive: Some(m.artifact.clone()),
-                                repo: Some(bc.repo.display().to_string()),
-                                extra: base_extra.clone(),
-                            });
-                            emit(ev, &RunEvent::SourceFail { idx: it.idx, err: format!("{e:#}") });
-                        }
-                    }
-                }
-                MethodKind::Squashfs => {
-                    let out = day.join(&m.artifact);
-                    if let Some(parent) = out.parent() {
-                        std::fs::create_dir_all(parent)?;
-                    }
-                    emit(
-                        ev,
-                        &RunEvent::SourceStart {
-                            idx: it.idx,
-                            label: it.source.clone(),
-                            engine: "squashfs".into(),
-                            out_rel: m.artifact.clone(),
-                        },
-                    );
-                    let name = it.name.clone();
-                    let out_c = out.clone();
-                    let ladders = engine::squashfs_excludes(&it.excludes);
-                    let res = (|| -> anyhow::Result<engine::SentStream> {
-                        engine::squashfs(&engine::SquashfsConfig {
-                            name: &name,
-                            src,
-                            excludes: &ladders,
-                            out: &out_c,
-                            zstd_level: profile.engines.zstd_level,
-                            on_progress: &|raw, written| {
-                                emit(ev, &RunEvent::Progress {
-                                    idx: it.idx,
-                                    raw: src_raw_cum + raw,
-                                    written,
-                                });
-                            },
-                        })
-                    })();
-                    match res {
-                        Ok(s) => {
-                            m_entries.push(crate::manifest::MethodEntry {
-                                engine: "squashfs".into(),
-                                ok: true,
-                                error: None,
-                                snapshot: s.snapshot.display().to_string(),
-                                stream_rel: Some(m.artifact.clone()),
-                                raw_bytes: Some(s.raw_bytes),
-                                size_bytes: Some(s.size_bytes),
-                                archive: None,
-                                repo: None,
-                                extra: base_extra.clone(),
-                            });
-                            src_raw_cum += s.raw_bytes;
-                            src_written_cum += s.size_bytes;
-                            emit(
-                                ev,
-                                &RunEvent::SourceOk {
-                                    idx: it.idx,
-                                    engine: "squashfs".into(),
-                                    note: format!(
-                                        "{} raw → {} imaged ({})",
-                                        engine::human(s.raw_bytes),
-                                        engine::human(s.size_bytes),
-                                        m.artifact
-                                    ),
-                                },
-                            );
-                        }
-                        Err(e) => {
-                            any_fail = true;
-                            m_entries.push(crate::manifest::MethodEntry {
-                                engine: "squashfs".into(),
-                                ok: false,
-                                error: Some(format!("{e:#}")),
-                                snapshot: src.display().to_string(),
-                                stream_rel: Some(m.artifact.clone()),
-                                raw_bytes: None,
-                                size_bytes: None,
-                                archive: None,
-                                repo: None,
-                                extra: base_extra.clone(),
-                            });
-                            emit(ev, &RunEvent::SourceFail { idx: it.idx, err: format!("{e:#}") });
-                        }
-                    }
-                }
-        // (only the four packagers exist — the match above is exhaustive)
-            }
-        }
+        run_methods(
+            it,
+            profile,
+            &day,
+            &capture,
+            src,
+            &mut guard,
+            &base_extra,
+            &nested_targets,
+            &mut progress,
+            &mut state,
+            &mut m_entries,
+            ev,
+        )?;
 
         // All methods for this source are done (ok or failed): tell the UI
         // the bar may complete now — with the ACTUAL bytes moved (keel #9:
@@ -1835,8 +876,8 @@ pub fn run(plan: &Plan, profile: &Profile, ev: &EventArc, dry_run: bool) -> Resu
         // (or the guard's Drop will on panic).
         emit(ev, &RunEvent::SourceDone {
             idx: it.idx,
-            raw: src_raw_cum,
-            written: src_written_cum,
+            raw: progress.raw,
+            written: progress.written,
         });
         guard.consume();
         drop(guard);
@@ -1888,20 +929,20 @@ pub fn run(plan: &Plan, profile: &Profile, ev: &EventArc, dry_run: bool) -> Resu
     ) {
         Ok(_) => {}
         Err(e) => {
-            any_fail = true;
+            state.any_fail = true;
             emit(ev, &RunEvent::Note(format!("⚠ RESTORE.sh FAILED: {e}")));
         }
     }
 
     // ---- borg retention (whole shared repo, once per run) ----------------
-    if any_borg_ok {
+    if state.any_borg_ok {
         if let Some(bc) = &profile.methods.borg {
             match crate::borg::prune(
                 &bc.repo,
                 bc.keep_daily,
                 bc.keep_weekly,
                 bc.keep_monthly,
-                &borg_pass,
+                &state.borg_pass,
             ) {
                 Ok(true) => emit(
                     ev,
@@ -1943,14 +984,14 @@ pub fn run(plan: &Plan, profile: &Profile, ev: &EventArc, dry_run: bool) -> Resu
         emit(ev, &RunEvent::Note(format!("unmounted {}", mp.display())));
     }
 
-    if borg_bootstrapped {
+    if state.borg_bootstrapped {
         // Re-emit the safety notice at the end, where it is most visible.
         emit(ev, &RunEvent::Note("⚠ this run generated a NEW borg passphrase — see the notice above; the old one (if any) no longer exists".to_string()));
     }
 
     emit(ev, &RunEvent::Done);
 
-    if any_fail {
+    if state.any_fail {
         if manifest.complete {
             bail!(
                 "some methods failed — every source still has a successful method \
@@ -1961,6 +1002,1038 @@ pub fn run(plan: &Plan, profile: &Profile, ev: &EventArc, dry_run: bool) -> Resu
             "one or more sources have no successful method — manifest marked \
              incomplete (see log)"
         );
+    }
+    Ok(())
+}
+
+/// Phase 1: capture — run the source's capture engine ONCE, shared by all
+/// its methods. Tree sources capture via a CoW snapshot; every other kind
+/// writes into a per-source capture dir inside the day dir.
+///
+/// `Err` carries the capture-engine label + message so the caller can fail
+/// every method of this source uniformly.
+fn capture_source(
+    it: &PlanItem,
+    day: &Path,
+    ev: &EventArc,
+    guard: &mut SnapGuard,
+) -> Result<(Capture, &'static str), (&'static str, String)> {
+    match &it.spec {
+        SourceSpec::Tree { .. } => {
+            let snap_res = it.tree.as_ref().map(|t| engine::snapshot(t));
+            let snap_opt = match &snap_res {
+                Some(Ok(s)) => Some(s.clone()),
+                _ => None,
+            };
+            if let Some(s) = &snap_opt {
+                guard.add(s.clone());
+            }
+            let cap = Capture::Tree {
+                read_from: snap_opt
+                    .clone()
+                    .unwrap_or_else(|| it.tree.clone().unwrap_or_default()),
+                snap: snap_opt,
+                snap_err: snap_res.as_ref().and_then(|r| r.as_ref().err()).map(|e| e.to_string()),
+            };
+            Ok((cap, "tree"))
+        }
+        SourceSpec::PgDump { database, user, host, port, run_as, .. } => {
+            let dir = day.join(&it.category).join(&it.name);
+            match prep_capture_dir(&dir, run_as.as_deref()) {
+                Err(e) => Err(("pg-dump", e)),
+                Ok(()) => {
+                    let fname = format!("{}.dump", it.name);
+                    let out = dir.join(&fname);
+                    emit(
+                        ev,
+                        &RunEvent::SourceStart {
+                            idx: it.idx,
+                            label: it.source.clone(),
+                            engine: "pg-dump".into(),
+                            out_rel: format!("{}/{}", it.category, fname),
+                        },
+                    );
+                    let res = engine::pg_dump(&engine::PgDumpConfig {
+                        database,
+                        user: user.as_deref(),
+                        host: host.as_deref(),
+                        port: *port,
+                        run_as: run_as.as_deref(),
+                        out: &out,
+                    });
+                    match res {
+                        Ok(size) => {
+                            emit(
+                                ev,
+                                &RunEvent::SourceOk {
+                                    idx: it.idx,
+                                    engine: "pg-dump".into(),
+                                    note: format!(
+                                        "dumped database {database} ({})",
+                                        engine::human(size)
+                                    ),
+                                },
+                            );
+                            let mut extra = std::collections::BTreeMap::new();
+                            extra.insert("database".into(), database.clone());
+                            if let Some(u) = user {
+                                extra.insert("run_as".into(), u.clone());
+                            }
+                            Ok((Capture::Dir { dir, extra }, "pg-dump"))
+                        }
+                        Err(e) => Err(("pg-dump", format!("{e:#}"))),
+                    }
+                }
+            }
+        }
+        SourceSpec::PodmanSave { images, commit, run_as, .. } => {
+            let dir = day.join(&it.category).join(&it.name);
+            match prep_capture_dir(&dir, run_as.as_deref()) {
+                Err(e) => Err(("podman-save", e)),
+                Ok(()) => {
+                    let fname = format!("{}.tar", it.name);
+                    let out = dir.join(&fname);
+                    emit(
+                        ev,
+                        &RunEvent::SourceStart {
+                            idx: it.idx,
+                            label: it.source.clone(),
+                            engine: "podman-save".into(),
+                            out_rel: format!("{}/{}", it.category, fname),
+                        },
+                    );
+                    let commit_c = commit.as_ref().map(|c| engine::PodmanCommitSpec {
+                        container: c.container.clone(),
+                        tag: c.tag.clone(),
+                    });
+                    let res = engine::podman_save(&engine::PodmanSaveConfig {
+                        images,
+                        commit: commit_c.as_ref(),
+                        run_as: run_as.as_deref(),
+                        out: &out,
+                    });
+                    match res {
+                        Ok(size) => {
+                            emit(
+                                ev,
+                                &RunEvent::SourceOk {
+                                    idx: it.idx,
+                                    engine: "podman-save".into(),
+                                    note: format!(
+                                        "saved image(s) {} ({})",
+                                        images.join(", "),
+                                        engine::human(size)
+                                    ),
+                                },
+                            );
+                            let mut extra = std::collections::BTreeMap::new();
+                            extra.insert("images".into(), images.join(", "));
+                            if let Some(c) = commit {
+                                extra.insert(
+                                    "commit".into(),
+                                    format!("{} → {}", c.container, c.tag),
+                                );
+                            }
+                            if let Some(u) = run_as {
+                                extra.insert("run_as".into(), u.clone());
+                            }
+                            Ok((Capture::Dir { dir, extra }, "podman-save"))
+                        }
+                        Err(e) => Err(("podman-save", format!("{e:#}"))),
+                    }
+                }
+            }
+        }
+        SourceSpec::SystemdState { .. } => {
+            let dir = day.join(&it.category).join(&it.name);
+            match prep_capture_dir(&dir, None) {
+                Err(e) => Err(("systemd-state", e)),
+                Ok(()) => {
+                    let fname = format!("{}.yaml", it.name);
+                    let out = dir.join(&fname);
+                    emit(
+                        ev,
+                        &RunEvent::SourceStart {
+                            idx: it.idx,
+                            label: it.source.clone(),
+                            engine: "systemd-state".into(),
+                            out_rel: format!("{}/{}", it.category, fname),
+                        },
+                    );
+                    let res = engine::systemd_state(&out);
+                    match res {
+                        Ok(size) => {
+                            emit(
+                                ev,
+                                &RunEvent::SourceOk {
+                                    idx: it.idx,
+                                    engine: "systemd-state".into(),
+                                    note: format!(
+                                        "systemd unit states captured ({})",
+                                        engine::human(size)
+                                    ),
+                                },
+                            );
+                            Ok((
+                                Capture::Dir {
+                                    dir,
+                                    extra: Default::default(),
+                                },
+                                "systemd-state",
+                            ))
+                        }
+                        Err(e) => Err(("systemd-state", format!("{e:#}"))),
+                    }
+                }
+            }
+        }
+        SourceSpec::Gpt { device, .. } => {
+            let dir = day.join(&it.category).join(&it.name);
+            match prep_capture_dir(&dir, None) {
+                Err(e) => Err(("gpt", e)),
+                Ok(()) => match resolve_gpt_disk(it.idx, device.as_deref()) {
+                    Err(e) => Err(("gpt", format!("resolving GPT disk: {e:#}"))),
+                    Ok(disk) => {
+                        let out = dir.join("gpt.txt");
+                        let info_out = dir.join("gpt.info.yaml");
+                        emit(
+                            ev,
+                            &RunEvent::SourceStart {
+                                idx: it.idx,
+                                label: it.source.clone(),
+                                engine: "gpt".into(),
+                                out_rel: format!("{}/gpt.txt", it.category),
+                            },
+                        );
+                        let disk_c = disk.clone();
+                        let res = engine::gpt(&disk_c, &out, &info_out);
+                        match res {
+                            Ok(size) => {
+                                emit(
+                                    ev,
+                                    &RunEvent::SourceOk {
+                                        idx: it.idx,
+                                        engine: "gpt".into(),
+                                        note: format!(
+                                            "GPT layout of /dev/{disk} + partition info ({})",
+                                            engine::human(size)
+                                        ),
+                                    },
+                                );
+                                let mut extra = std::collections::BTreeMap::new();
+                                extra.insert("device".into(), format!("/dev/{disk}"));
+                                Ok((Capture::Dir { dir, extra }, "gpt"))
+                            }
+                            Err(e) => Err(("gpt", format!("{e:#}"))),
+                        }
+                    }
+                },
+            }
+        }
+        SourceSpec::Efi { .. } => {
+            let dir = day.join(&it.category).join(&it.name);
+            match prep_capture_dir(&dir, None) {
+                Err(e) => Err(("efi-nvram", e)),
+                Ok(()) => {
+                    let out = dir.join("nvram.txt");
+                    emit(
+                        ev,
+                        &RunEvent::SourceStart {
+                            idx: it.idx,
+                            label: it.source.clone(),
+                            engine: "efi-nvram".into(),
+                            out_rel: format!("{}/nvram.txt", it.category),
+                        },
+                    );
+                    let res = engine::efi_nvram(&out);
+                    match res {
+                        Ok(size) => {
+                            emit(
+                                ev,
+                                &RunEvent::SourceOk {
+                                    idx: it.idx,
+                                    engine: "efi-nvram".into(),
+                                    note: format!(
+                                        "NVRAM boot variables ({})",
+                                        engine::human(size)
+                                    ),
+                                },
+                            );
+                            Ok((
+                                Capture::Dir {
+                                    dir,
+                                    extra: Default::default(),
+                                },
+                                "efi-nvram",
+                            ))
+                        }
+                        Err(e) => Err(("efi-nvram", format!("{e:#}"))),
+                    }
+                }
+            }
+        }
+        SourceSpec::Creds { include, .. } => {
+            let dir = day.join(&it.category).join(&it.name);
+            match prep_capture_dir(&dir, None) {
+                Err(e) => Err(("creds", e)),
+                Ok(()) => {
+                    emit(
+                        ev,
+                        &RunEvent::SourceStart {
+                            idx: it.idx,
+                            label: it.source.clone(),
+                            engine: "creds".into(),
+                            out_rel: format!("{}/{}", it.category, it.name),
+                        },
+                    );
+                    let res = engine::creds(include, &dir);
+                    match res {
+                        Ok((size, present, missing)) => {
+                            emit(
+                                ev,
+                                &RunEvent::SourceOk {
+                                    idx: it.idx,
+                                    engine: "creds".into(),
+                                    note: format!(
+                                        "credentials snapshot ({} files, {} missing) ({})",
+                                        present.len(),
+                                        missing.len(),
+                                        engine::human(size)
+                                    ),
+                                },
+                            );
+                            let mut extra = std::collections::BTreeMap::new();
+                            extra.insert("present".into(), present.join(", "));
+                            if !missing.is_empty() {
+                                extra.insert("missing".into(), missing.join(", "));
+                            }
+                            Ok((Capture::Dir { dir, extra }, "creds"))
+                        }
+                        Err(e) => Err(("creds", format!("{e:#}"))),
+                    }
+                }
+            }
+        }
+}
+}
+
+/// Preflight (keel #9): nested send targets + the finite per-source total.
+///
+/// Both computed ONCE per source, before any stream starts: the per-source
+/// bar AND the run-total bar weight this source by the bytes its engines
+/// will actually move. The Btrfs arm of `run_methods` reuses the same
+/// target plan (one discovery, one selection). Emits SourceTotal.
+fn source_preflight(
+    it: &PlanItem,
+    plan: &Plan,
+    profile: &Profile,
+    src: &Path,
+    ev: &EventArc,
+) -> Vec<crate::subvol::SendTargetResolved> {
+    let has_btrfs = it.methods.iter().any(|m| m.kind == MethodKind::Btrfs);
+    let nested_targets: Vec<crate::subvol::SendTargetResolved> = if has_btrfs {
+        let nested_plan: Vec<crate::subvol::SendTargetResolved> =
+            match &it.spec {
+                SourceSpec::Tree { subvolumes, per, .. } => {
+                    // #12: every OTHER tree source's path counts as
+                    // coverage — its base stream owns that tree.
+                    let covered_by: Vec<String> = plan
+                        .items
+                        .iter()
+                        .filter(|o| o.idx != it.idx)
+                        .filter_map(|o| {
+                            o.tree.as_ref().map(|p| p.display().to_string())
+                        })
+                        .collect();
+                    nested_send_targets(
+                        &it
+                            .tree
+                            .as_ref()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_default(),
+                        subvolumes,
+                        per,
+                        profile.engines.zstd_level,
+                        &it.category,
+                        &it.name,
+                        &covered_by,
+                    )
+                }
+                _ => Vec::new(),
+            };
+        // Swap-aware exclusion (TODO #8b): btrfs refuses CoW snapshots
+        // of subvolumes whose own tree holds an active swapfile (EBUSY
+        // "Text file busy" — bedroom-PC `/swap`). Such targets are
+        // skipped with a loud note instead of killing the run; they are
+        // filtered before the estimate block so the progress total
+        // matches what will stream.
+        let active_swap = crate::swap::active();
+        if active_swap.is_empty() {
+            nested_plan
+        } else {
+            let (keep, skipped): (Vec<_>, Vec<_>) = nested_plan
+                .into_iter()
+                .partition(|t| !crate::swap::blocks_snapshot(&t.abs_path, &active_swap));
+            for t in &skipped {
+                emit(
+                    ev,
+                    &RunEvent::Note(format!(
+                        "skipping {} — its tree holds active swap (snapshot would fail with EBUSY); swapoff it first if it must be backed up",
+                        t.abs_path
+                    )),
+                );
+            }
+            keep
+        }
+    } else {
+        Vec::new()
+    };
+
+    // ---- finite total for the bars (keel #9) ---------------------------
+    // ONE SourceTotal per source, before any stream starts: the sum of
+    // the per-method estimates, so a source with several packaging
+    // methods is weighted by the bytes ALL of them will stream (btrfs +
+    // tar = both). borg has no byte signal (no on_progress, repo-side
+    // dedup) → contributes 0; its chunk of the run-total bar stays
+    // unfilled, honestly.
+    let mut est: u64 = 0;
+    if has_btrfs {
+        // Deterministic exclusion set (keel #10): the tree walk must
+        // never count bytes its own streams don't own. Nested
+        // subvolumes get their own send streams (counted below), other
+        // tree sources own their trees (#12 coverage), and every live
+        // mount point under the source tree is someone else's
+        // filesystem. The old st_dev-only xdev check was kernel
+        // behaviour, not a guarantee — bedroom-PC's rootfs estimate
+        // swept nested subvolumes in and the bar stalled at a fraction
+        // of the real total. st_dev stays as a second line of defence
+        // (unmounted subvolumes).
+        let mut excl: Vec<std::path::PathBuf> = Vec::new();
+        for t in &nested_targets {
+            excl.push(std::path::PathBuf::from(&t.abs_path));
+        }
+        for o in &plan.items {
+            if o.idx != it.idx {
+                if let Some(t) = &o.tree {
+                    excl.push(t.clone());
+                }
+            }
+        }
+        if let Some(tree) = &it.tree {
+            excl.extend(crate::estimate::mount_points_under(tree));
+        }
+        // OnDisk basis: btrfs send streams extents, not logical size —
+        // holes and fs-level compression must not inflate the
+        // denominator (hardlinks deduped).
+        let opts = crate::estimate::EstimateOpts {
+            exclude: &excl,
+            basis: crate::estimate::SizeBasis::OnDisk,
+            xdev: true,
+        };
+        if let Some(tree) = &it.tree {
+            est += crate::estimate::estimate_tree_bytes_with(tree, &opts);
+        }
+        for t in &nested_targets {
+            est += crate::estimate::estimate_tree_bytes_with(
+                std::path::Path::new(&t.abs_path),
+                &opts,
+            );
+        }
+    }
+    if it.methods.iter().any(|m| m.kind == MethodKind::Tar) {
+        // The tar archive layout, calibrated byte-exact against GNU
+        // tar 1.35 (headers + 512-rounded data + 10240 block padding,
+        // hardlinks once, sparse files at full size — tar to a pipe
+        // doesn't detect them). Walks what tar reads: the snapshot or
+        // capture dir, with the profile's tar excludes applied.
+        est += crate::estimate::estimate_tar_bytes(src, &it.excludes);
+    }
+    if it.methods.iter().any(|m| m.kind == MethodKind::Squashfs) {
+        // Matches the engine's `du -sb` raw estimate: apparent sizes,
+        // hardlinks deduped, mounts CROSSED (du -sb has no -x, and so
+        // does mksquashfs), excludes NOT pruned — the engine's du
+        // counts excluded files too, so denominator and numerator stay
+        // on the same basis.
+        est += crate::estimate::estimate_tree_bytes_with(
+            src,
+            &crate::estimate::EstimateOpts {
+                exclude: &[],
+                basis: crate::estimate::SizeBasis::Apparent,
+                xdev: false,
+            },
+        );
+    }
+    emit(ev, &RunEvent::SourceTotal {
+        idx: it.idx,
+        total: if est > 0 { Some(est) } else { None },
+    });
+    nested_targets
+}
+
+/// Phase 2: run every packaging method of ONE source. Each method's
+/// outcome lands in `m_entries`; the shared run state (failures, borg
+/// bootstrap/passphrase) and the per-source byte counters (`progress` —
+/// the run-total bar's numerator, keel #9) advance through the refs.
+fn run_methods(
+    it: &PlanItem,
+    profile: &Profile,
+    day: &Path,
+    capture: &Capture,
+    src: &Path,
+    guard: &mut SnapGuard,
+    base_extra: &std::collections::BTreeMap<String, String>,
+    nested_targets: &[crate::subvol::SendTargetResolved],
+    progress: &mut SourceProgress,
+    state: &mut RunState,
+    m_entries: &mut Vec<crate::manifest::MethodEntry>,
+    ev: &EventArc,
+) -> Result<()> {
+    for m in &it.methods {
+        match m.kind {
+            MethodKind::Plain => {
+                // No packaging: the capture dir (plain files) is the
+                // backup. It gets sealed like any artifact at run end.
+                let snap_label = match &capture {
+                    Capture::Dir { dir, .. } => dir.display().to_string(),
+                    Capture::Tree { read_from, .. } => read_from.display().to_string(),
+                };
+                m_entries.push(crate::manifest::MethodEntry {
+                    engine: "plain".into(),
+                    ok: true,
+                    error: None,
+                    snapshot: snap_label,
+                    stream_rel: None,
+                    raw_bytes: None,
+                    size_bytes: None,
+                    archive: None,
+                    repo: None,
+                    extra: base_extra.clone(),
+                });
+                emit(
+                    ev,
+                    &RunEvent::SourceOk {
+                        idx: it.idx,
+                        engine: "plain".into(),
+                        note: "capture dir kept as the backup (no packaging, sealed at run end)".into(),
+                    },
+                );
+            }
+            MethodKind::Btrfs => {
+                // btrfs-send needs a CoW snapshot: the tree's shared one,
+                // or (for a dir capture) a snapshot of the capture dir.
+                let snap: PathBuf = match &capture {
+                    Capture::Tree { snap, snap_err, .. } => match snap {
+                        Some(s) => s.clone(),
+                        None => {
+                            let snap_err = snap_err
+                                .clone()
+                                .unwrap_or_else(|| "no snapshot (source is not a btrfs subvolume?)".to_string());
+                            let err =
+                                format!("{snap_err} (method `btrfs` needs a btrfs subvolume)");
+                            state.any_fail = true;
+                            m_entries.push(crate::manifest::MethodEntry {
+                                engine: "btrfs-send".into(),
+                                ok: false,
+                                error: Some(err.clone()),
+                                snapshot: String::new(),
+                                stream_rel: Some(m.artifact.clone()),
+                                raw_bytes: None,
+                                size_bytes: None,
+                                archive: None,
+                                repo: None,
+                                extra: base_extra.clone(),
+                            });
+                            emit(ev, &RunEvent::SourceFail { idx: it.idx, err });
+                            continue;
+                        }
+                    },
+                    Capture::Dir { dir, .. } => match engine::snapshot(dir) {
+                        Ok(s) => {
+                            guard.add(s.clone());
+                            s
+                        }
+                        Err(e) => {
+                            let err = format!(
+                                "{e:#} (method `btrfs` snapshots the capture dir — destination must be btrfs)"
+                            );
+                            state.any_fail = true;
+                            m_entries.push(crate::manifest::MethodEntry {
+                                engine: "btrfs-send".into(),
+                                ok: false,
+                                error: Some(err.clone()),
+                                snapshot: String::new(),
+                                stream_rel: Some(m.artifact.clone()),
+                                raw_bytes: None,
+                                size_bytes: None,
+                                archive: None,
+                                repo: None,
+                                extra: base_extra.clone(),
+                            });
+                            emit(ev, &RunEvent::SourceFail { idx: it.idx, err });
+                            continue;
+                        }
+                    },
+                };
+                let out = day.join(&m.artifact);
+                if let Some(parent) = out.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                emit(
+                    ev,
+                    &RunEvent::SourceStart {
+                        idx: it.idx,
+                        label: it.source.clone(),
+                        engine: "btrfs-send".into(),
+                        out_rel: m.artifact.clone(),
+                    },
+                );
+                let name = it.name.clone();
+                let out_c = out.clone();
+                let res = (|| -> anyhow::Result<engine::SentStream> {
+                    engine::send_stream(&engine::SendStreamConfig {
+                        name: &name,
+                        snapshot: &snap,
+                        out: &out_c,
+                        zstd_level: profile.engines.zstd_level,
+                        zstd_threads: profile.engines.zstd_threads,
+                        on_progress: &|raw, written| {
+                            emit(ev, &RunEvent::Progress {
+                                idx: it.idx,
+                                raw: progress.raw + raw,
+                                written,
+                            });
+                        },
+                    })
+                })();
+                match res {
+                    Ok(s) => {
+                        m_entries.push(crate::manifest::MethodEntry {
+                            engine: "btrfs-send".into(),
+                            ok: true,
+                            error: None,
+                            snapshot: s.snapshot.display().to_string(),
+                            stream_rel: Some(m.artifact.clone()),
+                            raw_bytes: Some(s.raw_bytes),
+                            size_bytes: Some(s.size_bytes),
+                            archive: None,
+                            repo: None,
+                            extra: base_extra.clone(),
+                        });
+                        progress.raw += s.raw_bytes;
+                        progress.written += s.size_bytes;
+                        emit(
+                            ev,
+                            &RunEvent::SourceOk {
+                                idx: it.idx,
+                                engine: "btrfs-send".into(),
+                                note: format!(
+                                    "{} raw → {} compressed ({})",
+                                    engine::human(s.raw_bytes),
+                                    engine::human(s.size_bytes),
+                                    m.artifact
+                                ),
+                            },
+                        );
+                    }
+                    Err(e) => {
+                        state.any_fail = true;
+                        m_entries.push(crate::manifest::MethodEntry {
+                            engine: "btrfs-send".into(),
+                            ok: false,
+                            error: Some(format!("{e:#}")),
+                            snapshot: snap.display().to_string(),
+                            stream_rel: Some(m.artifact.clone()),
+                            raw_bytes: None,
+                            size_bytes: None,
+                            archive: None,
+                            repo: None,
+                            extra: base_extra.clone(),
+                        });
+                        emit(ev, &RunEvent::SourceFail { idx: it.idx, err: format!("{e:#}") });
+                    }
+                }
+                // ---- multi-subvolume: each selected nested subvolume ----
+                // gets its own send stream (the source's own stream above is
+                // the base). Order: ancestors first (receive-safe); zstd
+                // level: per-subvolume override else profile default. A
+                // failure on one subvolume is recorded and isolated — the
+                // rest still run.
+                if let SourceSpec::Tree { .. } = &it.spec {
+                    // Targets were computed in the preflight above (same
+                    // discovery + same-fs filter + selection), so the
+                    // progress bar could know the total up front.
+                    if !nested_targets.is_empty() {
+                        for t in nested_targets {
+                            let sub_snap =
+                                match engine::snapshot(std::path::Path::new(&t.abs_path)) {
+                                    Ok(s) => {
+                                        guard.add(s.clone());
+                                        s
+                                    }
+                                    Err(e) => {
+                                        state.any_fail = true;
+                                        m_entries.push(crate::manifest::MethodEntry {
+                                            engine: "btrfs-send".into(),
+                                            ok: false,
+                                            error: Some(format!("{e:#} (subvolume {})", t.name)),
+                                            snapshot: String::new(),
+                                            stream_rel: Some(t.artifact.clone()),
+                                            raw_bytes: None,
+                                            size_bytes: None,
+                                            archive: None,
+                                            repo: None,
+                                            extra: base_extra.clone(),
+                                        });
+                                        emit(ev, &RunEvent::SourceFail {
+                                            idx: it.idx,
+                                            err: format!("subvolume {}: {e:#}", t.name),
+                                        });
+                                        continue;
+                                    }
+                                };
+                            let out = day.join(&t.artifact);
+                            if let Some(parent) = out.parent() {
+                                std::fs::create_dir_all(parent)?;
+                            }
+                            emit(
+                                ev,
+                                &RunEvent::SourceStart {
+                                    idx: it.idx,
+                                    label: format!("{} (subvolume {})", it.source, t.name),
+                                    engine: "btrfs-send".into(),
+                                    out_rel: t.artifact.clone(),
+                                },
+                            );
+                            let name = format!("{}--{}", it.name, t.name.replace('/', "_"));
+                            let out_c = out.clone();
+                            let zstd_level = t.zstd_level;
+                            let res = (|| -> anyhow::Result<engine::SentStream> {
+                                engine::send_stream(&engine::SendStreamConfig {
+                                    name: &name,
+                                    snapshot: &sub_snap,
+                                    out: &out_c,
+                                    zstd_level,
+                                    zstd_threads: profile.engines.zstd_threads,
+                                    on_progress: &|raw, written| {
+                                        emit(ev, &RunEvent::Progress {
+                                            idx: it.idx,
+                                            raw: progress.raw + raw,
+                                            written,
+                                        });
+                                    },
+                                })
+                            })();
+                            match res {
+                                Ok(s) => {
+                                    // #13: record where this nested stream belongs so
+                                    // the restore generator can place it as a named
+                                    // subvolume: `subvol` = the real btrfs name when
+                                    // the subvolume is mounted with a subvol= option
+                                    // (the normal case for data subvolumes), else the
+                                    // mount-path-relative name; `abs` = the original
+                                    // mount path.
+                                    let mut n_extra = base_extra.clone();
+                                    let real = crate::detect::subvol_of(std::path::Path::new(&t.abs_path));
+                                    let sv_name = real.clone().unwrap_or_else(|| t.name.clone());
+                                    if real.is_none() {
+                                        emit(ev, &RunEvent::Note(format!(
+                                            "subvolume {} is not mounted with a subvol= option — restore will place it as '{}' (from its mount path); if fstab uses another name, fix it after restore",
+                                            t.name, sv_name
+                                        )));
+                                    }
+                                    n_extra.insert("subvol".into(), sv_name);
+                                    n_extra.insert("abs".into(), t.abs_path.clone());
+                                    m_entries.push(crate::manifest::MethodEntry {
+                                        engine: "btrfs-send".into(),
+                                        ok: true,
+                                        error: None,
+                                        snapshot: s.snapshot.display().to_string(),
+                                        stream_rel: Some(t.artifact.clone()),
+                                        raw_bytes: Some(s.raw_bytes),
+                                        size_bytes: Some(s.size_bytes),
+                                        archive: None,
+                                        repo: None,
+                                        extra: n_extra,
+                                    });
+                                    progress.raw += s.raw_bytes;
+                                    progress.written += s.size_bytes;
+                                    emit(
+                                        ev,
+                                        &RunEvent::SourceOk {
+                                            idx: it.idx,
+                                            engine: "btrfs-send".into(),
+                                            note: format!(
+                                                "subvolume {}: {} raw → {} compressed ({})",
+                                                t.name,
+                                                engine::human(s.raw_bytes),
+                                                engine::human(s.size_bytes),
+                                                t.artifact
+                                            ),
+                                        },
+                                    );
+                                }
+                                Err(e) => {
+                                    state.any_fail = true;
+                                    m_entries.push(crate::manifest::MethodEntry {
+                                        engine: "btrfs-send".into(),
+                                        ok: false,
+                                        error: Some(format!("{e:#}")),
+                                        snapshot: sub_snap.display().to_string(),
+                                        stream_rel: Some(t.artifact.clone()),
+                                        raw_bytes: None,
+                                        size_bytes: None,
+                                        archive: None,
+                                        repo: None,
+                                        extra: base_extra.clone(),
+                                    });
+                                    emit(ev, &RunEvent::SourceFail {
+                                        idx: it.idx,
+                                        err: format!("subvolume {}: {e:#}", t.name),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            MethodKind::Tar => {
+                let out = day.join(&m.artifact);
+                if let Some(parent) = out.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                emit(
+                    ev,
+                    &RunEvent::SourceStart {
+                        idx: it.idx,
+                        label: it.source.clone(),
+                        engine: "tar".into(),
+                        out_rel: m.artifact.clone(),
+                    },
+                );
+                let name = it.name.clone();
+                let out_c = out.clone();
+                let excludes: Vec<String> = it.excludes.clone();
+                let res = (|| -> anyhow::Result<engine::SentStream> {
+                    engine::tar_stream(&engine::TarStreamConfig {
+                        name: &name,
+                        src,
+                        excludes: &excludes,
+                        out: &out_c,
+                        zstd_level: profile.engines.zstd_level,
+                        zstd_threads: profile.engines.zstd_threads,
+                        on_progress: &|raw, written| {
+                            emit(ev, &RunEvent::Progress {
+                                idx: it.idx,
+                                raw: progress.raw + raw,
+                                written,
+                            });
+                        },
+                    })
+                })();
+                match res {
+                    Ok(s) => {
+                        m_entries.push(crate::manifest::MethodEntry {
+                            engine: "tar".into(),
+                            ok: true,
+                            error: None,
+                            snapshot: s.snapshot.display().to_string(),
+                            stream_rel: Some(m.artifact.clone()),
+                            raw_bytes: Some(s.raw_bytes),
+                            size_bytes: Some(s.size_bytes),
+                            archive: None,
+                            repo: None,
+                            extra: base_extra.clone(),
+                        });
+                        progress.raw += s.raw_bytes;
+                        progress.written += s.size_bytes;
+                        emit(
+                            ev,
+                            &RunEvent::SourceOk {
+                                idx: it.idx,
+                                engine: "tar".into(),
+                                note: format!(
+                                    "{} raw → {} compressed ({})",
+                                    engine::human(s.raw_bytes),
+                                    engine::human(s.size_bytes),
+                                    m.artifact
+                                ),
+                            },
+                        );
+                    }
+                    Err(e) => {
+                        state.any_fail = true;
+                        m_entries.push(crate::manifest::MethodEntry {
+                            engine: "tar".into(),
+                            ok: false,
+                            error: Some(format!("{e:#}")),
+                            snapshot: src.display().to_string(),
+                            stream_rel: Some(m.artifact.clone()),
+                            raw_bytes: None,
+                            size_bytes: None,
+                            archive: None,
+                            repo: None,
+                            extra: base_extra.clone(),
+                        });
+                        emit(ev, &RunEvent::SourceFail { idx: it.idx, err: format!("{e:#}") });
+                    }
+                }
+            }
+            MethodKind::Borg => {
+                let bc = profile.methods.borg.as_ref().expect("validated in build_plan");
+                emit(
+                    ev,
+                    &RunEvent::SourceStart {
+                        idx: it.idx,
+                        label: it.source.clone(),
+                        engine: "borg".into(),
+                        out_rel: format!("{}::{}", bc.repo.display(), m.artifact),
+                    },
+                );
+                let cfg = crate::borg::BorgCreateConfig {
+                    repo: bc.repo.clone(),
+                    passphrase_file: bc.passphrase_file.clone(),
+                    snapshot: src.to_path_buf(),
+                    archive: m.artifact.clone(),
+                    compression: bc.compression.clone(),
+                    excludes: it.excludes.clone(),
+                };
+                match crate::borg::create(&cfg) {
+                    Ok((pass, bootstrapped)) => {
+                        state.any_borg_ok = true;
+                        state.borg_pass = pass;
+                        if bootstrapped {
+                            state.borg_bootstrapped = true;
+                            emit(
+                                ev,
+                                &RunEvent::Note(format!(
+                                    "⚠ NEW borg passphrase generated at {} (0400) — it is the \
+                                     only key to this repo alongside the drive; store it safely",
+                                    bc.passphrase_file.display()
+                                )),
+                            );
+                        }
+                        m_entries.push(crate::manifest::MethodEntry {
+                            engine: "borg".into(),
+                            ok: true,
+                            error: None,
+                            snapshot: src.display().to_string(),
+                            stream_rel: None,
+                            raw_bytes: None,
+                            size_bytes: None,
+                            archive: Some(m.artifact.clone()),
+                            repo: Some(bc.repo.display().to_string()),
+                            extra: base_extra.clone(),
+                        });
+                        emit(
+                            ev,
+                            &RunEvent::SourceOk {
+                                idx: it.idx,
+                                engine: "borg".into(),
+                                note: format!("archive {} in {}", m.artifact, bc.repo.display()),
+                            },
+                        );
+                    }
+                    Err(e) => {
+                        state.any_fail = true;
+                        m_entries.push(crate::manifest::MethodEntry {
+                            engine: "borg".into(),
+                            ok: false,
+                            error: Some(format!("{e:#}")),
+                            snapshot: src.display().to_string(),
+                            stream_rel: None,
+                            raw_bytes: None,
+                            size_bytes: None,
+                            archive: Some(m.artifact.clone()),
+                            repo: Some(bc.repo.display().to_string()),
+                            extra: base_extra.clone(),
+                        });
+                        emit(ev, &RunEvent::SourceFail { idx: it.idx, err: format!("{e:#}") });
+                    }
+                }
+            }
+            MethodKind::Squashfs => {
+                let out = day.join(&m.artifact);
+                if let Some(parent) = out.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                emit(
+                    ev,
+                    &RunEvent::SourceStart {
+                        idx: it.idx,
+                        label: it.source.clone(),
+                        engine: "squashfs".into(),
+                        out_rel: m.artifact.clone(),
+                    },
+                );
+                let name = it.name.clone();
+                let out_c = out.clone();
+                let ladders = engine::squashfs_excludes(&it.excludes);
+                let res = (|| -> anyhow::Result<engine::SentStream> {
+                    engine::squashfs(&engine::SquashfsConfig {
+                        name: &name,
+                        src,
+                        excludes: &ladders,
+                        out: &out_c,
+                        zstd_level: profile.engines.zstd_level,
+                        on_progress: &|raw, written| {
+                            emit(ev, &RunEvent::Progress {
+                                idx: it.idx,
+                                raw: progress.raw + raw,
+                                written,
+                            });
+                        },
+                    })
+                })();
+                match res {
+                    Ok(s) => {
+                        m_entries.push(crate::manifest::MethodEntry {
+                            engine: "squashfs".into(),
+                            ok: true,
+                            error: None,
+                            snapshot: s.snapshot.display().to_string(),
+                            stream_rel: Some(m.artifact.clone()),
+                            raw_bytes: Some(s.raw_bytes),
+                            size_bytes: Some(s.size_bytes),
+                            archive: None,
+                            repo: None,
+                            extra: base_extra.clone(),
+                        });
+                        progress.raw += s.raw_bytes;
+                        progress.written += s.size_bytes;
+                        emit(
+                            ev,
+                            &RunEvent::SourceOk {
+                                idx: it.idx,
+                                engine: "squashfs".into(),
+                                note: format!(
+                                    "{} raw → {} imaged ({})",
+                                    engine::human(s.raw_bytes),
+                                    engine::human(s.size_bytes),
+                                    m.artifact
+                                ),
+                            },
+                        );
+                    }
+                    Err(e) => {
+                        state.any_fail = true;
+                        m_entries.push(crate::manifest::MethodEntry {
+                            engine: "squashfs".into(),
+                            ok: false,
+                            error: Some(format!("{e:#}")),
+                            snapshot: src.display().to_string(),
+                            stream_rel: Some(m.artifact.clone()),
+                            raw_bytes: None,
+                            size_bytes: None,
+                            archive: None,
+                            repo: None,
+                            extra: base_extra.clone(),
+                        });
+                        emit(ev, &RunEvent::SourceFail { idx: it.idx, err: format!("{e:#}") });
+                    }
+                }
+            }
+        // (only the four packagers exist — the match above is exhaustive)
+        }
     }
     Ok(())
 }
