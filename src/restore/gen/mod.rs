@@ -1,0 +1,764 @@
+//! RESTORE.sh generation: `collect` reads + validates one backup day
+//! into a `GenCtx`, `generate` emits the script section by section.
+
+use std::path::{Path, PathBuf};
+use anyhow::{bail, Context, Result};
+use crate::restore::artifacts::{pick_role, unpack_artifact};
+use crate::restore::aux::{plan_aux, AuxPlan};
+use crate::restore::model::{capture_rel_of, find_kind, find_method,
+    first_ok_artifact, MManifest, MSource, PartitionInfo};
+
+mod aux;
+mod content;
+mod script;
+mod tail;
+use aux::{bash_aux};
+use content::{bash_boot_content, bash_creds, bash_mount_os};
+use script::{bash_args, bash_bootstrap, bash_confirm, bash_filesystems,
+    bash_head, bash_safety, bash_wipe_layout};
+use tail::{bash_chroot, bash_finish, bash_nvram};
+
+/// Everything `generate` reads out of the day dir, handed to each `bash_*`
+/// section builder. Pure data: all I/O happens in `collect`, the builders
+/// only assemble the script text.
+pub(crate) struct GenCtx {
+    pub(crate) day_dir: PathBuf,
+    pub(crate) m: MManifest,
+    pub(crate) layout: String,
+    pub(crate) info: PartitionInfo,
+    pub(crate) nvram: Option<String>,
+    pub(crate) creds_restore: Option<(String, String)>,
+    pub(crate) os_engine: String,
+    pub(crate) os_rel: String,
+    pub(crate) root_subvol: Option<String>,
+    /// how many nested OS subvolume streams the day carries (placement
+    /// strings for both btrfs shapes are precomputed below)
+    pub(crate) os_nested_count: usize,
+    pub(crate) nested_recv_top: String,
+    pub(crate) nested_recv_mroot: String,
+    pub(crate) aux_plans: Vec<AuxPlan>,
+    pub(crate) boot_blocks: String,
+    pub(crate) root_num: u32,
+    pub(crate) efi_num: Option<u32>,
+    pub(crate) boot_num: Option<u32>,
+    pub(crate) disk_dev: String,
+    pub(crate) size_str: String,
+}
+
+/// Read + validate everything the restore script needs from one backup day.
+///
+/// Three-tier lookup per artifact (capture dir -> keel/2 legacy stream ->
+/// unpacked packaged artifact), then classification of the OS root and every
+/// aux source. The section builders downstream do zero I/O.
+fn collect(day_dir: &Path) -> Result<GenCtx> {
+    let manifest_path = day_dir.join("manifest.yaml");
+    let mtext = std::fs::read_to_string(&manifest_path)
+        .with_context(|| format!("reading {}", manifest_path.display()))?;
+    let m: MManifest =
+        serde_yaml::from_str(&mtext).context("parsing manifest.yaml (not a keel day dir?)")?;
+
+    // --- bare-metal set (required) ------------------------------------------
+    // keel/3: the capture dir holds the flat files (gpt.txt, gpt.info.yaml,
+    // nvram.txt, etc/shadow, …); the methods are packagers around it.
+    // keel/2: the artifact itself was the file (engine names gpt/efi-nvram/
+    // creds). Both are supported below.
+    let gpt_entry: &MSource = if let Some(s) = find_kind(&m.entries, "gpt") {
+        s
+    } else {
+        find_method(&m.entries, "gpt").map(|(s, _)| s).context(
+            "no successful `gpt` capture in this day — re-run the backup with a gpt source before generating a restore script",
+        )?
+    };
+
+    let mut layout: Option<String> = None;
+    let mut info: Option<PartitionInfo> = None;
+
+    // 1) keel/3 capture dir — the plain files, no unpacking needed.
+    if let Some(cap) = capture_rel_of(gpt_entry) {
+        let lp = day_dir.join(&cap).join("gpt.txt");
+        let ip = day_dir.join(&cap).join("gpt.info.yaml");
+        if lp.exists() && ip.exists() {
+            layout = Some(
+                std::fs::read_to_string(&lp)
+                    .with_context(|| format!("reading GPT layout {}", lp.display()))?,
+            );
+            info = Some(
+                serde_yaml::from_str(
+                    &std::fs::read_to_string(&ip)
+                        .with_context(|| format!("reading partition info {}", ip.display()))?,
+                )
+                .with_context(|| format!("parsing {}", ip.display()))?,
+            );
+        }
+    }
+    // 2) keel/2 legacy: the artifact itself was the layout file.
+    if layout.is_none() {
+        if let Some((_, m2)) = find_method(&m.entries, "gpt") {
+            let layout_rel = m2.stream_rel.clone().unwrap();
+            let info_rel = m2.extra.get("info_rel").cloned().unwrap_or_else(|| {
+                layout_rel
+                    .strip_suffix(".txt")
+                    .unwrap_or(&layout_rel)
+                    .to_string()
+                    + ".info.yaml"
+            });
+            let lp = day_dir.join(&layout_rel);
+            let ip = day_dir.join(&info_rel);
+            layout = Some(
+                std::fs::read_to_string(&lp)
+                    .with_context(|| format!("reading GPT layout {}", lp.display()))?,
+            );
+            info = Some(
+                serde_yaml::from_str(
+                    &std::fs::read_to_string(&ip)
+                        .with_context(|| format!("reading partition info {}", ip.display()))?,
+                )
+                .with_context(|| format!("parsing {}", ip.display()))?,
+            );
+        }
+    }
+    // 3) capture dir was pruned — unpack the packaged artifact.
+    if layout.is_none() {
+        let (eng, art) = first_ok_artifact(gpt_entry)
+            .context("no gpt layout available (capture dir gone and no restorable artifact)")?;
+        if eng == "borg" {
+            bail!(
+                "gpt capture only exists as a borg archive — the offline RESTORE.sh cannot reach borg. Extract it first (`borg extract <repo>::<archive> <dir>`) or re-run the backup with methods: [tar]"
+            );
+        }
+        let tmp = day_dir.join(format!(".keel-unpack-{}", gpt_entry.name));
+        let _ = std::fs::remove_dir_all(&tmp);
+        unpack_artifact(&eng, &day_dir.join(&art), &tmp)?;
+        layout = Some(
+            std::fs::read_to_string(tmp.join("gpt.txt"))
+                .context("reading gpt.txt from the unpacked artifact")?,
+        );
+        info = Some(
+            serde_yaml::from_str(
+                &std::fs::read_to_string(tmp.join("gpt.info.yaml"))
+                    .context("reading gpt.info.yaml from the unpacked artifact")?,
+            )
+            .context("parsing gpt.info.yaml from the unpacked artifact")?,
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+    let layout = layout.context("no GPT layout found in this day")?;
+    let info = info.context("no partition info found in this day")?;
+
+    // EFI NVRAM (best effort — optional) — same three-tier lookup.
+    let efi_entry: Option<&MSource> = find_kind(&m.entries, "efi").or_else(|| {
+        find_method(&m.entries, "efi-nvram").map(|(s, _)| s)
+    });
+    let nvram: Option<String> = if let Some(s) = efi_entry {
+        let mut out = None;
+        if let Some(cap) = capture_rel_of(s) {
+            let p = day_dir.join(&cap).join("nvram.txt");
+            if p.exists() {
+                out = Some(
+                    std::fs::read_to_string(&p)
+                        .with_context(|| format!("reading captured NVRAM {}", p.display()))?,
+                );
+            }
+        }
+        if out.is_none() {
+            if let Some((_, m2)) = find_method(&m.entries, "efi-nvram") {
+                if let Some(rel) = &m2.stream_rel {
+                    out = Some(
+                        std::fs::read_to_string(day_dir.join(rel)).context("reading captured NVRAM")?,
+                    );
+                }
+            }
+        }
+        if out.is_none() {
+            if let Some((eng, art)) = first_ok_artifact(s) {
+                if eng != "borg" {
+                    let tmp = day_dir.join(format!(".keel-unpack-efi-{}", s.name));
+                    let _ = std::fs::remove_dir_all(&tmp);
+                    if unpack_artifact(&eng, &day_dir.join(&art), &tmp).is_ok() {
+                        out = std::fs::read_to_string(tmp.join("nvram.txt")).ok();
+                    }
+                    let _ = std::fs::remove_dir_all(&tmp);
+                }
+            }
+        }
+        out
+    } else {
+        None
+    };
+
+    // Credentials: the restore command depends on the artifact's engine.
+    let creds_entry: Option<&MSource> = find_kind(&m.entries, "creds").or_else(|| {
+        find_method(&m.entries, "creds").map(|(s, _)| s)
+    });
+    let creds_restore: Option<(String, String)> = if let Some(s) = creds_entry {
+        // keel/2 legacy: the artifact itself is the creds tar.zst.
+        if let Some((_, m2)) = find_method(&m.entries, "creds") {
+            let rel = m2.stream_rel.clone().unwrap();
+            Some((
+                rel.clone(),
+                format!("keel_pv \"{rel}\" | zstd -dc | tar -x -C \"$MROOT\" --numeric-owner"),
+            ))
+        } else if let Some((eng, art)) = first_ok_artifact(s) {
+            match eng.as_str() {
+                "tar" => Some((
+                    art.clone(),
+                    format!("keel_pv \"{art}\" | zstd -dc | tar -x -C \"$MROOT\" --numeric-owner"),
+                )),
+                "squashfs" => Some((art.clone(), format!("unsquashfs -d \"$MROOT\" \"{art}\""))),
+                "btrfs-send" => Some((art.clone(), format!(
+                    "if command -v btrfs >/dev/null 2&1; then\n\
+                     BTRFS_CAP=\"$MROOT/.keel-creds-cap\"\n\
+                     mkdir -p \"$BTRFS_CAP\"\n\
+                     keel_pv \"{art}\" | zstd -dc | btrfs receive \"$BTRFS_CAP\"\n\
+                     CAPDIR=$(find \"$BTRFS_CAP\" -maxdepth 1 -mindepth 1 -type d | head -n1)\n\
+                     [ -n \"$CAPDIR\" ] && cp -aT \"$CAPDIR/.\" \"$MROOT/\"\n\
+                     rm -rf \"$BTRFS_CAP\"\n\
+                     else\n\
+                     echo \"  (btrfs tools missing — the creds capture is a btrfs stream; extract it on a btrfs host and copy etc/shadow etc. into $MROOT)\"\n\
+                     fi"
+                ))),
+                other => {
+                    eprintln!(
+                        "note: the creds capture is only a `{other}` archive — the offline RESTORE.sh cannot extract it; re-run the backup with methods: [tar] for the creds source"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    // --- OS content (the thing this restore actually saves a life with) -----
+    let os = m.entries.iter().find(|s| s.source == "/").and_then(|s| {
+        for e in ["btrfs-send", "squashfs", "tar"] {
+            if let Some(m2) = s
+                .methods
+                .iter()
+                .find(|m2| m2.ok && m2.engine == e && m2.stream_rel.is_some())
+            {
+                return Some((e.to_string(), m2.stream_rel.clone().unwrap()));
+            }
+        }
+        None
+    });
+    let (os_engine, os_rel) = os.context("no restorable OS capture (source `/` with btrfs-send, squashfs or tar) in this day")?;
+
+    // Step 7: the subvolume name fstab's `subvol=` expects for the OS root
+    // (None = top-level). The restore renames the received stream to this so
+    // the first boot finds it instead of panicking over a missing subvol.
+    let os_entry = m.entries.iter().find(|s| s.source == "/");
+    let root_subvol: Option<String> = os_entry
+        .and_then(|s| s.subvol.clone())
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+
+    // #13 (decision 3): nested streams of the OS source — extra subvolumes
+    // captured as `<name>--<slug>.zst`. Each becomes a named subvolume on
+    // the target filesystem: `extra.subvol` carries the real btrfs name
+    // recorded at capture time; old manifests fall back to the slug (the
+    // capture slugified '/' to '_', so this is ambiguous for names that
+    // contain '_' — documented degradation, not corruption).
+    let os_nested: Vec<(String, String)> = os_entry
+        .map(|s| {
+            s.methods
+                .iter()
+                .filter(|m2| m2.ok && m2.engine == "btrfs-send")
+                .filter_map(|m2| {
+                    let rel = m2.stream_rel.as_deref()?;
+                    if rel == os_rel {
+                        return None; // the root stream — handled by the main path
+                    }
+                    let name = m2.extra.get("subvol").cloned().or_else(|| {
+                        let file = rel.rsplit('/').next().unwrap_or(rel);
+                        let (_, slug) = file.rsplit_once("--")?;
+                        Some(slug.strip_suffix(".zst")?.replace('_', "/"))
+                    })?;
+                    Some((rel.to_string(), name))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    // placement lines for the two btrfs shapes: TOPMNT (named root, fs top
+    // mounted separately) and $MROOT (top-level root, fs top IS the mount).
+    let nested_recv_top: String = os_nested
+        .iter()
+        .map(|(rel, name)| format!("keel_recv_rename \"{rel}\" \"$TOPMNT\" \"{name}\"\n"))
+        .collect();
+    let nested_recv_mroot: String = os_nested
+        .iter()
+        .map(|(rel, name)| format!("keel_recv_rename \"{rel}\" \"$MROOT\" \"{name}\"\n"))
+        .collect();
+
+    // Step 7: classify every other capturable tree source (same-fs subvolume
+    // → rename in place; separate filesystem → fresh target disks; anything
+    // else → a manual hint). The OS-root filesystem UUID is what separates
+    // "same fs, rename" from "separate fs, build fresh".
+    let root_uuid: Option<String> = os_entry.and_then(|s| s.fs.as_ref()).map(|f| f.uuid.clone());
+    let aux_plans = plan_aux(&m.entries, root_uuid.as_deref());
+
+    // boot/efi content trees (captured under /boot)
+    let mut boot_blocks = String::new();
+    for s in m.entries.iter().filter(|s| s.source.starts_with("/boot") && s.source != "/") {
+        for e in ["squashfs", "tar"] {
+            if let Some(m2) = s
+                .methods
+                .iter()
+                .find(|m2| m2.ok && m2.engine == e && m2.stream_rel.is_some())
+            {
+                let rel = m2.stream_rel.clone().unwrap();
+                let target = format!("$MROOT/{}", s.source.trim_start_matches('/'));
+                let cmd = match e {
+                    "squashfs" => format!("unsquashfs -d \"{target}\" \"{rel}\""),
+                    _ => format!("keel_pv \"{rel}\" | zstd -dc | tar -x -C \"{target}\" --numeric-owner"),
+                };
+                boot_blocks.push_str(&format!(
+                    "if [ -f \"{rel}\" ]; then\n    step \"restoring {src} → {target}\"\n    {cmd}\nelse\n    echo \"  (no {e} capture for {src} — skipped)\"\nfi\n",
+                    rel = rel,
+                    src = s.source,
+                    target = target,
+                    cmd = cmd,
+                    e = e,
+                ));
+            }
+        }
+    }
+
+    // --- partition roles ------------------------------------------------------
+    let root = pick_role(&info.partitions, "root", &["btrfs", "ext4", "xfs"])
+        .context("no root partition in the captured layout (add role hints to the gpt source?)")?;
+    let efi = pick_role(&info.partitions, "efi", &["vfat"]);
+    let boot = pick_role(&info.partitions, "boot", &["ext4", "xfs"])
+        .filter(|p| p.num != root.num);
+
+    let disk_base = info.disk.strip_prefix("/dev/").unwrap_or(&info.disk);
+    let disk_dev = format!("/dev/{}", disk_base);
+    let size_str = info
+        .size_bytes
+        .map(|b| crate::engine::human(b))
+        .unwrap_or_else(|| "?".into());
+
+
+    // partition numbers first: root/efi/boot borrow `info`, which moves below
+    let root_num = root.num;
+    let efi_num = efi.map(|p| p.num);
+    let boot_num = boot.map(|p| p.num);
+    let ctx = GenCtx {
+        day_dir: day_dir.to_path_buf(),
+        m,
+        layout,
+        info,
+        nvram,
+        creds_restore,
+        os_engine,
+        os_rel,
+        root_subvol,
+        os_nested_count: os_nested.len(),
+        nested_recv_top,
+        nested_recv_mroot,
+        aux_plans,
+        boot_blocks,
+        root_num,
+        efi_num,
+        boot_num,
+        disk_dev,
+        size_str,
+    };
+    Ok(ctx)
+}
+
+/// Generate the complete RESTORE.sh for one backup day: collect everything
+/// from the day dir, then emit the script section by section.
+pub fn generate(day_dir: &Path) -> Result<String> {
+    let ctx = collect(day_dir)?;
+    let mut s = String::new();
+    s.push_str(&bash_head(&ctx));
+    s.push_str(&bash_args());
+    s.push_str(&bash_bootstrap(&ctx));
+    s.push_str(&bash_safety());
+    s.push_str(&bash_confirm(&ctx));
+    s.push_str(&bash_wipe_layout(&ctx));
+    s.push_str(&bash_filesystems(&ctx));
+    s.push_str(&bash_mount_os(&ctx));
+    s.push_str(&bash_boot_content(&ctx));
+    s.push_str(&bash_creds(&ctx));
+    s.push_str(&bash_aux(&ctx));
+    s.push_str(&bash_chroot());
+    s.push_str(&bash_nvram(&ctx));
+    s.push_str(&bash_finish());
+    Ok(s)
+}
+
+/// Synthetic day dir: manifest + gpt capture files (generate() reads the
+/// manifest and the gpt layout, never the stream contents).
+#[cfg(test)]
+pub(crate) fn synth_day(tag: &str, manifest: &str) -> std::path::PathBuf {
+    let day = std::env::temp_dir().join(format!("keel-gen-test-{}-{}", std::process::id(), tag));
+    let _ = std::fs::remove_dir_all(&day);
+    std::fs::create_dir_all(day.join("boot/gpt-test")).unwrap();
+    std::fs::write(day.join("boot/gpt-test/gpt.txt"), "label: gpt\n").unwrap();
+    std::fs::write(
+        day.join("boot/gpt-test/gpt.info.yaml"),
+        r#"disk: /dev/test
+size_bytes: 1000000000
+partitions:
+- num: 1
+  start: 2048
+  size: 1000000
+  fstype: vfat
+  uuid: AAAA-1111
+  role: efi
+- num: 2
+  start: 1024000
+  size: 1000000
+  fstype: ""
+  role: swap
+- num: 3
+  start: 2048000
+  size: 900000000
+  fstype: btrfs
+  uuid: BBBB-2222
+  role: root
+"#,
+    )
+    .unwrap();
+    std::fs::write(day.join("manifest.yaml"), manifest).unwrap();
+    day
+}
+
+/// Like synth_day, but the GPT capture omits per-partition uuids — the
+/// real keel/3 shape, where identities come only from the manifest.
+#[cfg(test)]
+pub(crate) fn synth_day_nouuid(tag: &str, manifest: &str) -> std::path::PathBuf {
+    let day = std::env::temp_dir().join(format!("keel-gen-test-{}-{}", std::process::id(), tag));
+    let _ = std::fs::remove_dir_all(&day);
+    std::fs::create_dir_all(day.join("boot/gpt-test")).unwrap();
+    std::fs::write(day.join("boot/gpt-test/gpt.txt"), "label: gpt\n").unwrap();
+    std::fs::write(
+        day.join("boot/gpt-test/gpt.info.yaml"),
+        r#"disk: /dev/test
+size_bytes: 1000000000
+partitions:
+- num: 1
+  start: 2048
+  size: 1000000
+  fstype: vfat
+  role: efi
+- num: 2
+  start: 1024000
+  size: 1000000
+  fstype: ""
+  role: swap
+- num: 3
+  start: 2048000
+  size: 900000000
+  fstype: btrfs
+  role: root
+"#,
+    )
+    .unwrap();
+    std::fs::write(day.join("manifest.yaml"), manifest).unwrap();
+    day
+}
+
+/// Day dir with an efi/NVRAM capture added to the OS_GPT shape. The
+/// loaders' GPT uuid AAAA-1111 maps to partition 1 (the ESP).
+#[cfg(test)]
+pub(crate) fn synth_day_nvram(tag: &str) -> std::path::PathBuf {
+    let mut day = synth_day(tag, OS_GPT_MANIFEST);
+    let manifest = OS_GPT_MANIFEST.replace(
+        "- name: gpt\n",
+        "- name: efi\n  source: efi\n  category: os\n  kind: efi\n  methods:\n  - engine: efi-nvram\n    ok: true\n    extra:\n      capture_rel: boot/efi-nvram\n- name: gpt\n",
+    );
+    std::fs::write(day.join("manifest.yaml"), manifest).unwrap();
+    std::fs::create_dir_all(day.join("boot/efi-nvram")).unwrap();
+    std::fs::write(
+        day.join("boot/efi-nvram/nvram.txt"),
+        "BootOrder: 0001,0000,0002\n\
+         Boot0001* fedora\tHD(1,GPT,AAAA-1111,0x1000,0x90000)/File(\\EFI\\fedora\\shimx64.efi)\n\
+         Boot0002* UEFI OS\tHD(1,GPT,AAAA-1111,0x800,0x100000)/File(\\EFI\\BOOT\\BOOTX64.EFI)\n",
+    )
+    .unwrap();
+    day
+}
+
+#[cfg(test)]
+pub(crate) const OS_GPT_MANIFEST: &str = r#"host: test
+completed_utc: 2026-01-01T00:00:00Z
+complete: true
+entries:
+- name: rootfs
+  source: /
+  category: os
+  kind: tree
+  methods:
+  - engine: btrfs-send
+    ok: true
+    stream_rel: os/rootfs.zst
+- name: gpt
+  source: gpt
+  category: boot
+  kind: gpt
+  methods:
+  - engine: plain
+    ok: true
+    extra:
+      capture_rel: boot/gpt-test
+"#;
+
+/// Real bedroom-pc shape: keel/3 capture without uuids, identities in
+/// the manifest `fs:` blocks with member device paths.
+#[cfg(test)]
+pub(crate) const FS_IDENT_MANIFEST: &str = r#"host: test
+completed_utc: 2026-01-01T00:00:00Z
+complete: true
+entries:
+- name: rootfs
+  source: /
+  category: os
+  kind: tree
+  fs:
+    fstype: btrfs
+    uuid: 627aed4d-8373-4a13-8085-e35c19b8f6c3
+    label: fedora
+    members:
+    - device: /dev/nvme0n1p3
+  methods:
+  - engine: btrfs-send
+    ok: true
+    stream_rel: os/rootfs.zst
+- name: esp
+  source: /boot/efi
+  category: boot
+  kind: tree
+  fs:
+    fstype: vfat
+    uuid: 3212-5144
+    members:
+    - device: /dev/nvme0n1p1
+  methods:
+  - engine: tar
+    ok: true
+    stream_rel: boot/esp.tar.zst
+- name: gpt
+  source: gpt
+  category: boot
+  kind: gpt
+  methods:
+  - engine: plain
+    ok: true
+    extra:
+      capture_rel: boot/gpt-test
+"#;
+
+#[cfg(test)]
+pub(crate) const NESTED_MANIFEST: &str = r#"host: test
+completed_utc: 2026-01-01T00:00:00Z
+complete: true
+entries:
+- name: rootfs
+  source: /
+  category: os
+  kind: tree
+  subvol: root
+  methods:
+  - engine: btrfs-send
+    ok: true
+    stream_rel: os/rootfs.zst
+  - engine: btrfs-send
+    ok: true
+    stream_rel: os/rootfs--mnt_data.zst
+    extra:
+      subvol: mnt/data
+      abs: /mnt/data
+  - engine: btrfs-send
+    ok: false
+    stream_rel: os/rootfs--swap.zst
+    error: snapshot failed
+- name: gpt
+  source: gpt
+  category: boot
+  kind: gpt
+  methods:
+  - engine: plain
+    ok: true
+    extra:
+      capture_rel: boot/gpt-test
+"#;
+
+/// A day where `/` was captured ONLY with tar (methods: [tar], or a root
+/// keel could not stream). The restore must mount the partition plainly
+/// and unpack the archive into it — no btrfs receive, no subvol mounts.
+#[cfg(test)]
+pub(crate) const TAR_ROOT_MANIFEST: &str = r#"host: test
+completed_utc: 2026-01-01T00:00:00Z
+complete: true
+entries:
+- name: rootfs
+  source: /
+  category: os
+  kind: tree
+  fs:
+    fstype: btrfs
+    uuid: BBBB-2222
+    members:
+    - device: /dev/nvme0n1p3
+  methods:
+  - engine: tar
+    ok: true
+    stream_rel: os/rootfs.tar.zst
+- name: gpt
+  source: gpt
+  category: boot
+  kind: gpt
+  methods:
+  - engine: plain
+    ok: true
+    extra:
+      capture_rel: boot/gpt-test
+"#;
+
+/// Packaged-only day (TODO #19): root as tar, same-fs `home` as tar and
+/// `srv` as squashfs — no btrfs streams anywhere. Every source must still
+/// land fully automatically.
+#[cfg(test)]
+pub(crate) const PACKAGED_HOME_MANIFEST: &str = r#"host: test
+completed_utc: 2026-01-01T00:00:00Z
+complete: true
+entries:
+- name: rootfs
+  source: /
+  category: os
+  kind: tree
+  subvol: root
+  fs:
+    fstype: btrfs
+    uuid: BBBB-2222
+    members:
+    - device: /dev/nvme0n1p3
+  methods:
+  - engine: tar
+    ok: true
+    stream_rel: os/rootfs.tar.zst
+- name: home
+  source: /home
+  category: home
+  kind: tree
+  subvol: home
+  fs:
+    fstype: btrfs
+    uuid: BBBB-2222
+    members:
+    - device: /dev/nvme0n1p3
+  methods:
+  - engine: tar
+    ok: true
+    stream_rel: home/home.tar.zst
+- name: srv
+  source: /srv
+  category: extra
+  kind: tree
+  subvol: srv
+  fs:
+    fstype: btrfs
+    uuid: BBBB-2222
+    members:
+    - device: /dev/nvme0n1p3
+  methods:
+  - engine: squashfs
+    ok: true
+    stream_rel: extra/srv.squashfs
+- name: gpt
+  source: gpt
+  category: boot
+  kind: gpt
+  methods:
+  - engine: plain
+    ok: true
+    extra:
+      capture_rel: boot/gpt-test
+"#;
+
+/// Separate-device trees captured with tar only: an ext4 tree (fresh
+/// single-device target) and a btrfs tree (fresh target, named subvolume).
+/// Identities must be stamped with valid flags; archives unpacked.
+#[cfg(test)]
+pub(crate) const SEPARATE_FS_MANIFEST: &str = r#"host: test
+completed_utc: 2026-01-01T00:00:00Z
+complete: true
+entries:
+- name: rootfs
+  source: /
+  category: os
+  kind: tree
+  subvol: root
+  fs:
+    fstype: btrfs
+    uuid: BBBB-2222
+    members:
+    - device: /dev/nvme0n1p3
+  methods:
+  - engine: btrfs-send
+    ok: true
+    stream_rel: os/rootfs.zst
+- name: oldroot
+  source: /mnt/old-root
+  category: extra
+  kind: tree
+  fs:
+    fstype: ext4
+    uuid: d00d0000-1111-2222-3333-444444444444
+    label: oldroot
+    members:
+    - device: /dev/sda2
+  methods:
+  - engine: tar
+    ok: true
+    stream_rel: extra/oldroot.tar.zst
+- name: mntdata
+  source: /mnt/data
+  category: extra
+  kind: tree
+  subvol: data
+  fs:
+    fstype: btrfs
+    uuid: 4e9169ee-0de2-4cb8-bab9-a1b109ea26cc
+    members:
+    - device: /dev/nvme1n1p4
+  methods:
+  - engine: tar
+    ok: true
+    stream_rel: extra/mnt_data.tar.zst
+- name: gpt
+  source: gpt
+  category: boot
+  kind: gpt
+  methods:
+  - engine: plain
+    ok: true
+    extra:
+      capture_rel: boot/gpt-test
+"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn os_engine_priority_prefers_btrfs_send_over_packaged() {
+        // Same day with BOTH a btrfs stream and a tar archive for `/`:
+        // btrfs-send wins (exact fs semantics), tar stays the fallback.
+        let m = TAR_ROOT_MANIFEST.replace(
+            "  - engine: tar\n    ok: true\n    stream_rel: os/rootfs.tar.zst\n",
+            "  - engine: tar\n    ok: true\n    stream_rel: os/rootfs.tar.zst\n  - engine: btrfs-send\n    ok: true\n    stream_rel: os/rootfs-send.zst\n",
+        );
+        let day = synth_day("tar-prio", &m);
+        let s = generate(&day).unwrap();
+        let _ = std::fs::remove_dir_all(&day);
+        assert!(s.contains("btrfs receive"), "btrfs-send wins the priority");
+        assert!(!s.contains("os/rootfs.tar.zst"), "the tar fallback must not also be placed");
+        assert!(!s.contains("tar -x -C \"$MROOT\""), "no tar unpack when btrfs-send exists");
+    }
+}

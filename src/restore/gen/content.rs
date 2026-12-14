@@ -1,0 +1,279 @@
+//! RESTORE.sh sections: OS-root mount + content restore (btrfs receive
+//! / tar / squashfs), boot content, credentials snapshot.
+
+use crate::restore::aux::AuxPlan;
+use crate::restore::gen::GenCtx;
+use crate::restore::helpers::RECV_HELPER;
+
+/// OS root restore: btrfs receive (+ rename for named subvols), squashfs or
+/// tar, plus the /boot and /boot/efi mounts.
+pub(crate) fn bash_mount_os(ctx: &GenCtx) -> String {
+    let mut s = String::new();
+    let mut mount_extra = String::new();
+    if let Some(num) = ctx.boot_num {
+        mount_extra.push_str(&format!(
+            "mkdir -p \"$MROOT/boot\"\nmount \"${{DISK}}p{num}\" \"$MROOT/boot\"\n"
+        ));
+    }
+    if let Some(num) = ctx.efi_num {
+        mount_extra.push_str(&format!(
+            "mkdir -p \"$MROOT/boot/efi\"\nmount \"${{DISK}}p{num}\" \"$MROOT/boot/efi\"\n"
+        ));
+    }
+
+    // Step 7: preserve the captured subvolume name for the OS root. A named
+    // subvolume is received into a scratch top-level mount, renamed to the
+    // captured name, then mounted at $MROOT — so fstab's `subvol=<name>`
+    // resolves on first boot. Top-level btrfs roots, squashfs and tar keep
+    // the legacy receive-and-flatten / unpack path.
+    // The receive+rename helper is needed for a named-subvolume OS root, any
+    // same-fs aux subvolume (IntoRoot), and any separate-fs capture that was
+    // itself a named subvolume (FreshFs{subvol:Some}). Push it once, up front.
+    let aux_needs_recv = ctx.aux_plans.iter().any(|p| {
+        matches!(p, AuxPlan::IntoRoot { .. })
+            || matches!(p, AuxPlan::FreshFs { subvol: Some(_), .. })
+    });
+    if (ctx.os_engine == "btrfs-send" && ctx.root_subvol.is_some()) || aux_needs_recv || ctx.os_nested_count > 0 {
+        s.push_str(RECV_HELPER);
+    }
+    if ctx.os_engine == "btrfs-send" {
+        if let Some(sv) = &ctx.root_subvol {
+            s.push_str(&format!(
+                "
+# --- MOUNT + RESTORE OS (named subvolume '{sv}') ---------------------------------------
+MROOT=/mnt/keel-root
+say \"restoring the operating system onto ${{DISK}}p{rootnum} (btrfs subvolume '{sv}')\"
+TOPMNT=/mnt/keel-top
+mkdir -p \"$TOPMNT\"
+mount -o subvolid=5 \"${{DISK}}p{rootnum}\" \"$TOPMNT\"
+keel_recv_rename \"{os_rel}\" \"$TOPMNT\" \"{sv}\"
+{nested_recv}umount \"$TOPMNT\" && rm -rf \"$TOPMNT\"
+mkdir -p \"$MROOT\"
+mount -o subvol={sv} \"${{DISK}}p{rootnum}\" \"$MROOT\"
+{mount_extra}
+",
+                sv = sv,
+                rootnum = ctx.root_num,
+                os_rel = ctx.os_rel,
+                nested_recv = ctx.nested_recv_top,
+                mount_extra = mount_extra,
+            ));
+        } else {
+            let mount_os = format!(
+                "keel_pv \"{rel}\" | zstd -dc | btrfs receive \"$MROOT\"\n\
+                 RECV=$(find \"$MROOT\" -maxdepth 1 -mindepth 1 -type d | head -n1)\n\
+                 if [ -n \"$RECV\" ]; then cp -aT \"$RECV\" \"$MROOT\"; rm -rf \"$RECV\"; fi\n\
+                 {nested}",
+                rel = ctx.os_rel,
+                nested = ctx.nested_recv_mroot,
+            );
+            s.push_str(&format!(
+                "
+# --- MOUNT + RESTORE OS (top-level btrfs) ---------------------------------------------
+MROOT=/mnt/keel-root
+say \"restoring the operating system onto ${{DISK}}p{rootnum} (btrfs, top level)\"
+mkdir -p \"$MROOT\"
+mount -o subvolid=5 \"${{DISK}}p{rootnum}\" \"$MROOT\"
+{mount_os}
+{mount_extra}
+",
+                rootnum = ctx.root_num,
+                mount_os = mount_os,
+                mount_extra = mount_extra,
+            ));
+        }
+    } else {
+        if ctx.os_nested_count > 0 {
+            // Defensive: nested streams are btrfs-only, so a tar/squashfs OS
+            // root with nested btrfs streams means a mixed-methods day —
+            // say so instead of silently dropping them.
+            s.push_str(&format!(
+                "\necho \"  WARN: {} nested btrfs stream(s) in this day, but the OS root restored as {} — they are NOT placed automatically; extract them manually from the day dir (btrfs receive)\"\n",
+                ctx.os_nested_count, ctx.os_engine
+            ));
+        }
+        let mount_os = if ctx.os_engine == "squashfs" {
+            format!("unsquashfs -d \"$MROOT\" \"{rel}\"", rel = ctx.os_rel)
+        } else {
+            format!("keel_pv \"{rel}\" | zstd -dc | tar -x -C \"$MROOT\" --numeric-owner", rel = ctx.os_rel)
+        };
+        s.push_str(&format!(
+            "
+# --- MOUNT + RESTORE OS ({engine}) --------------------------------------------------------
+MROOT=/mnt/keel-root
+say \"restoring the operating system onto ${{DISK}}p{rootnum} ({engine})\"
+mkdir -p \"$MROOT\"
+mount \"${{DISK}}p{rootnum}\" \"$MROOT\"
+{mount_os}
+{mount_extra}
+",
+            rootnum = ctx.root_num,
+            engine = ctx.os_engine,
+            mount_os = mount_os,
+            mount_extra = mount_extra,
+        ));
+    }
+    s
+}
+
+/// /boot + /boot/efi captured trees (squashfs/tar, captured under /boot).
+pub(crate) fn bash_boot_content(ctx: &GenCtx) -> String {
+    let mut s = String::new();
+    if !ctx.boot_blocks.is_empty() {
+        s.push_str("\n# --- /boot + /boot/efi content (captured trees) ------------------------------\n");
+        s.push_str(&ctx.boot_blocks);
+    }
+    s
+}
+
+/// Credentials snapshot (shadow, gshadow, sudoers.d, machine-id, …).
+pub(crate) fn bash_creds(ctx: &GenCtx) -> String {
+    let mut s = String::new();
+    if let Some((art, cmd)) = &ctx.creds_restore {
+        s.push_str(
+            &r#"
+# --- CREDENTIALS (shadow, gshadow, sudoers.d, machine-id, …) -------------------------
+if [ -f "{art}" ]; then
+    say "restoring the credentials snapshot"
+    mkdir -p "$MROOT/etc"
+    {cmd}
+else
+    echo "  (credentials snapshot missing in this day — skipped)"
+fi
+"#
+            .replace("{art}", art)
+            .replace("{cmd}", cmd),
+        );
+    }
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::restore::gen::{NESTED_MANIFEST, TAR_ROOT_MANIFEST, generate, synth_day};
+    use crate::restore::helpers::BASE_TOOLS;
+
+    #[test]
+    fn nested_streams_restore_as_named_subvols() {
+        let day = synth_day("nested", NESTED_MANIFEST);
+        let s = generate(&day).unwrap();
+        let _ = std::fs::remove_dir_all(&day);
+
+        // the ok nested stream is received into the fs-top mount and renamed
+        // to its captured subvolume name (multi-level: parent dir created)
+        assert!(
+            s.contains("keel_recv_rename \"os/rootfs--mnt_data.zst\" \"$TOPMNT\" \"mnt/data\""),
+            "nested stream must be placed as named subvolume; got:\n{s}"
+        );
+        // the helper must create the parent for multi-level names
+        assert!(s.contains("mkdir -p \"$(dirname \"$topmnt/$target\")\""));
+        // the root stream still goes first, into the captured name 'root'
+        assert!(s.contains("keel_recv_rename \"os/rootfs.zst\" \"$TOPMNT\" \"root\""));
+        // the FAILED nested stream must not be referenced at all
+        assert!(!s.contains("os/rootfs--swap.zst"), "failed nested stream must not be placed");
+    }
+
+    #[test]
+    fn recv_rename_snapshots_instead_of_bogus_rename() {
+        // btrfs-progs has NO `subvolume rename` subcommand (bug #6: the lab PC
+        // restore died with a usage dump). The helper must CoW-snapshot to the
+        // target name and delete the received copy instead.
+        let day = synth_day("rename-fix", NESTED_MANIFEST);
+        let s = generate(&day).unwrap();
+        let _ = std::fs::remove_dir_all(&day);
+        assert!(
+            !s.contains("subvolume rename"),
+            "btrfs-progs has no 'subvolume rename'; got:\n{s}"
+        );
+        assert!(s.contains("btrfs subvolume snapshot \"$topmnt/$new\" \"$topmnt/$target\""));
+        assert!(s.contains("btrfs subvolume delete \"$topmnt/$new\""));
+    }
+
+    #[test]
+    fn stream_restores_pipe_through_pv_progress() {
+        // pv in the old backup scripts' format, with -f so pv ≥1.12 still
+        // prints when stderr is piped/tee'd into RESTORE.log (it goes silent
+        // on a non-tty otherwise). pv is a required tool the bootstrap
+        // installs before the first destructive step.
+        assert!(BASE_TOOLS.contains(&"pv"), "pv must be in BASE_TOOLS");
+        let day = synth_day("pv-progress", NESTED_MANIFEST);
+        let s = generate(&day).unwrap();
+        let _ = std::fs::remove_dir_all(&day);
+        assert!(s.contains("pv -f -u shaded"));
+        assert!(s.contains("%{bar-shaded}"), "old backup scripts' pv format");
+        assert!(s.contains("keel_pv \"$art\" | zstd -dc | btrfs receive \"$topmnt\""));
+        // no raw zstd-decompress pipeline may remain — every stream goes
+        // through keel_pv first (cat fallback when pv is absent)
+        assert!(
+            !s.contains("zstd -dc \""),
+            "every zstd pipeline must be prefixed by keel_pv; got:\n{s}"
+        );
+    }
+
+    #[test]
+    fn tar_root_restores_by_unpacking_into_the_fresh_mount() {
+        let day = synth_day("tar-root", TAR_ROOT_MANIFEST);
+        let s = generate(&day).unwrap();
+        let _ = std::fs::remove_dir_all(&day);
+
+        assert!(s.contains("# --- MOUNT + RESTORE OS (tar)"), "tar root section header");
+        // plain mount — no subvolid=5 / subvol= btrfs options for a tar root
+        assert!(s.contains("mount \"${DISK}p3\" \"$MROOT\""));
+        assert!(!s.contains("subvolid=5"), "tar root must not use btrfs subvolume mounts");
+        // pv-wrapped zstd|tar unpack into $MROOT, numeric owner preserved
+        assert!(
+            s.contains("keel_pv \"os/rootfs.tar.zst\" | zstd -dc | tar -x -C \"$MROOT\" --numeric-owner"),
+            "tar root unpack pipeline; got:\n{s}"
+        );
+        assert!(!s.contains("btrfs receive"), "no btrfs receive for a tar root");
+        assert!(!s.contains("${{"), "no template brace leaks");
+    }
+
+    #[test]
+    fn squashfs_root_restores_with_unsquashfs() {
+        let m = TAR_ROOT_MANIFEST
+            .replace("engine: tar", "engine: squashfs")
+            .replace("os/rootfs.tar.zst", "os/rootfs.squashfs");
+        let day = synth_day("sqsh-root", &m);
+        let s = generate(&day).unwrap();
+        let _ = std::fs::remove_dir_all(&day);
+        assert!(s.contains("# --- MOUNT + RESTORE OS (squashfs)"));
+        assert!(
+            s.contains("unsquashfs -d \"$MROOT\" \"os/rootfs.squashfs\""),
+            "squashfs root unpack; got:\n{s}"
+        );
+        assert!(!s.contains("zstd -dc"), "squashfs needs no zstd pipeline");
+        assert!(!s.contains("subvolid=5"), "squashfs root needs no subvolume mounts");
+    }
+
+    #[test]
+    fn nested_streams_old_manifest_falls_back_to_slug() {
+        // keel/2-style manifest: no extra.subvol — the slug 'mnt_data' was
+        // the capture's '/'→'_' slugification of 'mnt/data'.
+        let m = NESTED_MANIFEST
+            .replace("    extra:\n      subvol: mnt/data\n      abs: /mnt/data\n", "");
+        let day = synth_day("nested-old", &m);
+        let s = generate(&day).unwrap();
+        let _ = std::fs::remove_dir_all(&day);
+        assert!(
+            s.contains("keel_recv_rename \"os/rootfs--mnt_data.zst\" \"$TOPMNT\" \"mnt/data\""),
+            "slug fallback must reconstruct mnt/data"
+        );
+    }
+
+    #[test]
+    fn nested_streams_top_level_root_receive_into_mroot() {
+        // no subvol name on the os entry → top-level root path: nested
+        // streams land in $MROOT (which IS the fs top here).
+        let m = NESTED_MANIFEST.replace("  subvol: root\n", "");
+        let day = synth_day("nested-top", &m);
+        let s = generate(&day).unwrap();
+        let _ = std::fs::remove_dir_all(&day);
+        assert!(s.contains("btrfs, top level"), "expected the top-level root path");
+        assert!(
+            s.contains("keel_recv_rename \"os/rootfs--mnt_data.zst\" \"$MROOT\" \"mnt/data\""),
+            "nested stream must be received into $MROOT for a top-level root"
+        );
+    }
+}

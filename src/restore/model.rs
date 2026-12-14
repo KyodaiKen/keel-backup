@@ -1,0 +1,189 @@
+//! Read model for `manifest.yaml` (keel/2 + keel/3) and the gpt
+//! info sidecar, plus the pure lookup helpers over them.
+
+use std::collections::BTreeMap;
+use serde::Deserialize;
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct MMethod {
+    pub(crate) engine: String,
+    #[serde(default)]
+    pub(crate) ok: bool,
+    #[serde(default)]
+    pub(crate) stream_rel: Option<String>,
+    #[serde(default)]
+    pub(crate) extra: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct MFsMember {
+    pub(crate) device: String,
+    #[serde(default)]
+    pub(crate) serial: Option<String>,
+}
+
+/// The manifest's stable filesystem identity (keel/3 `fs:` block).
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct MFsIdentity {
+    pub(crate) fstype: String,
+    pub(crate) uuid: String,
+    #[serde(default)]
+    pub(crate) label: Option<String>,
+    #[serde(default)]
+    pub(crate) members: Vec<MFsMember>,
+    #[serde(default)]
+    pub(crate) data_raid: Option<String>,
+    #[serde(default)]
+    pub(crate) meta_raid: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct MSource {
+    pub(crate) name: String,
+    pub(crate) source: String,
+    pub(crate) category: String,
+    /// keel/3: source kind (`gpt`, `efi`, `creds`, `tree`, …). keel/2
+    /// manifests lack it (default "") — the legacy lookup then falls back to
+    /// the engine name in the method entries.
+    #[serde(default)]
+    pub(crate) kind: String,
+    /// keel/3: stable filesystem identity of the source. keel/2 manifests
+    /// lack it (default None).
+    #[serde(default)]
+    pub(crate) fs: Option<MFsIdentity>,
+    /// keel/3: subvolume the source lives in, relative to the FS top
+    /// (`root`, `home`, …); None = top-level or non-btrfs. keel/2 lacks it.
+    #[serde(default)]
+    pub(crate) subvol: Option<String>,
+    pub(crate) methods: Vec<MMethod>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct MManifest {
+    pub(crate) host: String,
+    pub(crate) completed_utc: String,
+    #[serde(default)]
+    pub(crate) complete: bool,
+    pub(crate) entries: Vec<MSource>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct InfoPart {
+    pub(crate) num: u32,
+    #[serde(default)]
+    pub(crate) uuid: Option<String>,
+    #[serde(default)]
+    pub(crate) fstype: String,
+    #[serde(default)]
+    pub(crate) role: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct PartitionInfo {
+    pub(crate) disk: String,
+    #[serde(default)]
+    pub(crate) size_bytes: Option<u64>,
+    pub(crate) partitions: Vec<InfoPart>,
+}
+
+/// First successful method with artifacts for `engine` (keel/2 manifests,
+/// where gpt/efi/creds were engine names; in keel/3 the engines are the
+/// packagers — use `find_kind` for the source kind).
+pub(crate) fn find_method<'a>(entries: &'a [MSource], engine: &str) -> Option<(&'a MSource, &'a MMethod)> {
+    for s in entries {
+        for m in &s.methods {
+            if m.ok && m.engine == engine && m.stream_rel.is_some() {
+                return Some((s, m));
+            }
+        }
+    }
+    None
+}
+
+/// First source entry of `kind` with at least one successful method (keel/3).
+pub(crate) fn find_kind<'a>(entries: &'a [MSource], kind: &str) -> Option<&'a MSource> {
+    entries
+        .iter()
+        .find(|s| s.kind == kind && s.methods.iter().any(|m| m.ok))
+}
+
+/// Capture dir (day-dir relative) recorded on any successful method's extras.
+pub(crate) fn capture_rel_of(s: &MSource) -> Option<String> {
+    s.methods
+        .iter()
+        .find(|m| m.ok)
+        .and_then(|m| m.extra.get("capture_rel").cloned())
+}
+
+/// (engine, artifact-rel) of the first successful packaged method.
+pub(crate) fn first_ok_artifact(s: &MSource) -> Option<(String, String)> {
+    s.methods
+        .iter()
+        .find(|m| m.ok && m.stream_rel.is_some())
+        .map(|m| (m.engine.clone(), m.stream_rel.clone().unwrap()))
+}
+
+/// (engine, artifact-rel) of the first successful method whose engine is in
+/// `engines` — checked in *priority order*, so `[squashfs, tar]` in the
+/// manifest still yields tar when both succeeded.
+pub(crate) fn pick_artifact(s: &MSource, engines: &[&str]) -> Option<(String, String)> {
+    for e in engines {
+        if let Some(m) = s
+            .methods
+            .iter()
+            .find(|m| m.ok && m.stream_rel.is_some() && m.engine == *e)
+        {
+            return Some((m.engine.clone(), m.stream_rel.clone().unwrap()));
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn find_method_picks_first_ok_with_artifact() {
+        let m = MSource {
+            name: "x".into(),
+            source: "/".into(),
+            category: "os".into(),
+            kind: "tree".into(),
+            fs: None,
+            subvol: None,
+            methods: vec![
+                MMethod { engine: "tar".into(), ok: false, stream_rel: None, extra: Default::default() },
+                MMethod { engine: "btrfs-send".into(), ok: true, stream_rel: Some("os/rootfs.zst".into()), extra: Default::default() },
+            ],
+        };
+        let entries = vec![m];
+        assert!(find_method(&entries, "tar").is_none());
+        let (_, m2) = find_method(&entries, "btrfs-send").unwrap();
+        assert_eq!(m2.stream_rel.as_deref(), Some("os/rootfs.zst"));
+    }
+
+    #[test]
+    fn first_ok_artifact_skips_plain() {
+        // `plain` methods have no artifact — restore must use the capture
+        // dir (or refuse cleanly), never look for a stream.
+        let s = MSource {
+            name: "creds".into(),
+            source: "creds".into(),
+            category: "extra".into(),
+            kind: "creds".into(),
+            fs: None,
+            subvol: None,
+            methods: vec![MMethod {
+                engine: "plain".into(),
+                ok: true,
+                stream_rel: None,
+                extra: std::collections::BTreeMap::from([("capture_rel".into(), "extra/creds".into())]),
+            }],
+        };
+        assert!(first_ok_artifact(&s).is_none(), "plain has no artifact");
+        assert_eq!(capture_rel_of(&s).as_deref(), Some("extra/creds"));
+    }
+
+    // ---- plan_aux (step 7): aux-source placement -------------------------
+}
