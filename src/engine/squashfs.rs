@@ -10,22 +10,39 @@ use super::proc::stderr_text;
 use super::stream::SentStream;
 
 /// Expand exclude patterns for mksquashfs (squashfs-tools 4.7.4 semantics,
-/// verified empirically): with `-wildcards`, `*` never crosses `/` and `**`
-/// collapses to `*` — so no single pattern can match a name at *any* depth.
-/// For a simple name (no `/` or glob characters), or the portable `**/name`
-/// form, emit a depth ladder — `name`, `*/name`, `*/*/name`, … — that covers
-/// the top level and every nesting depth. Other patterns pass through as-is.
+/// verified empirically 2026-12-14): with `-wildcards`, `*` never crosses
+/// `/` and `**` collapses to `*` — so `**/name` only matches paths with
+/// EXACTLY one prefix component (probed: `**/a/blobs` matched `x/a/blobs`
+/// but not root-level `a/blobs` nor `x/y/a/blobs`). No single pattern can
+/// match at *any* depth, so we emit a depth ladder — `core`, `*/core`,
+/// `*/*/core`, … — covering the top level and every nesting depth.
+///
+/// Laddered: bare simple names (`blobs`, legacy form — GNU tar happens to
+/// match those at any depth too) and the portable `**/core` form, where
+/// core is glob-free. Multi-component cores (`**/ollama-models/blobs`)
+/// ladder too — that was a real gap until 4e-b: tar and borg match those
+/// at any depth, squashfs would have matched one level only.
+///
+/// Pass-through: anything with glob characters, and slash-bearing patterns
+/// WITHOUT the `**/` prefix (those are archive-root-anchored in tar, match
+/// nothing in borg — laddering them would diverge from the other engines).
 pub fn squashfs_excludes(excludes: &[String]) -> Vec<String> {
     const MAX_DEPTH: usize = 8;
     let mut out = Vec::new();
     for e in excludes {
-        let core = e.strip_prefix("**/").unwrap_or(e.as_str());
-        let simple = !core.is_empty()
-            && !core.contains('/')
+        let (core, portable) = match e.strip_prefix("**/") {
+            Some(core) => (core, true),
+            None => (e.as_str(), false),
+        };
+        let ladderable = !core.is_empty()
             && !core.contains('*')
             && !core.contains('?')
-            && !core.contains('[');
-        if simple {
+            && !core.contains('[')
+            && !core.ends_with('/')
+            // bare (non-portable) names only ladder when they're simple;
+            // `a/blobs` without `**/` stays anchored like tar/borg see it
+            && (portable || !core.contains('/'));
+        if ladderable {
             for depth in 0..=MAX_DEPTH {
                 let pre = vec!["*".to_string(); depth].join("/");
                 out.push(if depth == 0 {
@@ -254,6 +271,71 @@ mod tests {
         // wildcard patterns pass through untouched
         let ex2 = squashfs_excludes(&vec!["*.cache".to_string(), "dir/sub".to_string()]);
         assert_eq!(ex2, vec!["*.cache".to_string(), "dir/sub".to_string()]);
+
+        // 4e-b: multi-component portable form ladders too — `**/a/b` only
+        // matched one prefix level in mksquashfs before, tar/borg match any
+        // depth, so the ladder is what keeps the engines consistent.
+        let ex3 = squashfs_excludes(&vec!["**/ollama-models/blobs".to_string()]);
+        assert_eq!(ex3.len(), 9); // depths 0..=8
+        assert_eq!(ex3[0], "ollama-models/blobs");
+        assert_eq!(ex3[1], "*/ollama-models/blobs");
+        assert_eq!(ex3[2], "*/*/ollama-models/blobs");
+        assert!(ex3.iter().all(|e| e.ends_with("ollama-models/blobs")));
+
+        // degenerate portable forms pass through rather than ladder junk
+        let ex4 = squashfs_excludes(&vec![
+            "**/".to_string(),
+            "**/a/".to_string(),
+            "**/a/**/b".to_string(),
+        ]);
+        assert_eq!(
+            ex4,
+            vec!["**/".to_string(), "**/a/".to_string(), "**/a/**/b".to_string()]
+        );
+    }
+
+    /// Live: multi-component `**/a/b` excludes at every depth through the
+    /// real mksquashfs + unsquashfs round-trip. Gated on both binaries.
+    /// Pins the 4e-b fix: before it, `**/a/blobs` only matched paths with
+    /// exactly one prefix component (probed against squashfs-tools 4.7.4).
+    #[test]
+    fn live_squashfs_multicomponent_exclude() {
+        if crate::detect::which("mksquashfs").is_none() || crate::detect::which("unsquashfs").is_none() {
+            return;
+        }
+        let base = std::env::temp_dir().join(format!("keel-live-sqmc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let src = base.join("src");
+        for d in ["a/blobs", "x/a/blobs", "x/y/a/blobs", "keep"] {
+            std::fs::create_dir_all(src.join(d)).unwrap();
+        }
+        std::fs::write(src.join("a/blobs/f0"), b"d0").unwrap();
+        std::fs::write(src.join("x/a/blobs/f1"), b"d1").unwrap();
+        std::fs::write(src.join("x/y/a/blobs/f2"), b"d2").unwrap();
+        std::fs::write(src.join("keep/data.txt"), b"keep").unwrap();
+
+        let out = base.join("out.squashfs");
+        let _ = squashfs(&SquashfsConfig {
+            name: "keel-test",
+            src: &src,
+            excludes: &squashfs_excludes(&["**/a/blobs".to_string()]),
+            out: &out,
+            zstd_level: 3,
+            on_progress: &|_, _| {},
+        })
+        .expect("mksquashfs run failed");
+        let o = Command::new("unsquashfs")
+            .arg("-l")
+            .arg(out.to_string_lossy().as_ref())
+            .output()
+            .expect("unsquashfs -l");
+        let list = String::from_utf8_lossy(&o.stdout).to_string();
+        assert!(list.contains("keep/data.txt"), "kept file missing:\n{list}");
+        assert!(
+            !list.contains("a/blobs"),
+            "`**/a/blobs` must exclude at every depth (incl. root level):\n{list}"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
