@@ -1,6 +1,5 @@
-//! Drawing: the four tab renderers (capabilities, plan, profile,
-//! log), progress bars, and the shared style/wrap/active-toggle
-//! helpers.
+//! Drawing: the tab renderers (capabilities, profile, log — the plan tab
+//! lives in `plantab`), progress bars, and the shared style/wrap helpers.
 
 use ratatui::layout::{Constraint, Direction, Layout};
 use ratatui::style::{Color, Modifier, Style};
@@ -8,7 +7,6 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph, Tabs};
 use ratatui::Frame;
 use crate::engine::human;
-use crate::plan;
 use crate::progress;
 use crate::tui::modals::{render_field_editor, render_name_prompt, render_picker, render_switcher};
 use crate::tui::state::{State, TABS};
@@ -61,7 +59,7 @@ pub(crate) fn render(f: &mut Frame, st: &State) {
 
     match st.tab {
         0 => render_caps(f, st, chunks[1]),
-        1 => render_plan(f, st, chunks[1]),
+        1 => crate::tui::plantab::render_plan(f, st, chunks[1]),
         2 => render_profile(f, st, chunks[1]),
         _ => render_log(f, st, chunks[1]),
     }
@@ -320,212 +318,6 @@ pub(crate) fn wrap(text: &str, width: usize) -> Vec<String> {
     out
 }
 
-/// Plan-tab checkbox (Kyo, 2026-12-14 — replaces the old remove-on-space):
-/// toggle the `active` flag of the source under the cursor. Inactive sources
-/// STAY in the profile but leave the plan (`plan.skipped` carries them) and
-/// every run skips them. In-memory like everything else — `s` writes the
-/// flag, `r` reloads discards. Never leaves the profile half-edited: a
-/// failed rebuild (e.g. activating a broken source) restores the old flag.
-pub(crate) fn toggle_active_source(st: &mut State) {
-    if st.running {
-        return;
-    }
-    let Some((pp, prof)) = st.profile.as_mut() else {
-        st.msg = "no profile loaded — nothing to edit".into();
-        return;
-    };
-    // plan_sel is the ROW index over all sources (items + skipped) in
-    // profile order — same index space as prof.sources.
-    let idx = st.plan_sel;
-    if idx >= prof.sources.len() {
-        st.msg = "source index out of range — reload (r)".into();
-        return;
-    }
-    // Owned label first so the plan borrow ends before the profile edit.
-    let label = st
-        .plan
-        .as_ref()
-        .and_then(|p| {
-            p.items
-                .iter()
-                .chain(p.skipped.iter())
-                .find(|it| it.idx == idx)
-                .map(|it| it.source.clone())
-        })
-        .unwrap_or_default();
-    let was = prof.sources[idx].active();
-    prof.sources[idx].set_active(!was);
-    match plan::build_plan(pp, prof) {
-        Ok(p) => {
-            st.plan = Some(p);
-            st.plan_err = None;
-            st.profile_dirty = true;
-            st.touched.insert("sources");
-            st.msg = if was {
-                format!("deactivated '{label}' — skipped by the plan + run; [s] saves the flag, [r] reloads discards")
-            } else {
-                format!("activated '{label}' — back in the plan + run; [s] saves the flag, [r] reloads discards")
-            };
-        }
-        Err(e) => {
-            prof.sources[idx].set_active(was);
-            st.plan_err = Some(format!("{e:#}"));
-            st.msg = format!("could not rebuild plan after toggling '{label}': {e:#}");
-        }
-    }
-}
-
-/// Short method label for the plan tab's method column.
-pub(crate) fn method_tag(k: crate::plan::MethodKind) -> &'static str {
-    match k {
-        crate::plan::MethodKind::Btrfs => "btrfs-send",
-        crate::plan::MethodKind::Tar => "tar+zstd",
-        crate::plan::MethodKind::Borg => "borg",
-        crate::plan::MethodKind::Squashfs => "squashfs",
-        crate::plan::MethodKind::Plain => "plain",
-    }
-}
-
-pub(crate) fn render_plan(f: &mut Frame, st: &State, area: ratatui::layout::Rect) {
-    let title = "backup plan";
-    match &st.plan {
-        None => {
-            // A failed profile load lands here too — show ITS reason, not a
-            // bare "no plan" (Kyo, 2026-12-14: a corrupted profile gave no
-            // clue where the user actually was).
-            let msg = st
-                .plan_err
-                .clone()
-                .or_else(|| st.profile_err.clone())
-                .unwrap_or_else(|| "no plan".into());
-            f.render_widget(
-                Paragraph::new(format!("   {msg}\n\n   Fix the profile, then press [r] to reload."))
-                    .block(Block::default().borders(ratatui::widgets::Borders::ALL).title(title)),
-                area,
-            );
-        }
-        Some(p) => {
-            let mut lines = Vec::new();
-            lines.push(Line::styled(format!("   profile   : {}", p.profile_path.display()), Style::default().fg(Color::DarkGray)));
-            lines.push(Line::styled(format!("   name      : {}", p.profile_name), Style::default().fg(Color::DarkGray)));
-            lines.push(Line::styled(format!("   destination: {}", p.destination), Style::default().fg(Color::Cyan)));
-            lines.push(Line::styled(format!("   day dir   : {}", p.day_dir.display()), Style::default().fg(Color::Cyan)));
-            lines.push(Line::from(Span::raw("   ")));
-            // Rows in PROFILE order: active items + inactive (skipped) ones
-            // interleaved by source idx — every source gets a checkbox row
-            // (Kyo, 2026-12-14: checkboxes instead of remove-on-space).
-            let n = p.items.len() + p.skipped.len();
-            let mut rows: Vec<(&crate::plan::PlanItem, bool)> = Vec::with_capacity(n);
-            for i in 0..n {
-                if let Some(it) = p.items.iter().find(|it| it.idx == i) {
-                    rows.push((it, true));
-                } else if let Some(it) = p.skipped.iter().find(|it| it.idx == i) {
-                    rows.push((it, false));
-                }
-            }
-            // Real columns: category width across source rows, method-tag
-            // width across all method lines.
-            let cat_w = rows.iter().map(|(it, _)| it.category.chars().count()).max().unwrap_or(4);
-            let tag_w = p
-                .items
-                .iter()
-                .flat_map(|it| it.methods.iter())
-                .map(|m| method_tag(m.kind).chars().count())
-                .max()
-                .unwrap_or(4);
-            for (ri, (it, active)) in rows.iter().enumerate() {
-                let sel = ri == st.plan_sel;
-                // Selected rows get the editor-style blue background (Kyo,
-                // 2026-12-14) — without it, selecting a disabled (darkgray)
-                // entry was nearly invisible. Selected text is always white,
-                // active or not; the [x]/[ ] glyph carries the state.
-                let (cat_style, src_style) = if sel {
-                    (
-                        Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
-                        Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
-                    )
-                } else if !*active {
-                    (
-                        Style::default().fg(Color::DarkGray),
-                        Style::default().fg(Color::DarkGray),
-                    )
-                } else {
-                    (
-                        Style::default().fg(Color::Yellow),
-                        Style::default().add_modifier(Modifier::BOLD),
-                    )
-                };
-                let mut row = Line::from(vec![
-                    // Editor-style highlight: equal-width `▸  ` / `   ` prefix.
-                    Span::styled(
-                        if sel { "▸  " } else { "   " },
-                        Style::default().fg(if sel { Color::Yellow } else { Color::DarkGray }),
-                    ),
-                    Span::styled(
-                        if *active { "[x] " } else { "[ ] " },
-                        Style::default().fg(if sel {
-                            Color::White
-                        } else if *active {
-                            Color::Green
-                        } else {
-                            Color::DarkGray
-                        }),
-                    ),
-                    Span::styled(format!("{:<cat_w$}  ", it.category), cat_style),
-                    Span::styled(it.source.clone(), src_style),
-                ]);
-                if sel {
-                    row = row.style(Style::default().bg(Color::Blue));
-                }
-                lines.push(row);
-                if *active {
-                    for m in &it.methods {
-                        let artifact = match m.kind {
-                            crate::plan::MethodKind::Btrfs => format!("{}/{}.zst", it.category, it.name),
-                            crate::plan::MethodKind::Borg => format!("<repo>::{}", m.artifact),
-                            crate::plan::MethodKind::Tar | crate::plan::MethodKind::Squashfs => m.artifact.clone(),
-                            crate::plan::MethodKind::Plain => "capture dir".into(),
-                        };
-                        // Green sub-entry: indented under the source row,
-                        // method tag in its own column.
-                        let tag = method_tag(m.kind);
-                        lines.push(Line::styled(
-                            format!("        {tag:<tag_w$}  {artifact}"),
-                            Style::default().fg(Color::Green),
-                        ));
-                    }
-                }
-            }
-            lines.push(Line::from(Span::raw("   ")));
-            if p.items.is_empty() && !p.skipped.is_empty() {
-                lines.push(Line::styled(
-                    "   ⚠ all sources are inactive — nothing will run until you activate one ([space]).",
-                    Style::default().fg(Color::Yellow),
-                ));
-                lines.push(Line::from(Span::raw("   ")));
-            }
-            lines.push(Line::styled(
-                "   start: switch to the [log] tab and press Enter.",
-                Style::default().fg(Color::DarkGray),
-            ));
-            lines.push(Line::styled(
-                "   destination: press [d] anywhere to pick a backup device (Enter stamps, s saves).",
-                Style::default().fg(Color::DarkGray),
-            ));
-            lines.push(Line::styled(
-                "   sources: [↑↓] select · [space] toggle active (inactive = skipped by plan + run) · [s] save · [r] reload",
-                Style::default().fg(Color::DarkGray),
-            ));
-            f.render_widget(
-                Paragraph::new(lines)
-                    .block(Block::default().borders(ratatui::widgets::Borders::ALL).title(title))
-                    .wrap(ratatui::widgets::Wrap { trim: false }),
-                area,
-            );
-        }
-    }
-}
-
 pub(crate) fn render_profile(f: &mut Frame, st: &State, area: ratatui::layout::Rect) {
     // A seeded-but-unsaved onboarding profile (#14) must not look like a
     // saved one — the title says so until `s` commits it.
@@ -663,9 +455,6 @@ pub(crate) fn render_log(f: &mut Frame, st: &State, area: ratatui::layout::Rect)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tui::profile_save::save_profile;
-    use crate::tui::state::State;
-    use crate::profile;
 
     /// The core #7a bug: `plan::run` returned Err before emitting any event
     /// (e.g. the root check). The Err used to be dropped, leaving an EMPTY
@@ -682,81 +471,5 @@ mod tests {
         assert_eq!(msg_style(true, Some(true)).fg, Some(Color::Reset));
         // bold in every case.
         assert_eq!(msg_style(false, Some(false)).add_modifier, Modifier::BOLD);
-    }
-
-    /// Plan-tab checkbox (Kyo 2026-12-14, replaces the #14 remove-on-space):
-    /// toggling the source under the cursor flips its `active` flag in the
-    /// in-memory profile and rebuilds the plan — the source MOVES from
-    /// `items` to `skipped` but STAYS in the profile — and marks dirty,
-    /// WITHOUT touching disk until `s`.
-    #[test]
-    fn toggle_active_source_flips_flag_and_rebuilds_plan() {
-        let dir = std::env::temp_dir().join(format!("keel-tui-srcsel-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let pp = dir.join("profile.yaml");
-        std::fs::write(
-            &pp,
-            r#"
-name: srcsel
-destination:
-  candidates:
-    - kind: uuid
-      uuid: DEST-UUID
-  mount_point: /mnt/backup
-sources:
-  - path: /
-    name: root
-  - path: /etc
-    name: etc
-"#,
-        )
-        .unwrap();
-
-        let mut st = State::new(Some(pp.display().to_string()));
-        assert!(st.profile.is_some(), "profile must load: {:?}", st.profile_err);
-        assert_eq!(st.plan.as_ref().unwrap().items.len(), 2, "both sources planned");
-
-        // Toggle the second source (etc) off.
-        st.plan_sel = 1;
-        toggle_active_source(&mut st);
-
-        // The source STAYS in the profile — only the flag flips.
-        let prof = st.profile.as_ref().unwrap().1.clone();
-        assert_eq!(prof.sources.len(), 2, "toggle must NOT remove the source");
-        assert!(prof.sources[0].active(), "first source stays active");
-        assert!(!prof.sources[1].active(), "second source must flip to inactive");
-
-        // The plan moves it to `skipped`; the row (and the cursor) stays.
-        let plan = st.plan.as_ref().unwrap();
-        assert_eq!(plan.items.len(), 1, "plan must rebuild to one active item");
-        assert_eq!(plan.skipped.len(), 1, "inactive source lands in skipped");
-        assert_eq!(plan.skipped[0].idx, 1, "skipped carries the source idx");
-        assert_eq!(st.plan_sel, 1, "cursor stays on the row — it still exists");
-        assert!(st.profile_dirty, "toggle must mark dirty");
-        assert!(st.touched.contains("sources"), "toggle must mark sources");
-        assert!(st.msg.contains("deactivated"), "msg must confirm, got: {}", st.msg);
-
-        // Nothing on disk yet — the flag is in-memory until `s`.
-        let text = std::fs::read_to_string(&pp).unwrap();
-        assert!(!text.contains("active"), "toggle must NOT touch disk before s, got:\n{text}");
-
-        // `s` persists the flag.
-        save_profile(&mut st);
-        let on_disk: profile::Profile =
-            serde_yaml::from_str(&std::fs::read_to_string(&pp).unwrap()).unwrap();
-        assert_eq!(on_disk.sources.len(), 2, "save keeps both sources");
-        assert!(on_disk.sources[0].active());
-        assert!(!on_disk.sources[1].active(), "save must persist active: false");
-        assert!(!st.profile_dirty, "save clears dirty");
-
-        // Toggle again → back into the plan.
-        toggle_active_source(&mut st);
-        let plan = st.plan.as_ref().unwrap();
-        assert_eq!(plan.items.len(), 2, "re-activation returns it to items");
-        assert!(plan.skipped.is_empty(), "nothing skipped after re-activation");
-        assert!(st.profile.as_ref().unwrap().1.sources[1].active());
-
-        std::fs::remove_dir_all(&dir).ok();
     }
 }

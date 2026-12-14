@@ -20,6 +20,7 @@ mod srcfields;
 mod srcpickers;
 mod srcdrill;
 mod excl;
+mod plantab;
 mod render;
 mod modals;
 mod run;

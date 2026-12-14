@@ -151,8 +151,8 @@ pub(crate) struct State {
     pub(crate) plan_err: Option<String>,
     pub(crate) profile_scroll: usize,
     // Source-selection cursor on the plan tab (#14; checkbox rework Kyo
-    // 2026-12-14): ROW index over ALL sources in profile order
-    // (plan.items + plan.skipped interleaved by idx).
+    // 2026-12-14): flat ROW index — source rows + method rows, see
+    // tui::plantab::plan_rows.
     pub(crate) plan_sel: usize,
     // run
     pub(crate) events: Vec<Line<'static>>,
@@ -315,15 +315,11 @@ impl State {
         if self.cap_sel >= self.visible_cap_idx().len() {
             self.cap_sel = 0;
         }
-        // Keep the source-selection cursor inside the (possibly shorter)
-        // plan after a reload / active-toggle.
-        let n_items = self
-            .plan
-            .as_ref()
-            .map(|p| p.items.len() + p.skipped.len())
-            .unwrap_or(0);
-        if self.plan_sel >= n_items {
-            self.plan_sel = n_items.saturating_sub(1);
+        // Keep the cursor inside the (possibly shorter) flat row list
+        // after a reload / toggle.
+        let n = crate::tui::plantab::plan_row_count(self);
+        if self.plan_sel >= n {
+            self.plan_sel = n.saturating_sub(1);
         }
     }
 

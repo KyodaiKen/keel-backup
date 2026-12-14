@@ -173,7 +173,7 @@ mod tests {
     use crate::tui::field_editor::{apply_field_edit, open_field_editor};
     use crate::tui::fields::{FieldId, visible_fields};
     use crate::tui::profiles::{create_profile_named, picker_stamp, seed_suggested_into};
-    use crate::tui::render::toggle_active_source;
+    use crate::tui::plantab::toggle_active_source;
     use crate::tui::state::{NamePrompt, NamePurpose, Pick, State};
     use crate::detect;
     use crate::profile::DestinationCandidate;
@@ -568,8 +568,7 @@ retention:
         assert_eq!(st.plan.as_ref().unwrap().items.len(), 2);
 
         // Toggle the second source (/etc) off → only `sources` is touched.
-        st.plan_sel = 1;
-        toggle_active_source(&mut st);
+        toggle_active_source(&mut st, 1);
         assert!(st.touched.contains("sources"), "toggle must mark sources");
         assert!(!st.touched.contains("destination"), "a source toggle must not mark destination");
 
@@ -626,8 +625,7 @@ retention:
         assert_eq!(st.plan.as_ref().unwrap().items.len(), 2);
 
         // Toggle the second source off, then save.
-        st.plan_sel = 1;
-        toggle_active_source(&mut st);
+        toggle_active_source(&mut st, 1);
         save_profile(&mut st);
 
         let text = std::fs::read_to_string(&pp).unwrap();

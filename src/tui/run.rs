@@ -16,7 +16,8 @@ use crate::tui::field_editor::{apply_field_edit, open_field_editor};
 use crate::tui::fields::{FieldId, field_value, visible_fields};
 use crate::tui::profile_save::{save_profile, save_profile_named};
 use crate::tui::profiles::{create_profile_named, open_picker, open_switcher, picker_stamp, seed_suggested, switch_to_profile, valid_profile_name};
-use crate::tui::render::{render, toggle_active_source};
+use crate::tui::plantab::{plan_down, plan_toggle, plan_up};
+use crate::tui::render::render;
 use crate::tui::srcdrill::{apply_src_field_edit, apply_src_list_edit, back_from_source, begin_src_edit, drill_into_source};
 use crate::tui::srcfields::src_fields;
 use crate::tui::srcpickers::list_toggle;
@@ -660,13 +661,12 @@ pub(crate) fn run_loop(
                     open_field_editor(&mut st);
                 }
             }
-            // Plan-tab checkbox (Kyo, 2026-12-14): space/x toggles the
-            // `active` flag of the source under the cursor — inactive sources
-            // stay in the profile but are skipped by the plan + run
-            // (s saves the flag, r reloads discards).
+            // Plan-tab checkboxes (Kyo, 2026-12-14): space/x toggles the
+            // row under the cursor — source row = `active` flag, method
+            // row = membership in the source's `methods:` (s saves, r discards).
             KeyCode::Char(' ') | KeyCode::Char('x') | KeyCode::Char('X') => {
                 if st.tab == 1 && !st.running {
-                    toggle_active_source(&mut st);
+                    plan_toggle(&mut st);
                 }
             }
             KeyCode::Char('s') | KeyCode::Char('S') => {
@@ -683,9 +683,7 @@ pub(crate) fn run_loop(
                         st.cap_scroll = st.cap_sel;
                     }
                 } else if st.tab == 1 {
-                    if st.plan_sel > 0 {
-                        st.plan_sel -= 1;
-                    }
+                    plan_up(&mut st);
                 } else if st.tab == 2 {
                     st.profile_scroll = st.profile_scroll.saturating_sub(1);
                 } else if st.tab == 3 {
@@ -708,11 +706,7 @@ pub(crate) fn run_loop(
                         st.cap_scroll = st.cap_sel;
                     }
                 } else if st.tab == 1 {
-                    if let Some(p) = &st.plan {
-                        if st.plan_sel + 1 < p.items.len() + p.skipped.len() {
-                            st.plan_sel += 1;
-                        }
-                    }
+                    plan_down(&mut st);
                 } else if st.tab == 2 {
                     st.profile_scroll += 1;
                 } else if st.tab == 3 {
