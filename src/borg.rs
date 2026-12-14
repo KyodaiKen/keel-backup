@@ -127,7 +127,11 @@ pub struct BorgCreateConfig {
     pub archive: String,
     /// Compression spec, e.g. `zstd,6`.
     pub compression: String,
-    /// borg exclude patterns (`-e`), e.g. `re:(?i).*/[^/]*cache[^/]*(/|$)`.
+    /// borg exclude patterns (`-e`), passed verbatim. borg matches them
+    /// against the FULL path (borg 1.4.5, verified empirically 2026-12-14):
+    /// a bare relative name matches nothing — the portable `**/name` form
+    /// is the one that works at any depth. `re:` regex patterns are
+    /// borg-only (tar/squashfs would treat them as literal globs).
     pub excludes: Vec<String>,
 }
 
@@ -322,5 +326,84 @@ mod tests {
         let parts: Vec<&str> = n.split('-').collect();
         assert!(parts.len() >= 6); // host + name + 4 ts fields minimum (name may itself contain '-')
         assert_eq!(parts[parts.len() - 1].len(), 2); // seconds
+    }
+
+    /// Live: real borg exclude semantics through keel's own `create()`.
+    /// Gated on the borg binary (skips where it's missing).
+    ///
+    /// Pinned empirically 2026-12-14 (borg 1.4.5): borg matches `-e`
+    /// patterns against the FULL path, so a bare relative name (`blobs`)
+    /// matches nothing; the portable `**/name` form matches any path
+    /// ending in `/name` at any depth — the same form GNU tar honours
+    /// (see live_tar_exclude_semantics in engine/tar.rs) and that keel
+    /// expands to a depth ladder for squashfs.
+    #[test]
+    fn live_borg_exclude_semantics() {
+        if crate::detect::which("borg").is_none() {
+            return;
+        }
+        let base = std::env::temp_dir().join(format!("keel-live-borg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let snap = base.join("snap");
+        for d in ["keep", "a/blobs", "a/b/c/blobs", "blobs"] {
+            std::fs::create_dir_all(snap.join(d)).unwrap();
+        }
+        std::fs::write(snap.join("keep/data.txt"), b"keep").unwrap();
+        std::fs::write(snap.join("a/blobs/x"), b"x").unwrap();
+        std::fs::write(snap.join("a/b/c/blobs/y"), b"y").unwrap();
+        std::fs::write(snap.join("blobs/z"), b"z").unwrap();
+        std::fs::write(snap.join("rootfile"), b"r").unwrap();
+
+        let repo = base.join("repo");
+        let bp = base.join("bp.txt");
+
+        // Create one archive with the given excludes; return the
+        // `borg list --short` lines.
+        let listed = |excludes: &[&str], archive: &str| -> Vec<String> {
+            let ex: Vec<String> = excludes.iter().map(|s| s.to_string()).collect();
+            let (passphrase, _) = create(&BorgCreateConfig {
+                repo: repo.clone(),
+                passphrase_file: bp.clone(),
+                snapshot: snap.clone(),
+                archive: archive.to_string(),
+                compression: "auto".to_string(),
+                excludes: ex,
+            })
+            .expect("borg create failed");
+            let o = Command::new("borg")
+                .args(["list", "--short", &format!("{}::{archive}", repo.display())])
+                .env("BORG_PASSPHRASE", passphrase)
+                .output()
+                .expect("borg list");
+            assert!(
+                o.status.success(),
+                "borg list failed: {}",
+                String::from_utf8_lossy(&o.stderr)
+            );
+            String::from_utf8_lossy(&o.stdout).lines().map(|l| l.to_string()).collect()
+        };
+        let has_blob = |ls: &[String]| ls.iter().any(|l| l.split('/').any(|c| c == "blobs"));
+
+        // Portable form: every `blobs` excluded at any depth, rest kept.
+        let ls = listed(&["**/blobs"], "s1");
+        assert!(!has_blob(&ls), "`**/blobs` must exclude at any depth: {ls:?}");
+        assert!(
+            ls.iter().any(|l| l.ends_with("keep/data.txt")),
+            "keep/data.txt missing: {ls:?}"
+        );
+        assert!(
+            ls.iter().any(|l| l.ends_with("rootfile")),
+            "rootfile missing: {ls:?}"
+        );
+
+        // Bare name: borg matches the FULL path, so it matches nothing —
+        // the asymmetry that makes `**/name` the portable keel form.
+        let ls = listed(&["blobs"], "s2");
+        assert!(
+            has_blob(&ls),
+            "bare `blobs` must NOT exclude in borg (full-path matching): {ls:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

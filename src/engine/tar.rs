@@ -15,8 +15,11 @@ pub struct TarStreamConfig<'a> {
     pub name: &'a str,
     /// Directory whose *contents* are archived (the tree root).
     pub src: &'a Path,
-    /// Exclude globs relative to the tree root (tar-style, unanchored),
-    /// e.g. `blobs` skips `blobs/` wherever it appears under the root.
+    /// Exclude patterns, passed to tar verbatim. The portable `**/name`
+    /// form matches `name` at any depth (GNU tar 1.35, verified empirically
+    /// 2026-12-14); so does a bare `name`; a pattern containing `/` without
+    /// the `**/` prefix is anchored to the archive root. Canonical form:
+    /// `**/name` (see the excludes docs in profile::SourceSpec::Tree).
     pub excludes: &'a [String],
     pub out: &'a Path,
     pub zstd_level: u8,
@@ -140,4 +143,111 @@ pub fn tar_stream(cfg: &TarStreamConfig) -> Result<SentStream> {
         raw_bytes: raw_total,
         size_bytes: size,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Live: real GNU tar with exclude patterns. Gated on tar+zstd presence
+    /// (skips where they're missing).
+    ///
+    /// Semantics pinned empirically 2026-12-14 (GNU tar 1.35):
+    /// - `**/name` matches `name` (file or dir) at ANY depth, including
+    ///   directly under the tree root.
+    /// - a bare `name` (no glob/slash) ALSO matches at any depth in GNU tar
+    ///   — but matches NOTHING in borg (borg matches patterns against the
+    ///   full path), which is why the portable keel form is `**/name`.
+    /// - a pattern containing `/` without the `**/` prefix is anchored to
+    ///   the archive root: `a/blobs` matches only `<root>/a/blobs`.
+    #[test]
+    fn live_tar_exclude_semantics() {
+        if crate::detect::which("tar").is_none() {
+            return;
+        }
+        // zstd must actually WORK, not merely exist — the devenv image once
+        // shipped a broken binary/library mix (zstd 1.5.7 binary against
+        // libzstd 1.6.0) where even `--version` fails. Round-trip smoke:
+        let zstd_ok = Command::new("sh")
+            .args(["-c", "echo x | zstd -q -c | zstd -dc >/dev/null 2>&1"])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !zstd_ok {
+            return;
+        }
+        let base = std::env::temp_dir().join(format!("keel-live-tar-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let src = base.join("src");
+        for d in ["keep", "a/blobs", "a/b/c/blobs", "blobs"] {
+            std::fs::create_dir_all(src.join(d)).unwrap();
+        }
+        std::fs::write(src.join("keep/data.txt"), b"keep").unwrap();
+        std::fs::write(src.join("a/blobs/x"), b"x").unwrap();
+        std::fs::write(src.join("a/b/c/blobs/y"), b"y").unwrap();
+        std::fs::write(src.join("blobs/z"), b"z").unwrap();
+        std::fs::write(src.join("rootfile"), b"r").unwrap();
+
+        // Run tar_stream with the given excludes; return member names
+        // (normalized: leading `./` stripped).
+        let members = |excludes: &[&str]| -> Vec<String> {
+            let out = base.join("out.zst");
+            let _ = std::fs::remove_file(&out);
+            let ex: Vec<String> = excludes.iter().map(|s| s.to_string()).collect();
+            tar_stream(&TarStreamConfig {
+                name: "keel-test",
+                src: &src,
+                excludes: &ex,
+                out: &out,
+                zstd_level: 3,
+                zstd_threads: None,
+                on_progress: &|_, _| {},
+            })
+            .expect("tar_stream failed");
+            let sh = format!(
+                "zstd -dc '{}' | tar -tf -",
+                out.to_string_lossy().replace('\'', "'\\''")
+            );
+            let o = Command::new("sh").args(["-c", &sh]).output().expect("zstd | tar -tf");
+            assert!(
+                o.status.success(),
+                "listing failed: {}",
+                String::from_utf8_lossy(&o.stderr)
+            );
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .map(|l| l.strip_prefix("./").unwrap_or(l).to_string())
+                .collect()
+        };
+        let has_blob = |ms: &[String]| ms.iter().any(|m| m.split('/').any(|c| c == "blobs"));
+
+        // Portable form: every `blobs` gone (any depth, incl. root level),
+        // everything else kept.
+        let ms = members(&["**/blobs"]);
+        assert!(!has_blob(&ms), "`**/blobs` must exclude at any depth: {ms:?}");
+        assert!(ms.iter().any(|m| m == "keep/data.txt"), "keep/data.txt missing: {ms:?}");
+        assert!(ms.iter().any(|m| m == "rootfile"), "rootfile missing: {ms:?}");
+
+        // Bare name: GNU tar matches at any depth too (borg does NOT — see
+        // live_borg_exclude_semantics in borg.rs).
+        let ms = members(&["blobs"]);
+        assert!(!has_blob(&ms), "GNU tar matches bare names at any depth: {ms:?}");
+
+        // Slash pattern: anchored to the archive root.
+        let ms = members(&["a/blobs"]);
+        assert!(
+            !ms.iter().any(|m| m == "a/blobs" || m.starts_with("a/blobs/")),
+            "anchored `a/blobs` must exclude <root>/a/blobs: {ms:?}"
+        );
+        assert!(
+            ms.iter().any(|m| m == "a/b/c/blobs/y"),
+            "anchored `a/blobs` must NOT touch a/b/c/blobs: {ms:?}"
+        );
+        assert!(
+            ms.iter().any(|m| m == "blobs/z"),
+            "anchored `a/blobs` must NOT touch root-level blobs: {ms:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

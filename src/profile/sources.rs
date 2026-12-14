@@ -41,9 +41,13 @@ pub enum SourceSpec {
         #[serde(skip_serializing_if = "Option::is_none")]
         methods: Option<Vec<String>>,
         /// Exclusion patterns — one portable list, applied by tar, borg and
-        /// squashfs (keel adapts each engine's pattern language; the portable
-        /// form is `**/name`, verified against GNU tar, borg 1.4.5 and
-        /// squashfs-tools 4.7.4). btrfs streams carry the whole subvolume —
+        /// squashfs. The portable form is `**/name`: it matches `name` (file
+        /// or dir) at any depth in GNU tar 1.35 and borg 1.4.5 (verified
+        /// empirically 2026-12-14), and keel expands it to a depth ladder
+        /// for squashfs-tools 4.7.4. Mind the asymmetry: a bare `name`
+        /// happens to work in GNU tar (matches at any depth) but matches
+        /// NOTHING in borg (borg matches patterns against the full path) —
+        /// always use `**/name`. btrfs streams carry the whole subvolume —
         /// excludes do not apply to them.
         #[serde(default)]
         #[serde(skip_serializing_if = "Vec::is_empty")]

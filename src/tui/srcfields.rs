@@ -45,7 +45,7 @@ pub(crate) struct SrcFieldDef {
 /// stable references); [`src_def`] looks one up by id.
 pub(crate) static SRC_ALL: [SrcFieldDef; 15] = [
     SrcFieldDef { id: SrcFieldId::Path,       label: "path",       optional: false, hint: "absolute path (starts with /) — the tree to back up" },
-    SrcFieldDef { id: SrcFieldId::Excludes,   label: "excludes",   optional: true,  hint: "comma-separated patterns — empty clears (applies to tar/borg/squashfs)" },
+    SrcFieldDef { id: SrcFieldId::Excludes,   label: "excludes",   optional: true,  hint: "comma-separated — portable form is `**/name` (any depth, all engines); empty clears" },
     SrcFieldDef { id: SrcFieldId::Subvolumes, label: "subvolumes", optional: true,  hint: "checkbox picker — `all` (default) or specific subvolumes (btrfs trees)" },
     SrcFieldDef { id: SrcFieldId::Database,   label: "database",   optional: false, hint: "non-empty — the database to dump" },
     SrcFieldDef { id: SrcFieldId::User,       label: "user",       optional: true,  hint: "DB user (pg_dump -U) — empty unsets" },
