@@ -97,8 +97,36 @@ struct FieldEditor {
     drill: Option<usize>,
     /// Source field being edited (None = list mode).
     src_editing: Option<SrcFieldId>,
+    /// List-mode picker (Inc 4d): the methods/subvolumes checkbox lists and
+    /// the category dropdown. Mutually exclusive with the two text-edit
+    /// fields above (None = no picker open).
+    list_edit: Option<ListEdit>,
     chars: Vec<char>,
     cursor: usize,
+}
+
+/// One option of a list-mode picker (Inc 4d). `value` is what gets written
+/// on apply; the category dropdown uses the empty string as its `custom…`
+/// sentinel (a real category is never empty).
+#[derive(Debug, Clone)]
+struct ListOption {
+    label: String,
+    value: String,
+    /// Checked when the picker opens — the field's current state.
+    checked: bool,
+}
+
+/// List-mode edit state (Inc 4d, Kyo's picker specs): methods/subvolumes
+/// are checkbox lists (`multi` — space toggles, Enter applies the checked
+/// set), the category is a dropdown (Enter/space applies the highlighted
+/// row). `hint` explains the picker inside its box.
+#[derive(Debug, Clone)]
+struct ListEdit {
+    field: SrcFieldId,
+    multi: bool,
+    options: Vec<ListOption>,
+    sel: usize,
+    hint: String,
 }
 
 #[derive(Debug, Clone)]
@@ -1264,7 +1292,7 @@ struct SrcFieldDef {
 static SRC_ALL: [SrcFieldDef; 15] = [
     SrcFieldDef { id: SrcFieldId::Path,       label: "path",       optional: false, hint: "absolute path (starts with /) — the tree to back up" },
     SrcFieldDef { id: SrcFieldId::Excludes,   label: "excludes",   optional: true,  hint: "comma-separated patterns — empty clears (applies to tar/borg/squashfs)" },
-    SrcFieldDef { id: SrcFieldId::Subvolumes, label: "subvolumes", optional: true,  hint: "`all`, or comma-separated names relative to the device top-level" },
+    SrcFieldDef { id: SrcFieldId::Subvolumes, label: "subvolumes", optional: true,  hint: "checkbox picker — `all` (default) or specific subvolumes (btrfs trees)" },
     SrcFieldDef { id: SrcFieldId::Database,   label: "database",   optional: false, hint: "non-empty — the database to dump" },
     SrcFieldDef { id: SrcFieldId::User,       label: "user",       optional: true,  hint: "DB user (pg_dump -U) — empty unsets" },
     SrcFieldDef { id: SrcFieldId::Host,       label: "host",       optional: true,  hint: "server host (pg_dump -h) — empty = local socket" },
@@ -1275,8 +1303,8 @@ static SRC_ALL: [SrcFieldDef; 15] = [
     SrcFieldDef { id: SrcFieldId::Device,     label: "device",     optional: true,  hint: "whole disk — `nvme0n1` is saved as `/dev/nvme0n1`; empty = auto (disk of /)" },
     SrcFieldDef { id: SrcFieldId::Include,    label: "include",    optional: true,  hint: "comma-separated absolute paths — empty clears (baseline stays)" },
     SrcFieldDef { id: SrcFieldId::Name,       label: "name",       optional: true,  hint: "free label for logs and the manifest — empty unsets" },
-    SrcFieldDef { id: SrcFieldId::Category,   label: "category",   optional: false, hint: "non-empty — day-dir subdirectory (os, home, extra, boot, …)" },
-    SrcFieldDef { id: SrcFieldId::Methods,    label: "methods",    optional: true,  hint: "comma-separated subset of btrfs, borg, tar, squashfs — empty = kind default" },
+    SrcFieldDef { id: SrcFieldId::Category,   label: "category",   optional: false, hint: "dropdown — os, home, extra, boot, or custom…" },
+    SrcFieldDef { id: SrcFieldId::Methods,    label: "methods",    optional: true,  hint: "checkbox picker — none checked = kind default" },
 ];
 
 fn src_def(id: SrcFieldId) -> &'static SrcFieldDef {
@@ -1522,19 +1550,28 @@ fn parse_items(raw: &str) -> Result<Vec<String>, String> {
 }
 
 /// Same as [`parse_items`] but every entry must be a known method name;
-/// empty input = None (the kind default applies).
-fn parse_method_list(raw: &str) -> Result<Option<Vec<String>>, String> {
+/// empty input = None (the kind default applies). `allow_plain` is false
+/// for trees — `plain` only makes sense for kind sources (plan.rs refuses
+/// it on trees too).
+fn parse_method_list(raw: &str, allow_plain: bool) -> Result<Option<Vec<String>>, String> {
     let t = raw.trim();
     if t.is_empty() {
         return Ok(None);
     }
     let items = parse_items(t)?;
+    let mut valid = SRC_METHODS.to_vec();
+    if allow_plain {
+        valid.push("plain");
+    }
     for it in &items {
-        if !SRC_METHODS.contains(&it.as_str()) {
-            return Err(format!(
-                "unknown method {it:?} — valid: {}",
-                SRC_METHODS.join(", ")
-            ));
+        if it == "plain" && !allow_plain {
+            return Err(
+                "method `plain` only makes sense for kind sources (gpt/efi/creds/…) — a tree's backup must be packaged (btrfs, borg, tar, squashfs)"
+                    .into(),
+            );
+        }
+        if !valid.contains(&it.as_str()) {
+            return Err(format!("unknown method {it:?} — valid: {}", valid.join(", ")));
         }
     }
     Ok(Some(items))
@@ -1673,9 +1710,381 @@ fn src_field_apply(id: SrcFieldId, spec: &mut profile::SourceSpec, raw: &str) ->
             }
             set_category(spec, t.to_string());
         }
-        SrcFieldId::Methods => set_methods(spec, parse_method_list(t)?),
+        SrcFieldId::Methods => {
+            // `plain` is a kind-source method; trees must be packaged.
+            let allow_plain = !matches!(spec, profile::SourceSpec::Tree { .. });
+            set_methods(spec, parse_method_list(t, allow_plain)?)
+        }
     }
     Ok(())
+}
+
+// ---- #18 Inc 4d: list-mode pickers (methods / subvolumes / category) -----
+
+/// Known category values for the dropdown (the day-dir subdirs keel uses;
+/// anything else is a custom entry).
+const KNOWN_CATEGORIES: [&str; 4] = ["os", "home", "extra", "boot"];
+
+/// What "nothing checked" means for this kind's `methods` — mirrors the
+/// `parse_methods` defaults in plan.rs (btrfs trees default to btrfs).
+fn methods_default_hint(spec: &profile::SourceSpec) -> &'static str {
+    match spec {
+        profile::SourceSpec::Tree { .. } => {
+            "none checked = kind default (tar; btrfs on btrfs filesystems)"
+        }
+        profile::SourceSpec::PgDump { .. }
+        | profile::SourceSpec::PodmanSave { .. }
+        | profile::SourceSpec::SystemdState { .. } => "none checked = kind default (tar)",
+        _ => "none checked = kind default (plain)",
+    }
+}
+
+/// True when a stored method name (possibly an alias like `btrfs-send` /
+/// `tar-zstd` / `squash`) refers to the canonical picker name.
+fn method_is(canonical: &str, stored: &str) -> bool {
+    canonical == stored
+        || (canonical == "btrfs" && stored == "btrfs-send")
+        || (canonical == "tar" && stored == "tar-zstd")
+        || (canonical == "squashfs" && stored == "squash")
+}
+
+/// Checkbox options for `methods`. Trees never offer `plain` (plan.rs
+/// refuses it); `btrfs` only for trees actually on a btrfs filesystem (it
+/// fails at run time elsewhere). Kind sources get `plain` + the three file
+/// packagers — btrfs send/receive needs a subvolume, so it is not offered
+/// for them.
+fn method_options(spec: &profile::SourceSpec, fs_btrfs: bool) -> Vec<ListOption> {
+    let mut names: Vec<&str> = Vec::new();
+    match spec {
+        profile::SourceSpec::Tree { .. } => {
+            if fs_btrfs {
+                names.push("btrfs");
+            }
+            names.extend(["borg", "tar", "squashfs"]);
+        }
+        _ => names.extend(["plain", "borg", "tar", "squashfs"]),
+    }
+    let current: Vec<String> = methods_of(spec).cloned().unwrap_or_default();
+    names
+        .into_iter()
+        .map(|n| ListOption {
+            label: n.to_string(),
+            value: n.to_string(),
+            checked: current.iter().any(|c| method_is(n, c)),
+        })
+        .collect()
+}
+
+/// Checkbox options for a tree's `subvolumes`: `all` first, then every
+/// nested subvolume found on the filesystem, plus any name already stored
+/// that discovery did not return (a configured subvolume is never silently
+/// dropped). `discovered` = relativized names.
+fn subvolume_options(spec: &profile::SourceSpec, discovered: &[String]) -> Vec<ListOption> {
+    let (sel_all, stored): (bool, Vec<String>) = match spec {
+        profile::SourceSpec::Tree { subvolumes, .. } => match subvolumes {
+            profile::SubvolumeSelection::All => (true, Vec::new()),
+            profile::SubvolumeSelection::List(v) => (false, v.clone()),
+        },
+        _ => (false, Vec::new()),
+    };
+    let mut names: Vec<String> = Vec::new();
+    for d in discovered {
+        if !names.contains(d) {
+            names.push(d.clone());
+        }
+    }
+    for s in &stored {
+        if !names.contains(s) {
+            names.push(s.clone()); // stored but not discovered — keep it
+        }
+    }
+    names.sort();
+    let mut opts = vec![ListOption {
+        label: "all".to_string(),
+        value: "all".to_string(),
+        checked: sel_all,
+    }];
+    opts.extend(names.into_iter().map(|n| {
+        let checked = stored.contains(&n);
+        ListOption {
+            label: n.clone(),
+            value: n,
+            checked,
+        }
+    }));
+    opts
+}
+
+/// Dropdown options for `category`: the known day-dir subdirs, the current
+/// value prepended when it is not one of them (a custom value stays
+/// visible and selectable), and a `custom…` row that falls back to the
+/// text box.
+fn category_options(spec: &profile::SourceSpec) -> Vec<ListOption> {
+    let cur = spec.category();
+    let mut opts: Vec<ListOption> = Vec::new();
+    if !cur.is_empty() && !KNOWN_CATEGORIES.contains(&cur.as_str()) {
+        opts.push(ListOption {
+            label: cur.clone(),
+            value: cur.clone(),
+            checked: true,
+        });
+    }
+    for k in KNOWN_CATEGORIES {
+        opts.push(ListOption {
+            label: k.to_string(),
+            value: k.to_string(),
+            checked: !cur.is_empty() && cur == k,
+        });
+    }
+    opts.push(ListOption {
+        label: "custom…".to_string(),
+        value: String::new(), // sentinel: empty = "open the text box"
+        checked: false,
+    });
+    opts
+}
+
+/// The text form a checkbox-list apply writes: `all` wins over the
+/// individual names; an empty methods set = the kind default (empty
+/// string); an empty subvolume selection refuses.
+fn list_apply_raw(field: SrcFieldId, checked: &[String]) -> Result<String, String> {
+    match field {
+        SrcFieldId::Subvolumes => {
+            if checked.iter().any(|c| c == "all") {
+                Ok("all".to_string())
+            } else if checked.is_empty() {
+                Err("check `all` or at least one subvolume".into())
+            } else {
+                Ok(checked.join(", "))
+            }
+        }
+        _ => Ok(checked.join(", ")),
+    }
+}
+
+/// Space in a checkbox list: toggle the row. The subvolume picker treats
+/// `all` as mutually exclusive with the individual names (checking one
+/// clears the others).
+fn list_toggle(le: &mut ListEdit, i: usize) {
+    let Some(o) = le.options.get_mut(i) else { return };
+    let is_all = o.value == "all" && le.field == SrcFieldId::Subvolumes;
+    let turning_on = !o.checked;
+    o.checked = turning_on;
+    if !turning_on {
+        return;
+    }
+    for other in le.options.iter_mut() {
+        let other_is_all = other.value == "all" && le.field == SrcFieldId::Subvolumes;
+        if is_all && other_is_all {
+            continue;
+        }
+        if (is_all && !other_is_all) || (other_is_all && !is_all) {
+            other.checked = false;
+        }
+    }
+}
+
+/// Open the list-mode picker for a source field. Builder refusals (the
+/// subvolume picker on a non-btrfs tree) become a `st.msg`; the picker
+/// only opens when it has sensible options.
+fn open_list_picker(st: &mut State, idx: usize, id: SrcFieldId) {
+    let Some((_, prof)) = &st.profile else {
+        st.msg = "no profile loaded".into();
+        return;
+    };
+    let Some(spec) = prof.sources.get(idx) else {
+        st.msg = "source vanished — back to the field list".into();
+        back_from_source(st);
+        return;
+    };
+    let le = match id {
+        SrcFieldId::Methods => {
+            let fs_btrfs = match spec {
+                profile::SourceSpec::Tree { path, .. } => {
+                    crate::detect::fs_type(path).as_deref() == Some("btrfs")
+                }
+                _ => false,
+            };
+            ListEdit {
+                field: id,
+                multi: true,
+                options: method_options(spec, fs_btrfs),
+                sel: 0,
+                hint: methods_default_hint(spec).to_string(),
+            }
+        }
+        SrcFieldId::Subvolumes => {
+            // Subvolumes only exist on btrfs trees — say so instead of
+            // showing an empty picker. Discovery is a `find` over the tree,
+            // the same one plan-build/suggest run.
+            let empty_path = std::path::PathBuf::new();
+            let (path, fs) = match spec {
+                profile::SourceSpec::Tree { path, .. } => (path, crate::detect::fs_type(path)),
+                _ => (&empty_path, None),
+            };
+            if fs.as_deref() != Some("btrfs") {
+                st.msg = format!(
+                    "subvolumes only apply to btrfs trees — {} is on '{}'",
+                    path.display(),
+                    fs.as_deref().unwrap_or("?")
+                );
+                return;
+            }
+            let root = path.display().to_string();
+            let mut discovered: Vec<String> = crate::detect::find_nested_subvolumes(&[&root])
+                .iter()
+                .filter_map(|abs| crate::subvol::relativize(&root, abs))
+                .collect();
+            discovered.sort();
+            ListEdit {
+                field: id,
+                multi: true,
+                options: subvolume_options(spec, &discovered),
+                sel: 0,
+                hint: "`all` = every subvolume (default); check names to narrow".to_string(),
+            }
+        }
+        SrcFieldId::Category => {
+            let options = category_options(spec);
+            let sel = options.iter().position(|o| o.checked).unwrap_or(0);
+            ListEdit {
+                field: id,
+                multi: false,
+                options,
+                sel,
+                hint: "day-dir subdirectory — `custom…` opens a text box".to_string(),
+            }
+        }
+        _ => return,
+    };
+    if let Some(fe) = st.field_editor.as_mut() {
+        fe.list_edit = Some(le);
+    }
+}
+
+/// Post-apply bookkeeping shared by both source editors: rebuild the plan,
+/// mark `sources` touched + dirty, report, close the input — the drill-down
+/// list stays open (same contract as [`apply_field_edit`]).
+fn commit_src_edit(st: &mut State, label: &str, shown: &str) {
+    let Some((pp, prof)) = st.profile.as_mut() else {
+        st.msg = "no profile loaded".into();
+        st.field_editor = None;
+        return;
+    };
+    let rebuilt = plan::build_plan(pp, prof);
+    match rebuilt {
+        Ok(p) => {
+            st.plan = Some(p);
+            st.plan_err = None;
+        }
+        Err(e) => st.plan_err = Some(format!("{e:#}")),
+    }
+    st.profile_dirty = true;
+    st.touched.insert("sources");
+    st.msg = format!("source {label} = {shown} — [s] saves it, [r] reloads discards");
+    if let Some(fe) = st.field_editor.as_mut() {
+        fe.src_editing = None;
+        fe.list_edit = None;
+        fe.chars.clear();
+        fe.cursor = 0;
+    }
+}
+
+/// Shared tail of the text + list editors: apply `raw` to the field, then
+/// [`commit_src_edit`]. Refusals keep the input open with its state intact.
+fn finish_src_field_apply(
+    st: &mut State,
+    idx: usize,
+    field: SrcFieldId,
+    raw: &str,
+    label: &str,
+    shown: &str,
+) {
+    {
+        let Some((_, prof)) = st.profile.as_mut() else {
+            st.msg = "no profile loaded".into();
+            st.field_editor = None;
+            return;
+        };
+        let Some(spec) = prof.sources.get_mut(idx) else {
+            st.msg = "source vanished — back to the field list".into();
+            st.field_editor = None;
+            return;
+        };
+        if let Err(e) = src_field_apply(field, spec, raw) {
+            st.msg = e;
+            return;
+        }
+    }
+    commit_src_edit(st, label, shown);
+}
+
+/// Enter in the list-mode picker (Inc 4d): apply the checked set (multi)
+/// or the highlighted row (single). Errors keep the picker open.
+fn apply_src_list_edit(st: &mut State) {
+    // Owned snapshot first (the plan-borrow pattern): which source, which
+    // field, the options + cursor — then the profile can be borrowed.
+    let Some((idx, field, opts, sel, multi)) = st.field_editor.as_ref().and_then(|fe| {
+        let idx = fe.drill?;
+        let le = fe.list_edit.as_ref()?;
+        Some((idx, le.field, le.options.clone(), le.sel, le.multi))
+    }) else {
+        return;
+    };
+    let Some(prof) = st.profile.as_ref().map(|(_, p)| p) else {
+        st.msg = "no profile loaded".into();
+        st.field_editor = None;
+        return;
+    };
+    let Some(spec) = prof.sources.get(idx) else {
+        st.msg = "source vanished — back to the field list".into();
+        st.field_editor = None;
+        return;
+    };
+    let label = src_def(field).label.to_string();
+
+    if !multi {
+        // ---- dropdown (category): apply the highlighted row -------------
+        let Some(chosen) = opts.get(sel.min(opts.len().saturating_sub(1))) else {
+            return;
+        };
+        if chosen.value.is_empty() {
+            // `custom…` → fall back to the text box, prefilled with the
+            // current value.
+            let cur = spec.category();
+            if let Some(fe) = st.field_editor.as_mut() {
+                fe.list_edit = None;
+                fe.src_editing = Some(field);
+                fe.chars = cur.chars().collect();
+                fe.cursor = fe.chars.len();
+            }
+            st.msg = "type a custom category — Enter applies".into();
+            return;
+        }
+        let raw = chosen.value.clone();
+        finish_src_field_apply(st, idx, field, &raw, &label, &raw);
+        return;
+    }
+
+    // ---- checkbox list ---------------------------------------------------
+    let checked: Vec<String> = opts
+        .iter()
+        .filter(|o| o.checked)
+        .map(|o| o.value.clone())
+        .collect();
+    let raw = match list_apply_raw(field, &checked) {
+        Ok(r) => r,
+        Err(e) => {
+            st.msg = e;
+            return;
+        }
+    };
+    let shown = if raw.trim().is_empty() {
+        "(kind default)".to_string()
+    } else {
+        raw.clone()
+    };
+    finish_src_field_apply(st, idx, field, &raw, &label, &shown);
 }
 
 /// Drill into a source (Enter on a sources row): the list switches to that
@@ -1729,7 +2138,12 @@ fn begin_src_edit(st: &mut State) {
     });
     match prefill {
         Some((id, val)) => {
-            if let Some(fe) = st.field_editor.as_mut() {
+            // List-mode fields (Inc 4d) open the picker instead of the text
+            // box; everything else edits as text.
+            if matches!(id, SrcFieldId::Methods | SrcFieldId::Subvolumes | SrcFieldId::Category)
+            {
+                open_list_picker(st, idx, id);
+            } else if let Some(fe) = st.field_editor.as_mut() {
                 fe.src_editing = Some(id);
                 fe.chars = val.chars().collect();
                 fe.cursor = fe.chars.len();
@@ -1756,43 +2170,18 @@ fn apply_src_field_edit(st: &mut State) {
     }) else {
         return;
     };
-    let Some((pp, prof)) = st.profile.as_mut() else {
-        st.msg = "no profile loaded".into();
-        st.field_editor = None;
-        return;
-    };
-    // The field's label, resolved BEFORE the source is mutably borrowed.
-    let label = prof
-        .sources
-        .get(idx)
-        .and_then(|spec| src_fields(spec).iter().find(|f| f.id == id).map(|f| f.label))
-        .unwrap_or("?");
-    let Some(spec) = prof.sources.get_mut(idx) else {
-        st.msg = "source vanished — back to the field list".into();
-        st.field_editor = None;
-        return;
-    };
-    if let Err(e) = src_field_apply(id, spec, &raw) {
-        st.msg = e;
-        return;
-    }
-    let rebuilt = plan::build_plan(pp, prof);
-    match rebuilt {
-        Ok(p) => {
-            st.plan = Some(p);
-            st.plan_err = None;
-        }
-        Err(e) => st.plan_err = Some(format!("{e:#}")),
-    }
-    st.profile_dirty = true;
-    st.touched.insert("sources");
+    let label = st
+        .profile
+        .as_ref()
+        .and_then(|(_, prof)| {
+            prof.sources
+                .get(idx)
+                .and_then(|spec| src_fields(spec).iter().find(|f| f.id == id).map(|f| f.label))
+        })
+        .unwrap_or("?")
+        .to_string();
     let shown = if raw.trim().is_empty() { "(unset)".to_string() } else { raw.trim().to_string() };
-    st.msg = format!("source {label} = {shown} — [s] saves it, [r] reloads discards");
-    if let Some(fe) = st.field_editor.as_mut() {
-        fe.src_editing = None;
-        fe.chars.clear();
-        fe.cursor = 0;
-    }
+    finish_src_field_apply(st, idx, id, &raw, &label, &shown);
 }
 
 /// Open the settings field editor (`e`). Refuses without a loaded profile.
@@ -1807,6 +2196,7 @@ fn open_field_editor(st: &mut State) {
         editing: None,
         drill: None,
         src_editing: None,
+        list_edit: None,
         chars: Vec::new(),
         cursor: 0,
     });
@@ -2742,6 +3132,12 @@ fn render_field_editor(f: &mut Frame, st: &State, area: ratatui::layout::Rect) {
         return;
     }
 
+    // ---- list-mode picker (Inc 4d) ---------------------------------------
+    if fe.list_edit.is_some() {
+        render_list_picker(f, fe, area);
+        return;
+    }
+
     // ---- list mode ------------------------------------------------------
     // Either the drilled source's fields (Inc 4c) or the main list: static
     // fields grouped by section + a sources section (one row per source).
@@ -2898,6 +3294,80 @@ fn render_field_editor(f: &mut Frame, st: &State, area: ratatui::layout::Rect) {
                     .border_style(Style::default().fg(Color::Cyan)),
             )
             .scroll((offset as u16, 0)),
+        parea,
+    );
+}
+
+/// The list-mode picker box (Inc 4d): checkbox list (multi) or dropdown
+/// (single), same centered-box idiom as the text editor. Row prefixes are
+/// equality-width (3-char cursor + 3-char marker) — the alignment rule.
+fn render_list_picker(f: &mut Frame, fe: &FieldEditor, area: ratatui::layout::Rect) {
+    let Some(le) = &fe.list_edit else { return };
+    let label = src_def(le.field).label;
+    const MAXOPTS: usize = 12;
+    let w = area.width.saturating_sub(4).clamp(40, 76);
+    let nshow = le.options.len().min(MAXOPTS);
+    let h = ((nshow + 6) as u16).clamp(6, 26); // opts + title + 2 blanks + hint + borders
+    let parea = ratatui::layout::Rect {
+        x: area.x + area.width.saturating_sub(w) / 2,
+        y: area.y + area.height.saturating_sub(h) / 2,
+        width: w,
+        height: h,
+    };
+    // Window the options so the cursor stays visible (same idiom as the
+    // text buffer).
+    let start = le.sel.saturating_sub(MAXOPTS.saturating_sub(1));
+    let mut lines: Vec<Line> = Vec::new();
+    let hdr = if le.multi {
+        format!(" {label} — ↑↓ move · space toggles · Enter applies · Esc cancels ")
+    } else {
+        format!(" {label} — ↑↓ move · Enter picks · Esc cancels ")
+    };
+    lines.push(Line::styled(
+        hdr,
+        Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+    ));
+    lines.push(Line::from(Span::raw("")));
+    for (oi, o) in le.options.iter().enumerate().skip(start).take(nshow) {
+        let sel = oi == le.sel;
+        let mut spans: Vec<Span> = Vec::new();
+        spans.push(Span::styled(
+            if sel { "▸  " } else { "   " },
+            Style::default().fg(Color::Yellow),
+        ));
+        let marker = if le.multi {
+            if o.checked { "[x] " } else { "[ ] " }
+        } else if sel {
+            "(•) "
+        } else {
+            "( ) "
+        };
+        spans.push(Span::styled(
+            marker,
+            Style::default().fg(if o.checked { Color::Green } else { Color::DarkGray }),
+        ));
+        spans.push(Span::styled(
+            o.label.clone(),
+            Style::default().fg(if sel { Color::White } else { Color::Gray }),
+        ));
+        let mut line = Line::from(spans);
+        if sel {
+            line = line.style(Style::default().bg(Color::Blue));
+        }
+        lines.push(line);
+    }
+    lines.push(Line::from(Span::raw("")));
+    lines.push(Line::styled(
+        format!("  {}", le.hint),
+        Style::default().fg(Color::DarkGray),
+    ));
+    f.render_widget(
+        Paragraph::new(lines).block(
+            Block::default()
+                .borders(ratatui::widgets::Borders::ALL)
+                .title(format!(" pick {label} "))
+                .border_style(Style::default().fg(Color::Cyan)),
+        ),
         parea,
     );
 }
@@ -3172,6 +3642,63 @@ fn run_loop(
         // `q` closes the editor instead of quitting, and Esc steps back
         // instead of quitting.
         if st.field_editor.is_some() {
+            // List-mode picker (Inc 4d): ↑↓ move, space toggles (multi) /
+            // picks (single), Enter applies, Esc cancels. Swallows every
+            // key while open — `q` must not close the editor mid-pick.
+            let in_list = st
+                .field_editor
+                .as_ref()
+                .map(|fe| fe.list_edit.is_some())
+                .unwrap_or(false);
+            if in_list {
+                match ev.code {
+                    KeyCode::Up => {
+                        if let Some(fe) = st.field_editor.as_mut() {
+                            if let Some(le) = &mut fe.list_edit {
+                                le.sel = le.sel.saturating_sub(1);
+                            }
+                        }
+                    }
+                    KeyCode::Down => {
+                        if let Some(fe) = st.field_editor.as_mut() {
+                            if let Some(le) = &mut fe.list_edit {
+                                if le.sel + 1 < le.options.len() {
+                                    le.sel += 1;
+                                }
+                            }
+                        }
+                    }
+                    KeyCode::Char(' ') => {
+                        let multi = st
+                            .field_editor
+                            .as_ref()
+                            .and_then(|fe| fe.list_edit.as_ref())
+                            .map(|le| le.multi)
+                            .unwrap_or(false);
+                        if multi {
+                            if let Some(fe) = st.field_editor.as_mut() {
+                                if let Some(le) = &mut fe.list_edit {
+                                    list_toggle(le, le.sel);
+                                }
+                            }
+                        } else {
+                            // single mode: space = pick the highlighted row.
+                            apply_src_list_edit(&mut st);
+                        }
+                    }
+                    KeyCode::Enter | KeyCode::Char('\r') | KeyCode::Char('\n') => {
+                        apply_src_list_edit(&mut st);
+                    }
+                    KeyCode::Esc => {
+                        if let Some(fe) = st.field_editor.as_mut() {
+                            fe.list_edit = None;
+                        }
+                        st.msg = "pick cancelled".into();
+                    }
+                    _ => {}
+                }
+                continue;
+            }
             // Input mode covers BOTH editors: static field (4b) and source
             // field (4c) share the same chars buffer.
             let editing = st
@@ -4968,6 +5495,311 @@ sources:
         // begin_src_edit without a drill is a no-op (main list).
         begin_src_edit(&mut st);
         assert!(st.field_editor.as_ref().unwrap().src_editing.is_none());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // ---- #18 Inc 4d: list-mode pickers (methods / subvolumes / category) --
+
+    /// Method options per kind: trees never see `plain`, `btrfs` only on a
+    /// btrfs filesystem; kind sources see `plain` but never `btrfs` (it
+    /// fails at run time without a subvolume).
+    #[test]
+    fn method_options_per_kind() {
+        let tree: profile::SourceSpec =
+            serde_yaml::from_str("path: /\nmethods: [borg]").unwrap();
+        let opts = method_options(&tree, true);
+        let names: Vec<&str> = opts.iter().map(|o| o.label.as_str()).collect();
+        assert_eq!(names, ["btrfs", "borg", "tar", "squashfs"]);
+        assert!(opts[1].checked, "the current method stays checked");
+        assert!(!opts[0].checked);
+
+        let opts = method_options(&tree, false);
+        let names: Vec<&str> = opts.iter().map(|o| o.label.as_str()).collect();
+        assert_eq!(names, ["borg", "tar", "squashfs"], "no btrfs off btrfs");
+
+        let efi: profile::SourceSpec = serde_yaml::from_str("kind: efi").unwrap();
+        let opts = method_options(&efi, false);
+        let names: Vec<&str> = opts.iter().map(|o| o.label.as_str()).collect();
+        assert_eq!(names, ["plain", "borg", "tar", "squashfs"]);
+        assert!(opts.iter().all(|o| !o.checked), "nothing set = nothing checked");
+
+        // Aliases in the stored list still mark their canonical row.
+        let alias: profile::SourceSpec =
+            serde_yaml::from_str("path: /\nmethods: [btrfs-send, tar-zstd]").unwrap();
+        let opts = method_options(&alias, true);
+        assert!(opts[0].checked && opts[2].checked, "aliases map to canonical rows");
+    }
+
+    /// The subvolume picker lists `all` + discovered names and keeps any
+    /// stored name discovery did not return (never silently dropped).
+    #[test]
+    fn subvolume_options_merge_stored() {
+        let tree: profile::SourceSpec =
+            serde_yaml::from_str("path: /\nsubvolumes: [home, ghost]").unwrap();
+        let opts = subvolume_options(&tree, &["var".to_string(), "home".to_string()]);
+        let names: Vec<&str> = opts.iter().map(|o| o.label.as_str()).collect();
+        assert_eq!(names, ["all", "ghost", "home", "var"], "sorted, stored kept");
+        assert!(!opts[0].checked);
+        assert!(opts[1].checked && opts[2].checked, "stored names checked");
+        assert!(!opts[3].checked);
+
+        let tree_all: profile::SourceSpec = serde_yaml::from_str("path: /\n").unwrap();
+        let opts = subvolume_options(&tree_all, &["home".to_string()]);
+        assert!(opts[0].checked, "All selects the `all` row");
+        assert!(!opts[1].checked);
+    }
+
+    /// The category dropdown knows the four day-dir subdirs and keeps a
+    /// custom current value visible and checked.
+    #[test]
+    fn category_options_known_and_custom() {
+        let tree: profile::SourceSpec = serde_yaml::from_str("path: /\ncategory: home").unwrap();
+        let opts = category_options(&tree);
+        let names: Vec<&str> = opts.iter().map(|o| o.label.as_str()).collect();
+        assert_eq!(names, ["os", "home", "extra", "boot", "custom…"]);
+        assert_eq!(opts.iter().position(|o| o.checked), Some(1));
+
+        let custom: profile::SourceSpec = serde_yaml::from_str("path: /\ncategory: data").unwrap();
+        let opts = category_options(&custom);
+        let names: Vec<&str> = opts.iter().map(|o| o.label.as_str()).collect();
+        assert_eq!(names, ["data", "os", "home", "extra", "boot", "custom…"]);
+        assert!(opts[0].checked, "custom current value kept + checked");
+        assert_eq!(opts[5].value, "", "custom… row is the empty sentinel");
+    }
+
+    /// The checkbox→text mapping: `all` wins over names, an empty methods
+    /// set = the kind default, an empty subvolume selection refuses.
+    #[test]
+    fn list_apply_raw_rules() {
+        assert_eq!(
+            list_apply_raw(SrcFieldId::Methods, &["borg".to_string(), "tar".to_string()]).unwrap(),
+            "borg, tar"
+        );
+        assert_eq!(
+            list_apply_raw(SrcFieldId::Methods, &[]).unwrap(),
+            "", "empty methods = kind default"
+        );
+        assert_eq!(
+            list_apply_raw(SrcFieldId::Subvolumes, &["all".to_string(), "home".to_string()]).unwrap(),
+            "all", "all wins"
+        );
+        assert_eq!(
+            list_apply_raw(SrcFieldId::Subvolumes, &["home".to_string(), "var".to_string()]).unwrap(),
+            "home, var"
+        );
+        assert!(
+            list_apply_raw(SrcFieldId::Subvolumes, &[]).is_err(),
+            "empty subvolume selection refuses"
+        );
+    }
+
+    /// Space toggling: `all` in the subvolume picker is mutually exclusive
+    /// with the individual names.
+    #[test]
+    fn list_toggle_subvolume_exclusivity() {
+        // Explicit stored list → `all` starts unchecked, the stored name
+        // stays checked (sorted: all, ghost, home).
+        let tree: profile::SourceSpec =
+            serde_yaml::from_str("path: /\nsubvolumes: [ghost]\n").unwrap();
+        let mut le = ListEdit {
+            field: SrcFieldId::Subvolumes,
+            multi: true,
+            options: subvolume_options(&tree, &["home".to_string()]),
+            sel: 0,
+            hint: String::new(),
+        };
+        assert!(!le.options[0].checked, "an explicit list does not pre-check `all`");
+        assert!(le.options[1].checked, "the stored name stays checked");
+        assert!(!le.options[2].checked, "a discovered name starts unchecked");
+        list_toggle(&mut le, 0); // all on → names cleared
+        assert!(le.options[0].checked && !le.options[1].checked && !le.options[2].checked);
+        list_toggle(&mut le, 2); // home on → all off
+        assert!(!le.options[0].checked && le.options[2].checked);
+        list_toggle(&mut le, 2); // home off
+        assert!(!le.options[2].checked);
+        // Methods lists have no exclusive rows — toggling is free.
+        let mut le = ListEdit {
+            field: SrcFieldId::Methods,
+            multi: true,
+            options: method_options(&tree, false),
+            sel: 0,
+            hint: String::new(),
+        };
+        list_toggle(&mut le, 0);
+        list_toggle(&mut le, 1);
+        assert!(le.options[0].checked && le.options[1].checked);
+    }
+
+    /// `plain` is valid for kind sources and refused for trees — the Inc
+    /// 4c text validation wrongly rejected it everywhere; the pickers only
+    /// offer it where it works.
+    #[test]
+    fn plain_method_kind_vs_tree() {
+        let mut efi: profile::SourceSpec = serde_yaml::from_str("kind: efi").unwrap();
+        src_field_apply(SrcFieldId::Methods, &mut efi, "plain").unwrap();
+        assert_eq!(src_field_value(SrcFieldId::Methods, &efi), "plain");
+        let mut tree: profile::SourceSpec = serde_yaml::from_str("path: /").unwrap();
+        let err = src_field_apply(SrcFieldId::Methods, &mut tree, "plain").unwrap_err();
+        assert!(err.contains("plain"), "got: {err}");
+        assert!(src_field_apply(SrcFieldId::Methods, &mut tree, "tar").is_ok());
+    }
+
+    /// End-to-end picker flow (Inc 4d): methods write the checked set
+    /// (empty = kind default), subvolumes apply `all`/names or refuse on a
+    /// non-btrfs tree, category picks known values and `custom…` falls
+    /// back to the text box. Each apply rebuilds the plan + marks touched.
+    #[test]
+    fn list_pick_apply_integration() {
+        let dir = std::env::temp_dir().join(format!("keel-tui-4d-apply-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pp = dir.join("profile.yaml");
+        std::fs::write(
+            &pp,
+            "name: T\ndestination:\n  mount_point: /mnt/backup\nsources:\n  - path: /\n",
+        )
+        .unwrap();
+        let mut st = State::new(Some(pp.display().to_string()));
+        assert!(st.profile.is_some(), "profile must load: {:?}", st.profile_err);
+        open_field_editor(&mut st);
+        st.field_editor.as_mut().unwrap().drill = Some(0);
+
+        // ---- methods: check every option → the checked set is written ----
+        {
+            let fe = st.field_editor.as_mut().unwrap();
+            fe.sel = 5; // Methods row
+        }
+        begin_src_edit(&mut st);
+        assert!(
+            st.field_editor.as_ref().unwrap().src_editing.is_none(),
+            "methods opens the picker, not the text box"
+        );
+        let vals: Vec<String> = {
+            let fe = st.field_editor.as_mut().unwrap();
+            let le = fe.list_edit.as_mut().unwrap();
+            assert_eq!(le.field, SrcFieldId::Methods);
+            assert!(le.multi);
+            for o in le.options.iter_mut() {
+                o.checked = true;
+            }
+            le.options.iter().map(|o| o.value.clone()).collect()
+        };
+        apply_src_list_edit(&mut st);
+        assert!(
+            st.field_editor.as_ref().unwrap().list_edit.is_none(),
+            "apply closes the picker"
+        );
+        {
+            let prof = &st.profile.as_ref().unwrap().1;
+            assert_eq!(methods_of(&prof.sources[0]).cloned(), Some(vals));
+        }
+        assert!(st.touched.contains("sources"));
+        assert!(st.profile_dirty);
+
+        // ---- methods: nothing checked → kind default (None) --------------
+        {
+            let fe = st.field_editor.as_mut().unwrap();
+            fe.sel = 5;
+        }
+        begin_src_edit(&mut st);
+        {
+            let fe = st.field_editor.as_mut().unwrap();
+            let le = fe.list_edit.as_mut().unwrap();
+            for o in le.options.iter_mut() {
+                o.checked = false;
+            }
+        }
+        apply_src_list_edit(&mut st);
+        {
+            let prof = &st.profile.as_ref().unwrap().1;
+            assert_eq!(
+                methods_of(&prof.sources[0]).cloned(),
+                None,
+                "empty set = kind default"
+            );
+        }
+
+        // ---- subvolumes: btrfs trees only --------------------------------
+        {
+            let fe = st.field_editor.as_mut().unwrap();
+            fe.sel = 2; // Subvolumes row
+        }
+        begin_src_edit(&mut st);
+        let opened = st.field_editor.as_ref().unwrap().list_edit.is_some();
+        let host_btrfs =
+            crate::detect::fs_type(std::path::Path::new("/")).as_deref() == Some("btrfs");
+        if host_btrfs {
+            assert!(opened, "btrfs host: the picker must open");
+            {
+                let fe = st.field_editor.as_mut().unwrap();
+                let le = fe.list_edit.as_mut().unwrap();
+                le.options[0].checked = true; // `all`
+                for o in le.options.iter_mut().skip(1) {
+                    o.checked = false;
+                }
+            }
+            apply_src_list_edit(&mut st);
+            let prof = &st.profile.as_ref().unwrap().1;
+            match &prof.sources[0] {
+                profile::SourceSpec::Tree { subvolumes, .. } => {
+                    assert!(matches!(subvolumes, profile::SubvolumeSelection::All));
+                }
+                _ => panic!("expected tree"),
+            }
+        } else {
+            assert!(!opened, "non-btrfs host: the picker must refuse");
+            assert!(st.msg.contains("btrfs"), "got: {}", st.msg);
+        }
+
+        // ---- category: `custom…` falls back to the text box --------------
+        {
+            let fe = st.field_editor.as_mut().unwrap();
+            fe.sel = 4; // Category row
+        }
+        begin_src_edit(&mut st);
+        {
+            let fe = st.field_editor.as_mut().unwrap();
+            let le = fe.list_edit.as_mut().unwrap();
+            assert!(!le.multi, "category is a dropdown");
+            le.sel = le.options.len() - 1; // custom… row
+        }
+        apply_src_list_edit(&mut st);
+        {
+            let fe = st.field_editor.as_ref().unwrap();
+            assert!(fe.list_edit.is_none());
+            assert_eq!(
+                fe.src_editing,
+                Some(SrcFieldId::Category),
+                "custom… opens the text box"
+            );
+            assert_eq!(
+                fe.chars.iter().collect::<String>(),
+                "extra",
+                "prefilled with the current value"
+            );
+        }
+
+        // ---- category: picking a known value applies it ------------------
+        {
+            let fe = st.field_editor.as_mut().unwrap();
+            fe.src_editing = None;
+            fe.chars.clear();
+            fe.sel = 4;
+        }
+        begin_src_edit(&mut st);
+        {
+            let fe = st.field_editor.as_mut().unwrap();
+            let le = fe.list_edit.as_mut().unwrap();
+            le.sel = le.options.iter().position(|o| o.value == "home").unwrap();
+        }
+        apply_src_list_edit(&mut st);
+        {
+            let prof = &st.profile.as_ref().unwrap().1;
+            match &prof.sources[0] {
+                profile::SourceSpec::Tree { category, .. } => assert_eq!(category, "home"),
+                _ => panic!("expected tree"),
+            }
+        }
 
         std::fs::remove_dir_all(&dir).ok();
     }
