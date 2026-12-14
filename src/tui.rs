@@ -101,6 +101,11 @@ struct FieldEditor {
     /// the category dropdown. Mutually exclusive with the two text-edit
     /// fields above (None = no picker open).
     list_edit: Option<ListEdit>,
+    /// Half-configured borg block (Inc 4d-fix): while `methods.borg` is
+    /// absent, edits to the borg fields land here; the block materialises
+    /// in the profile once repo + passphrase_file are both set. Transient
+    /// UI state — discarded when the editor closes.
+    borg_stage: Option<profile::BorgMethod>,
     chars: Vec<char>,
     cursor: usize,
 }
@@ -1077,18 +1082,29 @@ const FIELDS: &[FieldDef] = &[
     FieldDef { id: FieldId::RetentionKeep,      label: "keep",            section: "retention",    node: "retention",   optional: true,  hint: "number ≥1 — day dirs kept per host — empty unsets" },
 ];
 
-/// The editable fields for this profile: the borg fields exist only when a
-/// borg method is configured (the editor edits settings — it doesn't add
-/// methods).
+/// The editable fields for this profile. The borg fields appear once borg
+/// is actually in play: the block exists, or any source selects the borg
+/// method (Kyo, 2026-12-14: selecting borg with no `methods.borg` block
+/// used to dead-end — the fields were hidden AND the plan refused to
+/// rebuild). They double as the creation flow: with both required values
+/// set, the block materialises (see [`field_apply`]).
 fn visible_fields(prof: &profile::Profile) -> Vec<&'static FieldDef> {
+    let borg_used = prof
+        .sources
+        .iter()
+        .any(|s| methods_of(s).map(|m| m.iter().any(|m| m == "borg")).unwrap_or(false));
     FIELDS
         .iter()
-        .filter(|f| f.section != "methods.borg" || prof.methods.borg.is_some())
+        .filter(|f| {
+            f.section != "methods.borg" || prof.methods.borg.is_some() || borg_used
+        })
         .collect()
 }
 
-/// The current value of a field as editable text (empty = unset).
-fn field_value(id: FieldId, prof: &profile::Profile) -> String {
+/// The current value of a field as editable text (empty = unset). Borg
+/// fields read the live block, else the editor's staged half-block, else
+/// the YAML defaults (so the user sees what materialising would produce).
+fn field_value(id: FieldId, prof: &profile::Profile, stage: Option<&profile::BorgMethod>) -> String {
     match id {
         FieldId::Name => prof.name.clone(),
         FieldId::Description => prof.description.clone().unwrap_or_default(),
@@ -1106,38 +1122,32 @@ fn field_value(id: FieldId, prof: &profile::Profile) -> String {
             .methods
             .borg
             .as_ref()
+            .or(stage)
             .map(|b| b.repo.display().to_string())
             .unwrap_or_default(),
         FieldId::BorgPassphraseFile => prof
             .methods
             .borg
             .as_ref()
+            .or(stage)
             .map(|b| b.passphrase_file.display().to_string())
             .unwrap_or_default(),
-        FieldId::BorgCompression => prof
-            .methods
-            .borg
-            .as_ref()
-            .map(|b| b.compression.clone())
-            .unwrap_or_default(),
-        FieldId::BorgKeepDaily => prof
-            .methods
-            .borg
-            .as_ref()
-            .map(|b| b.keep_daily.to_string())
-            .unwrap_or_default(),
-        FieldId::BorgKeepWeekly => prof
-            .methods
-            .borg
-            .as_ref()
-            .map(|b| b.keep_weekly.to_string())
-            .unwrap_or_default(),
-        FieldId::BorgKeepMonthly => prof
-            .methods
-            .borg
-            .as_ref()
-            .map(|b| b.keep_monthly.to_string())
-            .unwrap_or_default(),
+        FieldId::BorgCompression => match prof.methods.borg.as_ref().or(stage) {
+            Some(b) => b.compression.clone(),
+            None => profile::default_borg_compression(),
+        },
+        FieldId::BorgKeepDaily => match prof.methods.borg.as_ref().or(stage) {
+            Some(b) => b.keep_daily.to_string(),
+            None => profile::default_keep_daily().to_string(),
+        },
+        FieldId::BorgKeepWeekly => match prof.methods.borg.as_ref().or(stage) {
+            Some(b) => b.keep_weekly.to_string(),
+            None => profile::default_keep_weekly().to_string(),
+        },
+        FieldId::BorgKeepMonthly => match prof.methods.borg.as_ref().or(stage) {
+            Some(b) => b.keep_monthly.to_string(),
+            None => profile::default_keep_monthly().to_string(),
+        },
         FieldId::RetentionKeep => prof.retention.keep.map(|k| k.to_string()).unwrap_or_default(),
     }
 }
@@ -1145,8 +1155,33 @@ fn field_value(id: FieldId, prof: &profile::Profile) -> String {
 /// Validate + apply typed text to the in-memory profile. The Err string is
 /// the user-facing message (the input stays open on refusal). Empty input
 /// unsets the optional fields; everything else is strict.
-fn field_apply(id: FieldId, prof: &mut profile::Profile, raw: &str) -> Result<(), String> {
+///
+/// Borg fields with no live block edit `stage` instead (a half-configured
+/// placeholder); the block materialises in the profile once repo and
+/// passphrase_file are both non-empty. Returns whether the PROFILE changed
+/// (staging-only borg edits do not — the caller skips dirty/touched/plan).
+fn field_apply(
+    id: FieldId,
+    prof: &mut profile::Profile,
+    raw: &str,
+    stage: &mut Option<profile::BorgMethod>,
+) -> Result<bool, String> {
     let t = raw.trim();
+    // Borg fields: edit the live block, or stage it while the block is
+    // absent. `completes` = the field is one of the two required paths;
+    // after a successful stage-edit of one, a fully-populated stage
+    // materialises into the profile.
+    let borg = matches!(
+        id,
+        FieldId::BorgRepo
+            | FieldId::BorgPassphraseFile
+            | FieldId::BorgCompression
+            | FieldId::BorgKeepDaily
+            | FieldId::BorgKeepWeekly
+            | FieldId::BorgKeepMonthly
+    );
+    let completes = matches!(id, FieldId::BorgRepo | FieldId::BorgPassphraseFile);
+    let had_block = prof.methods.borg.is_some();
     match id {
         FieldId::Name => {
             if t.is_empty() {
@@ -1198,36 +1233,49 @@ fn field_apply(id: FieldId, prof: &mut profile::Profile, raw: &str) -> Result<()
                 prof.engines.zstd_threads = Some(v);
             }
         }
-        FieldId::BorgRepo => {
-            let b = prof.methods.borg.as_mut().ok_or("no borg method configured")?;
+        FieldId::BorgRepo | FieldId::BorgPassphraseFile | FieldId::BorgCompression => {
+            // All three refuse empty (repo + passphrase_file are required;
+            // compression too — the YAML default only applies when the key
+            // is absent).
             if t.is_empty() {
-                return Err("borg repo must not be empty".into());
+                return Err(format!("borg {} must not be empty", field_label(id)));
             }
-            b.repo = PathBuf::from(t);
-        }
-        FieldId::BorgPassphraseFile => {
-            let b = prof.methods.borg.as_mut().ok_or("no borg method configured")?;
-            if t.is_empty() {
-                return Err("borg passphrase_file must not be empty".into());
+            if had_block {
+                let b = prof.methods.borg.as_mut().unwrap();
+                match id {
+                    FieldId::BorgRepo => b.repo = PathBuf::from(t),
+                    FieldId::BorgPassphraseFile => b.passphrase_file = PathBuf::from(t),
+                    _ => b.compression = t.to_string(),
+                    _ => unreachable!(),
+                }
+            } else {
+                let b = stage.get_or_insert_with(profile::BorgMethod::placeholder);
+                match id {
+                    FieldId::BorgRepo => b.repo = PathBuf::from(t),
+                    FieldId::BorgPassphraseFile => b.passphrase_file = PathBuf::from(t),
+                    _ => b.compression = t.to_string(),
+                    _ => unreachable!(),
+                }
             }
-            b.passphrase_file = PathBuf::from(t);
-        }
-        FieldId::BorgCompression => {
-            let b = prof.methods.borg.as_mut().ok_or("no borg method configured")?;
-            if t.is_empty() {
-                return Err("borg compression must not be empty".into());
-            }
-            b.compression = t.to_string();
         }
         FieldId::BorgKeepDaily | FieldId::BorgKeepWeekly | FieldId::BorgKeepMonthly => {
-            let b = prof.methods.borg.as_mut().ok_or("no borg method configured")?;
             let v: u32 = t
                 .parse()
                 .map_err(|_| format!("{} must be a number ≥0 (got {t:?})", field_label(id)))?;
-            match id {
-                FieldId::BorgKeepDaily => b.keep_daily = v,
-                FieldId::BorgKeepWeekly => b.keep_weekly = v,
-                _ => b.keep_monthly = v,
+            if had_block {
+                let b = prof.methods.borg.as_mut().unwrap();
+                match id {
+                    FieldId::BorgKeepDaily => b.keep_daily = v,
+                    FieldId::BorgKeepWeekly => b.keep_weekly = v,
+                    _ => b.keep_monthly = v,
+                }
+            } else {
+                let b = stage.get_or_insert_with(profile::BorgMethod::placeholder);
+                match id {
+                    FieldId::BorgKeepDaily => b.keep_daily = v,
+                    FieldId::BorgKeepWeekly => b.keep_weekly = v,
+                    _ => b.keep_monthly = v,
+                }
             }
         }
         FieldId::RetentionKeep => {
@@ -1243,8 +1291,17 @@ fn field_apply(id: FieldId, prof: &mut profile::Profile, raw: &str) -> Result<()
                 prof.retention.keep = Some(v);
             }
         }
+        _ => {}
     }
-    Ok(())
+    // Materialise a fully-populated stage into the profile.
+    if borg && completes && !had_block {
+        if let Some(s) = stage.as_ref() {
+            if !s.repo.as_os_str().is_empty() && !s.passphrase_file.as_os_str().is_empty() {
+                prof.methods.borg = Some(stage.take().unwrap());
+            }
+        }
+    }
+    Ok(!borg || prof.methods.borg.is_some())
 }
 
 fn field_label(id: FieldId) -> &'static str {
@@ -2017,6 +2074,31 @@ fn finish_src_field_apply(
         }
     }
     commit_src_edit(st, label, shown);
+    // borg selected but no `methods.borg` block yet → point at the config
+    // fields (selecting borg reveals them — Kyo, 2026-12-14).
+    if field == SrcFieldId::Methods {
+        let needs_cfg = st.profile.as_ref().and_then(|(_, p)| {
+            if p.methods.borg.is_some() {
+                return None;
+            }
+            let spec = p.sources.get(idx)?;
+            let uses = methods_of(spec)
+                .map(|m| m.iter().any(|m| m == "borg"))
+                .unwrap_or(false);
+            if uses {
+                Some(
+                    " — borg needs methods.borg: set repo + passphrase_file in the editor \
+                     (the fields just appeared under methods.borg)"
+                        .to_string(),
+                )
+            } else {
+                None
+            }
+        });
+        if let Some(h) = needs_cfg {
+            st.msg.push_str(&h);
+        }
+    }
 }
 
 /// Enter in the list-mode picker (Inc 4d): apply the checked set (multi)
@@ -2197,6 +2279,7 @@ fn open_field_editor(st: &mut State) {
         drill: None,
         src_editing: None,
         list_edit: None,
+        borg_stage: None,
         chars: Vec::new(),
         cursor: 0,
     });
@@ -2222,8 +2305,32 @@ fn apply_field_edit(st: &mut State) {
         st.field_editor = None;
         return;
     };
-    if let Err(e) = field_apply(id, prof, &raw) {
-        st.msg = e;
+    // Split borrow: the profile and the editor's borg stage are disjoint
+    // fields of `st`.
+    let stage = st
+        .field_editor
+        .as_mut()
+        .map(|fe| &mut fe.borg_stage)
+        .expect("field editor open during apply");
+    let changed = match field_apply(id, prof, &raw, stage) {
+        Ok(c) => c,
+        Err(e) => {
+            st.msg = e;
+            return;
+        }
+    };
+    if !changed {
+        // Borg staging-only edit: the profile is untouched (repo or
+        // passphrase_file still missing), so no dirty/touched/plan work —
+        // just close the input and say what happens next.
+        st.msg = format!(
+            "{label} staged — the borg block materialises once repo + passphrase_file are both set"
+        );
+        if let Some(fe) = st.field_editor.as_mut() {
+            fe.editing = None;
+            fe.chars.clear();
+            fe.cursor = 0;
+        }
         return;
     }
     let rebuilt = plan::build_plan(pp, prof);
@@ -3195,7 +3302,7 @@ fn render_field_editor(f: &mut Frame, st: &State, area: ratatui::layout::Rect) {
                 last_section = fd.section;
             }
             let sel = fi == fe.sel;
-            let val = field_value(fd.id, prof);
+            let val = field_value(fd.id, prof, fe.borg_stage.as_ref());
             let unset = val.is_empty();
             let val_shown = if unset { "(unset)".to_string() } else { val };
             let mut spans: Vec<Span> = Vec::new();
@@ -3837,13 +3944,17 @@ fn run_loop(
                                 // Start editing: prefill with the current
                                 // value (owned snapshot first — the
                                 // plan-borrow pattern).
+                                let stage_val = st
+                                    .field_editor
+                                    .as_ref()
+                                    .and_then(|fe| fe.borg_stage.clone());
                                 let prefill: Option<(FieldId, String)> = st
                                     .profile
                                     .as_ref()
                                     .and_then(|(_, p)| {
                                         let fields = visible_fields(p);
                                         let f = fields.get(sel.min(fields.len().saturating_sub(1)))?;
-                                        Some((f.id, field_value(f.id, p)))
+                                        Some((f.id, field_value(f.id, p, stage_val.as_ref())))
                                     });
                                 match prefill {
                                     Some((id, val)) => {
@@ -5053,8 +5164,10 @@ sources:
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// The borg fields exist only when a borg method is configured — the
-    /// editor edits settings, it doesn't add methods (#18 Inc 4b).
+    /// The borg fields appear once borg is in play: a `methods.borg` block
+    /// exists, or any source selects the borg method (Inc 4d-fix — selecting
+    /// borg with no block used to dead-end: fields hidden AND the plan
+    /// refused to rebuild; Kyo, 2026-12-14).
     #[test]
     fn field_editor_borg_fields_appear_only_with_borg_method() {
         let no_borg: profile::Profile = serde_yaml::from_str(
@@ -5065,13 +5178,17 @@ sources:
             "name: T\ndestination:\n  mount_point: /mnt/backup\nmethods:\n  borg:\n    repo: /mnt/backup/borg\n    passphrase_file: /home/kyo/bp.txt\n",
         )
         .unwrap();
+        let borg_source: profile::Profile = serde_yaml::from_str(
+            "name: T\ndestination:\n  mount_point: /mnt/backup\nsources:\n  - path: /\n    methods: [borg]\n",
+        )
+        .unwrap();
 
-        // No borg method → the six borg fields are hidden (9 of 15 left).
+        // No borg anywhere → the six borg fields are hidden (9 of 15 left).
         let f1 = visible_fields(&no_borg);
         assert!(!f1.iter().any(|f| f.section == "methods.borg"), "no borg fields without a borg method");
         assert_eq!(f1.len(), 9, "15 fields minus the 6 borg ones");
 
-        // With one → all fifteen are visible, including the six borg fields.
+        // With a block → all fifteen are visible, including the six borg fields.
         let f2 = visible_fields(&with_borg);
         assert_eq!(f2.len(), 15);
         for id in [
@@ -5084,6 +5201,126 @@ sources:
         ] {
             assert!(f2.iter().any(|f| f.id == id), "borg field {id:?} must be visible with a borg method");
         }
+
+        // A source selecting borg (no block yet) → visible too: the fields
+        // double as the creation flow.
+        let f3 = visible_fields(&borg_source);
+        assert_eq!(f3.len(), 15, "a borg-selecting source reveals the fields");
+    }
+
+    /// Borg staging (Inc 4d-fix): with no live block, edits land in the
+    /// editor's stage; repo + passphrase_file together materialise the
+    /// block (optional settings at their YAML defaults). Staging-only
+    /// edits report "profile unchanged"; later edits hit the live block.
+    #[test]
+    fn borg_staging_materialises_block() {
+        let mut prof: profile::Profile = serde_yaml::from_str(
+            "name: T\ndestination:\n  mount_point: /mnt/backup\nsources:\n  - path: /\n    methods: [borg]\n",
+        )
+        .unwrap();
+        assert!(prof.methods.borg.is_none());
+        let mut stage: Option<profile::BorgMethod> = None;
+
+        // repo alone → staged, profile untouched, defaults visible.
+        let changed = field_apply(FieldId::BorgRepo, &mut prof, "/mnt/backup/borg", &mut stage).unwrap();
+        assert!(!changed, "a stage-only edit changes no profile");
+        assert!(prof.methods.borg.is_none());
+        assert_eq!(stage.as_ref().unwrap().repo, PathBuf::from("/mnt/backup/borg"));
+        assert_eq!(field_value(FieldId::BorgRepo, &prof, stage.as_ref()), "/mnt/backup/borg");
+        assert_eq!(field_value(FieldId::BorgCompression, &prof, stage.as_ref()), "zstd,6");
+        assert_eq!(field_value(FieldId::BorgKeepDaily, &prof, stage.as_ref()), "2");
+        assert_eq!(field_value(FieldId::BorgKeepWeekly, &prof, stage.as_ref()), "4");
+        assert_eq!(field_value(FieldId::BorgKeepMonthly, &prof, stage.as_ref()), "12");
+
+        // passphrase_file completes the pair → block materialises.
+        let changed = field_apply(FieldId::BorgPassphraseFile, &mut prof, "/home/kyo/bp.txt", &mut stage).unwrap();
+        assert!(changed);
+        let b = prof.methods.borg.as_ref().unwrap();
+        assert_eq!(b.repo, PathBuf::from("/mnt/backup/borg"));
+        assert_eq!(b.passphrase_file, PathBuf::from("/home/kyo/bp.txt"));
+        assert_eq!(b.compression, "zstd,6");
+        assert_eq!((b.keep_daily, b.keep_weekly, b.keep_monthly), (2, 4, 12));
+        assert!(stage.is_none(), "the stage is consumed on materialisation");
+
+        // Later edits hit the live block, not the (empty) stage.
+        field_apply(FieldId::BorgKeepDaily, &mut prof, "5", &mut stage).unwrap();
+        assert_eq!(prof.methods.borg.as_ref().unwrap().keep_daily, 5);
+        assert!(stage.is_none());
+
+        // Roundtrip: the materialised block serialises + reparses.
+        let y = serde_yaml::to_string(&prof).unwrap();
+        let back: profile::Profile = serde_yaml::from_str(&y).unwrap();
+        assert_eq!(back.methods.borg.as_ref().unwrap().repo, PathBuf::from("/mnt/backup/borg"));
+
+        // Required fields still refuse empty — with and without a block.
+        let mut stage2: Option<profile::BorgMethod> = None;
+        assert!(field_apply(FieldId::BorgRepo, &mut prof, "", &mut stage2).is_err(), "empty repo refused");
+        let mut bare: profile::Profile = serde_yaml::from_str(
+            "name: T\ndestination:\n  mount_point: /mnt/backup\n",
+        )
+        .unwrap();
+        assert!(field_apply(FieldId::BorgPassphraseFile, &mut bare, "  ", &mut stage2).is_err(), "blank passphrase_file refused");
+        assert!(stage2.is_none(), "a refused edit stages nothing");
+    }
+
+    /// Kyo's exact dead-end (2026-12-14): a source selects borg, the plan
+    /// refuses ("no methods.borg block"), the editor used to offer no way
+    /// out. Now the fields appear, repo + passphrase_file materialise the
+    /// block, the plan error is gone, and a targeted save writes it.
+    #[test]
+    fn borg_config_dead_end_fixed_end_to_end() {
+        let dir = std::env::temp_dir().join(format!("keel-tui-4d-borg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pp = dir.join("profile.yaml");
+        std::fs::write(
+            &pp,
+            "name: T\ndestination:\n  mount_point: /mnt/backup\nsources:\n  - path: /\n    methods: [borg]\n",
+        )
+        .unwrap();
+        let mut st = State::new(Some(pp.display().to_string()));
+        assert!(st.profile.is_some(), "profile must load: {:?}", st.profile_err);
+        // The plan refuses: borg without a config block (Kyo's error).
+        let err = st.plan_err.as_deref().unwrap_or_default();
+        assert!(err.contains("methods.borg"), "expected the no-block error, got: {err:?}");
+
+        open_field_editor(&mut st);
+        // The borg fields are visible (a source selects borg).
+        let fields = visible_fields(&st.profile.as_ref().unwrap().1);
+        assert_eq!(fields.len(), 15);
+
+        // Edit repo → staged only: no dirty, no touched, no plan churn.
+        let ridx = fields.iter().position(|f| f.id == FieldId::BorgRepo).unwrap();
+        st.field_editor.as_mut().unwrap().sel = ridx;
+        st.field_editor.as_mut().unwrap().editing = Some(FieldId::BorgRepo);
+        st.field_editor.as_mut().unwrap().chars = "/mnt/backup/borg".chars().collect();
+        apply_field_edit(&mut st);
+        assert!(!st.profile_dirty, "staging-only must not dirty the profile");
+        assert!(st.touched.is_empty(), "staging-only touches no node");
+        assert!(st.msg.contains("staged"), "got: {}", st.msg);
+        assert!(st.profile.as_ref().unwrap().1.methods.borg.is_none());
+
+        // Edit passphrase_file → block materialises: dirty + methods
+        // touched, and the plan error no longer mentions methods.borg.
+        st.field_editor.as_mut().unwrap().editing = Some(FieldId::BorgPassphraseFile);
+        st.field_editor.as_mut().unwrap().chars = "/home/kyo/bp.txt".chars().collect();
+        apply_field_edit(&mut st);
+        assert!(st.profile_dirty);
+        assert!(st.touched.contains("methods"), "the methods node is touched, got: {:?}", st.touched);
+        let err2 = st.plan_err.as_deref().unwrap_or("").to_string();
+        assert!(!err2.contains("methods.borg"), "the no-block error must be gone, got: {err2:?}");
+
+        // Save → the block lands in the file and reparses.
+        st.field_editor = None;
+        save_profile(&mut st);
+        let text = std::fs::read_to_string(&pp).unwrap();
+        let re: profile::Profile = serde_yaml::from_str(&text).unwrap();
+        let b = re.methods.borg.as_ref().unwrap();
+        assert_eq!(b.repo, PathBuf::from("/mnt/backup/borg"));
+        assert_eq!(b.passphrase_file, PathBuf::from("/home/kyo/bp.txt"));
+        assert_eq!(re.sources.len(), 1, "sources survive the save");
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// Clearing an optional field (description) and saving REMOVES the node

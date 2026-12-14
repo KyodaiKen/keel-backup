@@ -652,17 +652,35 @@ pub struct BorgMethod {
     pub keep_monthly: u32,
 }
 
-fn default_borg_compression() -> String {
+pub(crate) fn default_borg_compression() -> String {
     "zstd,6".into()
 }
-fn default_keep_daily() -> u32 {
+pub(crate) fn default_keep_daily() -> u32 {
     2
 }
-fn default_keep_weekly() -> u32 {
+pub(crate) fn default_keep_weekly() -> u32 {
     4
 }
-fn default_keep_monthly() -> u32 {
+pub(crate) fn default_keep_monthly() -> u32 {
     12
+}
+
+impl BorgMethod {
+    /// Placeholder for the TUI's borg staging (Kyo, 2026-12-14: selecting
+    /// `borg` with no `methods.borg` block must be configurable in the
+    /// editor): both required paths empty, every optional setting at its
+    /// YAML default. The editor materialises the real block once repo and
+    /// passphrase_file are both set.
+    pub fn placeholder() -> Self {
+        Self {
+            repo: PathBuf::new(),
+            passphrase_file: PathBuf::new(),
+            compression: default_borg_compression(),
+            keep_daily: default_keep_daily(),
+            keep_weekly: default_keep_weekly(),
+            keep_monthly: default_keep_monthly(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
