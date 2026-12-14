@@ -252,7 +252,6 @@ fi
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use crate::restore::gen::{PACKAGED_HOME_MANIFEST, SEPARATE_FS_MANIFEST, generate, synth_day};
 
     #[test]

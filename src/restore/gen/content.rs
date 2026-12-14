@@ -150,7 +150,6 @@ fi
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use crate::restore::gen::{NESTED_MANIFEST, TAR_ROOT_MANIFEST, generate, synth_day};
     use crate::restore::helpers::BASE_TOOLS;
 

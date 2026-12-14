@@ -467,7 +467,7 @@ partitions:
 /// loaders' GPT uuid AAAA-1111 maps to partition 1 (the ESP).
 #[cfg(test)]
 pub(crate) fn synth_day_nvram(tag: &str) -> std::path::PathBuf {
-    let mut day = synth_day(tag, OS_GPT_MANIFEST);
+    let day = synth_day(tag, OS_GPT_MANIFEST);
     let manifest = OS_GPT_MANIFEST.replace(
         "- name: gpt\n",
         "- name: efi\n  source: efi\n  category: os\n  kind: efi\n  methods:\n  - engine: efi-nvram\n    ok: true\n    extra:\n      capture_rel: boot/efi-nvram\n- name: gpt\n",

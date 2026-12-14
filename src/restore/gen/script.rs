@@ -394,7 +394,6 @@ mkfs_one() {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use crate::restore::gen::{FS_IDENT_MANIFEST, NESTED_MANIFEST, OS_GPT_MANIFEST, PACKAGED_HOME_MANIFEST, SEPARATE_FS_MANIFEST, TAR_ROOT_MANIFEST, generate, synth_day, synth_day_nouuid, synth_day_nvram};
 
     #[test]

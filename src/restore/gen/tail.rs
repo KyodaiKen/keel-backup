@@ -235,7 +235,6 @@ exit 0
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use crate::restore::gen::{OS_GPT_MANIFEST, generate, synth_day, synth_day_nvram};
 
     #[test]
