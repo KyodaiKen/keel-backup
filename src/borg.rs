@@ -182,22 +182,51 @@ pub fn create(cfg: &BorgCreateConfig) -> Result<(String, bool)> {
 
 /// Prune the shared repo to the configured retention. Run once per keel run,
 /// after all archives are in (the repo is shared across hosts and sources).
+///
+/// Retention semantics (Kyo, 2026-12-14): a `0` disables that granularity's
+/// rule (borg treats an explicit 0 like omitting it — verified empirically,
+/// borg 1.4.5), and ALL THREE zero disables pruning entirely — `borg prune`
+/// errors out when given no keep option at all, so keel must not invoke it.
+/// Returns `Ok(false)` in that case: the repo is kept in full.
 pub fn prune(
     repo: &Path,
     keep_daily: u32,
     keep_weekly: u32,
     keep_monthly: u32,
     passphrase: &str,
-) -> Result<()> {
-    let args: Vec<String> = vec![
-        "prune".into(),
-        format!("--keep-daily={keep_daily}"),
-        format!("--keep-weekly={keep_weekly}"),
-        format!("--keep-monthly={keep_monthly}"),
-        repo.to_string_lossy().to_string(),
-    ];
+) -> Result<bool> {
+    let Some(args) = prune_args(repo, keep_daily, keep_weekly, keep_monthly) else {
+        return Ok(false); // pruning disabled — repo kept in full
+    };
     run_borg(&args, passphrase, "prune")?;
-    Ok(())
+    Ok(true)
+}
+
+/// The `borg prune` argv, or `None` when pruning is disabled (all keeps 0).
+/// Zero-valued keeps are omitted from the argv — borg treats an explicit
+/// `--keep-X=0` identically to omitting it (verified empirically, 1.4.5),
+/// and a prune with no keep options at all is an ERROR, hence the None case.
+pub fn prune_args(
+    repo: &Path,
+    keep_daily: u32,
+    keep_weekly: u32,
+    keep_monthly: u32,
+) -> Option<Vec<String>> {
+    if keep_daily == 0 && keep_weekly == 0 && keep_monthly == 0 {
+        return None;
+    }
+    let mut args: Vec<String> = vec!["prune".into()];
+    if keep_daily > 0 {
+        args.push(format!("--keep-daily={keep_daily}"));
+    }
+    if keep_weekly > 0 {
+        args.push(format!("--keep-weekly={keep_weekly}"));
+    }
+    if keep_monthly > 0 {
+        args.push(format!("--keep-monthly={keep_monthly}"));
+    }
+    args.push(repo.to_string_lossy().to_string());
+    Some(args)
 }
 
 /// `host-name-timestamp` archive name (UTC timestamp, matching keel's other
@@ -213,6 +242,33 @@ pub fn archive_name(source_label: &str) -> String {
 mod tests {
     use super::*;
     use std::io::Write as _;
+
+    /// Retention semantics (Kyo, 2026-12-14): a 0 disables that
+    /// granularity's rule (omitted from the argv — borg treats an explicit
+    /// 0 identically, verified empirically on 1.4.5); ALL THREE zero disable
+    /// pruning entirely (None — keel must not invoke `borg prune`, which
+    /// errors out when given no keep option at all).
+    #[test]
+    fn prune_args_zero_semantics() {
+        let repo = std::path::Path::new("/repo");
+        // All zero → pruning disabled.
+        assert!(prune_args(repo, 0, 0, 0).is_none());
+        // Zero keeps are omitted; nonzero ones present.
+        let a = prune_args(repo, 7, 0, 2).unwrap();
+        assert_eq!(a[0], "prune");
+        assert!(a.contains(&"--keep-daily=7".to_string()));
+        assert!(a.contains(&"--keep-monthly=2".to_string()));
+        assert!(
+            !a.iter().any(|x| x.contains("weekly")),
+            "zero keeps must be omitted, got {a:?}"
+        );
+        assert_eq!(*a.last().unwrap(), "/repo");
+        // All set → all three flags.
+        let b = prune_args(repo, 1, 2, 3).unwrap();
+        assert!(b.contains(&"--keep-daily=1".to_string()));
+        assert!(b.contains(&"--keep-weekly=2".to_string()));
+        assert!(b.contains(&"--keep-monthly=3".to_string()));
+    }
 
     #[test]
     fn passphrase_missing_repo_missing_bootstraps() {

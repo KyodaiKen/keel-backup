@@ -149,7 +149,9 @@ struct State {
     plan: Option<Plan>,
     plan_err: Option<String>,
     profile_scroll: usize,
-    // Source-selection cursor on the plan tab (#14): index into plan.items.
+    // Source-selection cursor on the plan tab (#14; checkbox rework Kyo
+    // 2026-12-14): ROW index over ALL sources in profile order
+    // (plan.items + plan.skipped interleaved by idx).
     plan_sel: usize,
     // run
     events: Vec<Line<'static>>,
@@ -302,8 +304,12 @@ impl State {
             self.cap_sel = 0;
         }
         // Keep the source-selection cursor inside the (possibly shorter)
-        // plan after a reload / source removal.
-        let n_items = self.plan.as_ref().map(|p| p.items.len()).unwrap_or(0);
+        // plan after a reload / active-toggle.
+        let n_items = self
+            .plan
+            .as_ref()
+            .map(|p| p.items.len() + p.skipped.len())
+            .unwrap_or(0);
         if self.plan_sel >= n_items {
             self.plan_sel = n_items.saturating_sub(1);
         }
@@ -1076,9 +1082,9 @@ const FIELDS: &[FieldDef] = &[
     FieldDef { id: FieldId::BorgRepo,           label: "repo",            section: "methods.borg", node: "methods",     optional: false, hint: "non-empty — repo dir or ssh:// URL" },
     FieldDef { id: FieldId::BorgPassphraseFile, label: "passphrase_file", section: "methods.borg", node: "methods",     optional: false, hint: "non-empty — file holding the repo passphrase" },
     FieldDef { id: FieldId::BorgCompression,    label: "compression",     section: "methods.borg", node: "methods",     optional: false, hint: "non-empty — borg spec, e.g. zstd,6" },
-    FieldDef { id: FieldId::BorgKeepDaily,      label: "keep_daily",      section: "methods.borg", node: "methods",     optional: false, hint: "number ≥0 — prune policy" },
-    FieldDef { id: FieldId::BorgKeepWeekly,     label: "keep_weekly",     section: "methods.borg", node: "methods",     optional: false, hint: "number ≥0 — prune policy" },
-    FieldDef { id: FieldId::BorgKeepMonthly,    label: "keep_monthly",    section: "methods.borg", node: "methods",     optional: false, hint: "number ≥0 — prune policy" },
+    FieldDef { id: FieldId::BorgKeepDaily,      label: "keep_daily",      section: "methods.borg", node: "methods",     optional: false, hint: "number ≥0 — 0 = off; all three 0 disables pruning" },
+    FieldDef { id: FieldId::BorgKeepWeekly,     label: "keep_weekly",     section: "methods.borg", node: "methods",     optional: false, hint: "number ≥0 — 0 = off; all three 0 disables pruning" },
+    FieldDef { id: FieldId::BorgKeepMonthly,    label: "keep_monthly",    section: "methods.borg", node: "methods",     optional: false, hint: "number ≥0 — 0 = off; all three 0 disables pruning" },
     FieldDef { id: FieldId::RetentionKeep,      label: "keep",            section: "retention",    node: "retention",   optional: true,  hint: "number ≥1 — day dirs kept per host — empty unsets" },
 ];
 
@@ -1245,7 +1251,7 @@ fn field_apply(
                 match id {
                     FieldId::BorgRepo => b.repo = PathBuf::from(t),
                     FieldId::BorgPassphraseFile => b.passphrase_file = PathBuf::from(t),
-                    _ => b.compression = t.to_string(),
+                    FieldId::BorgCompression => b.compression = t.to_string(),
                     _ => unreachable!(),
                 }
             } else {
@@ -1253,7 +1259,7 @@ fn field_apply(
                 match id {
                     FieldId::BorgRepo => b.repo = PathBuf::from(t),
                     FieldId::BorgPassphraseFile => b.passphrase_file = PathBuf::from(t),
-                    _ => b.compression = t.to_string(),
+                    FieldId::BorgCompression => b.compression = t.to_string(),
                     _ => unreachable!(),
                 }
             }
@@ -2484,7 +2490,7 @@ fn render_bars(f: &mut Frame, st: &State, area: ratatui::layout::Rect) {
         let name = st
             .plan
             .as_ref()
-            .and_then(|p| p.items.get(*idx).map(|it| it.name.as_str()))
+            .and_then(|p| p.items.iter().find(|it| it.idx == *idx).map(|it| it.name.as_str()))
             .unwrap_or("?");
         let total = st.totals.get(idx).copied();
         // Indeterminate when there is no finite total (borg/plain) or the
@@ -2664,54 +2670,69 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
     out
 }
 
-/// Source selection (#14): remove the source under the plan-tab cursor from
-/// the in-memory profile and rebuild the plan. In-memory only — `s` writes the
-/// reduced source list to profile.yaml; `r` reloads from disk and brings the
-/// source back. Never leaves the profile half-edited: a failed rebuild puts
-/// the source back.
-fn remove_selected_source(st: &mut State) {
+/// Plan-tab checkbox (Kyo, 2026-12-14 — replaces the old remove-on-space):
+/// toggle the `active` flag of the source under the cursor. Inactive sources
+/// STAY in the profile but leave the plan (`plan.skipped` carries them) and
+/// every run skips them. In-memory like everything else — `s` writes the
+/// flag, `r` reloads discards. Never leaves the profile half-edited: a
+/// failed rebuild (e.g. activating a broken source) restores the old flag.
+fn toggle_active_source(st: &mut State) {
     if st.running {
         return;
     }
-    // Snapshot the selection (owned) first so the plan borrow ends before we
-    // mutably edit the profile's sources.
-    let Some((idx, label)) = st
-        .plan
-        .as_ref()
-        .and_then(|p| p.items.get(st.plan_sel))
-        .map(|it| (it.idx, it.source.clone()))
-    else {
-        st.msg = "no source selected".into();
-        return;
-    };
     let Some((pp, prof)) = st.profile.as_mut() else {
         st.msg = "no profile loaded — nothing to edit".into();
         return;
     };
+    // plan_sel is the ROW index over all sources (items + skipped) in
+    // profile order — same index space as prof.sources.
+    let idx = st.plan_sel;
     if idx >= prof.sources.len() {
         st.msg = "source index out of range — reload (r)".into();
         return;
     }
-    let spec = prof.sources.remove(idx);
-    let rebuilt = plan::build_plan(pp, prof);
-    match rebuilt {
+    // Owned label first so the plan borrow ends before the profile edit.
+    let label = st
+        .plan
+        .as_ref()
+        .and_then(|p| {
+            p.items
+                .iter()
+                .chain(p.skipped.iter())
+                .find(|it| it.idx == idx)
+                .map(|it| it.source.clone())
+        })
+        .unwrap_or_default();
+    let was = prof.sources[idx].active();
+    prof.sources[idx].set_active(!was);
+    match plan::build_plan(pp, prof) {
         Ok(p) => {
-            let n = p.items.len();
             st.plan = Some(p);
             st.plan_err = None;
-            if st.plan_sel >= n {
-                st.plan_sel = n.saturating_sub(1);
-            }
             st.profile_dirty = true;
             st.touched.insert("sources");
-            st.msg =
-                format!("removed source '{label}' — [s] saves the reduced list, [r] reloads to bring it back");
+            st.msg = if was {
+                format!("deactivated '{label}' — skipped by the plan + run; [s] saves the flag, [r] reloads discards")
+            } else {
+                format!("activated '{label}' — back in the plan + run; [s] saves the flag, [r] reloads discards")
+            };
         }
         Err(e) => {
-            prof.sources.insert(idx, spec);
+            prof.sources[idx].set_active(was);
             st.plan_err = Some(format!("{e:#}"));
-            st.msg = format!("could not rebuild plan after removing '{label}': {e:#}");
+            st.msg = format!("could not rebuild plan after toggling '{label}': {e:#}");
         }
+    }
+}
+
+/// Short method label for the plan tab's method column.
+fn method_tag(k: crate::plan::MethodKind) -> &'static str {
+    match k {
+        crate::plan::MethodKind::Btrfs => "btrfs-send",
+        crate::plan::MethodKind::Tar => "tar+zstd",
+        crate::plan::MethodKind::Borg => "borg",
+        crate::plan::MethodKind::Squashfs => "squashfs",
+        crate::plan::MethodKind::Plain => "plain",
     }
 }
 
@@ -2733,28 +2754,85 @@ fn render_plan(f: &mut Frame, st: &State, area: ratatui::layout::Rect) {
             lines.push(Line::styled(format!("   destination: {}", p.destination), Style::default().fg(Color::Cyan)));
             lines.push(Line::styled(format!("   day dir   : {}", p.day_dir.display()), Style::default().fg(Color::Cyan)));
             lines.push(Line::from(Span::raw("   ")));
-            for (ii, it) in p.items.iter().enumerate() {
-                let sel = ii == st.plan_sel;
-                let cursor = if sel { "▶" } else { " " };
+            // Rows in PROFILE order: active items + inactive (skipped) ones
+            // interleaved by source idx — every source gets a checkbox row
+            // (Kyo, 2026-12-14: checkboxes instead of remove-on-space).
+            let n = p.items.len() + p.skipped.len();
+            let mut rows: Vec<(&crate::plan::PlanItem, bool)> = Vec::with_capacity(n);
+            for i in 0..n {
+                if let Some(it) = p.items.iter().find(|it| it.idx == i) {
+                    rows.push((it, true));
+                } else if let Some(it) = p.skipped.iter().find(|it| it.idx == i) {
+                    rows.push((it, false));
+                }
+            }
+            // Real columns: category width across source rows, method-tag
+            // width across all method lines.
+            let cat_w = rows.iter().map(|(it, _)| it.category.chars().count()).max().unwrap_or(4);
+            let tag_w = p
+                .items
+                .iter()
+                .flat_map(|it| it.methods.iter())
+                .map(|m| method_tag(m.kind).chars().count())
+                .max()
+                .unwrap_or(4);
+            for (ri, (it, active)) in rows.iter().enumerate() {
+                let sel = ri == st.plan_sel;
+                let (cat_style, src_style) = if !*active {
+                    (
+                        Style::default().fg(Color::DarkGray),
+                        Style::default().fg(Color::DarkGray),
+                    )
+                } else if sel {
+                    (
+                        Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
+                        Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
+                    )
+                } else {
+                    (
+                        Style::default().fg(Color::Yellow),
+                        Style::default().add_modifier(Modifier::BOLD),
+                    )
+                };
                 lines.push(Line::from(vec![
+                    // Editor-style highlight: equal-width `▸  ` / `   ` prefix.
                     Span::styled(
-                        format!("   {cursor} {} → ", it.category),
-                        Style::default().fg(if sel { Color::Cyan } else { Color::Yellow }),
+                        if sel { "▸  " } else { "   " },
+                        Style::default().fg(if sel { Color::Yellow } else { Color::DarkGray }),
                     ),
-                    Span::styled(format!("{}", it.source.as_str()), Style::default().add_modifier(Modifier::BOLD)),
+                    Span::styled(
+                        if *active { "[x] " } else { "[ ] " },
+                        Style::default().fg(if *active { Color::Green } else { Color::DarkGray }),
+                    ),
+                    Span::styled(format!("{:<cat_w$}  ", it.category), cat_style),
+                    Span::styled(it.source.clone(), src_style),
                 ]));
-                for m in &it.methods {
-                    let label = match m.kind {
-                        crate::plan::MethodKind::Btrfs => format!("  →  {}/{}.zst   [btrfs-send]", it.category, it.name),
-                        crate::plan::MethodKind::Tar => format!("  →  {}   [tar+zstd]", m.artifact),
-                        crate::plan::MethodKind::Borg => format!("  →  <repo>::{}   [borg]", m.artifact),
-                        crate::plan::MethodKind::Squashfs => format!("  →  {}   [squashfs]", m.artifact),
-                        crate::plan::MethodKind::Plain => format!("  →  capture dir   [plain files]"),
-                    };
-                    lines.push(Line::styled(label, Style::default().fg(Color::Green)));
+                if *active {
+                    for m in &it.methods {
+                        let artifact = match m.kind {
+                            crate::plan::MethodKind::Btrfs => format!("{}/{}.zst", it.category, it.name),
+                            crate::plan::MethodKind::Borg => format!("<repo>::{}", m.artifact),
+                            crate::plan::MethodKind::Tar | crate::plan::MethodKind::Squashfs => m.artifact.clone(),
+                            crate::plan::MethodKind::Plain => "capture dir".into(),
+                        };
+                        // Green sub-entry: indented under the source row,
+                        // method tag in its own column.
+                        let tag = method_tag(m.kind);
+                        lines.push(Line::styled(
+                            format!("        {tag:<tag_w$}  {artifact}"),
+                            Style::default().fg(Color::Green),
+                        ));
+                    }
                 }
             }
             lines.push(Line::from(Span::raw("   ")));
+            if p.items.is_empty() && !p.skipped.is_empty() {
+                lines.push(Line::styled(
+                    "   ⚠ all sources are inactive — nothing will run until you activate one ([space]).",
+                    Style::default().fg(Color::Yellow),
+                ));
+                lines.push(Line::from(Span::raw("   ")));
+            }
             lines.push(Line::styled(
                 "   start: switch to the [log] tab and press Enter.",
                 Style::default().fg(Color::DarkGray),
@@ -2764,7 +2842,7 @@ fn render_plan(f: &mut Frame, st: &State, area: ratatui::layout::Rect) {
                 Style::default().fg(Color::DarkGray),
             ));
             lines.push(Line::styled(
-                "   sources: [↑↓] select · [space] remove from backup · [r] reload restores removed ones.",
+                "   sources: [↑↓] select · [space] toggle active (inactive = skipped by plan + run) · [s] save · [r] reload",
                 Style::default().fg(Color::DarkGray),
             ));
             f.render_widget(
@@ -4116,12 +4194,13 @@ fn run_loop(
                     open_field_editor(&mut st);
                 }
             }
-            // Source selection (#14) on the plan tab: space/x removes the
-            // source under the cursor from the in-memory profile (s saves,
-            // r reloads to restore).
+            // Plan-tab checkbox (Kyo, 2026-12-14): space/x toggles the
+            // `active` flag of the source under the cursor — inactive sources
+            // stay in the profile but are skipped by the plan + run
+            // (s saves the flag, r reloads discards).
             KeyCode::Char(' ') | KeyCode::Char('x') | KeyCode::Char('X') => {
                 if st.tab == 1 && !st.running {
-                    remove_selected_source(&mut st);
+                    toggle_active_source(&mut st);
                 }
             }
             KeyCode::Char('s') | KeyCode::Char('S') => {
@@ -4164,7 +4243,7 @@ fn run_loop(
                     }
                 } else if st.tab == 1 {
                     if let Some(p) = &st.plan {
-                        if st.plan_sel + 1 < p.items.len() {
+                        if st.plan_sel + 1 < p.items.len() + p.skipped.len() {
                             st.plan_sel += 1;
                         }
                     }
@@ -4696,11 +4775,13 @@ retention:
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// Source selection (#14): removing the source under the cursor prunes it
-    /// from the in-memory profile, rebuilds the plan, and marks dirty —
-    /// WITHOUT touching disk until `s`. Reload (`r`) is the restore path.
+    /// Plan-tab checkbox (Kyo 2026-12-14, replaces the #14 remove-on-space):
+    /// toggling the source under the cursor flips its `active` flag in the
+    /// in-memory profile and rebuilds the plan — the source MOVES from
+    /// `items` to `skipped` but STAYS in the profile — and marks dirty,
+    /// WITHOUT touching disk until `s`.
     #[test]
-    fn remove_selected_source_prunes_profile_and_rebuilds_plan() {
+    fn toggle_active_source_flips_flag_and_rebuilds_plan() {
         let dir = std::env::temp_dir().join(format!("keel-tui-srcsel-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -4727,29 +4808,45 @@ sources:
         assert!(st.profile.is_some(), "profile must load: {:?}", st.profile_err);
         assert_eq!(st.plan.as_ref().unwrap().items.len(), 2, "both sources planned");
 
-        // Select the second source (etc) and remove it.
+        // Toggle the second source (etc) off.
         st.plan_sel = 1;
-        remove_selected_source(&mut st);
+        toggle_active_source(&mut st);
 
-        // In-memory profile now has only the root source; plan rebuilt.
+        // The source STAYS in the profile — only the flag flips.
         let prof = st.profile.as_ref().unwrap().1.clone();
-        assert_eq!(prof.sources.len(), 1, "source must be pruned in memory");
-        assert_eq!(st.plan.as_ref().unwrap().items.len(), 1, "plan must rebuild to one item");
-        assert_eq!(st.plan_sel, 0, "cursor clamps back into range");
-        assert!(st.profile_dirty, "removal must mark dirty");
-        assert!(st.msg.contains("removed source"), "msg must confirm, got: {}", st.msg);
+        assert_eq!(prof.sources.len(), 2, "toggle must NOT remove the source");
+        assert!(prof.sources[0].active(), "first source stays active");
+        assert!(!prof.sources[1].active(), "second source must flip to inactive");
 
-        // Nothing on disk yet — the removal is in-memory until `s`.
-        let on_disk: profile::Profile =
-            serde_yaml::from_str(&std::fs::read_to_string(&pp).unwrap()).unwrap();
-        assert_eq!(on_disk.sources.len(), 2, "removal must NOT touch disk before s");
+        // The plan moves it to `skipped`; the row (and the cursor) stays.
+        let plan = st.plan.as_ref().unwrap();
+        assert_eq!(plan.items.len(), 1, "plan must rebuild to one active item");
+        assert_eq!(plan.skipped.len(), 1, "inactive source lands in skipped");
+        assert_eq!(plan.skipped[0].idx, 1, "skipped carries the source idx");
+        assert_eq!(st.plan_sel, 1, "cursor stays on the row — it still exists");
+        assert!(st.profile_dirty, "toggle must mark dirty");
+        assert!(st.touched.contains("sources"), "toggle must mark sources");
+        assert!(st.msg.contains("deactivated"), "msg must confirm, got: {}", st.msg);
 
-        // `s` writes the reduced list.
+        // Nothing on disk yet — the flag is in-memory until `s`.
+        let text = std::fs::read_to_string(&pp).unwrap();
+        assert!(!text.contains("active"), "toggle must NOT touch disk before s, got:\n{text}");
+
+        // `s` persists the flag.
         save_profile(&mut st);
         let on_disk: profile::Profile =
             serde_yaml::from_str(&std::fs::read_to_string(&pp).unwrap()).unwrap();
-        assert_eq!(on_disk.sources.len(), 1, "save must persist the reduced list");
+        assert_eq!(on_disk.sources.len(), 2, "save keeps both sources");
+        assert!(on_disk.sources[0].active());
+        assert!(!on_disk.sources[1].active(), "save must persist active: false");
         assert!(!st.profile_dirty, "save clears dirty");
+
+        // Toggle again → back into the plan.
+        toggle_active_source(&mut st);
+        let plan = st.plan.as_ref().unwrap();
+        assert_eq!(plan.items.len(), 2, "re-activation returns it to items");
+        assert!(plan.skipped.is_empty(), "nothing skipped after re-activation");
+        assert!(st.profile.as_ref().unwrap().1.sources[1].active());
 
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -5021,10 +5118,11 @@ sources:
     }
 
     /// Inc 4a: targeted saves rewrite EXACTLY the touched nodes. A
-    /// sources-only edit (source removal) must leave the destination node —
-    /// including its inner comments and formatting — byte-identical; the old
-    /// always-replace-destination behavior normalized (and ate) it on every
-    /// save. The rewritten node loses its own inner comments by design.
+    /// sources-only edit (source active-toggle) must leave the destination
+    /// node — including its inner comments and formatting — byte-identical;
+    /// the old always-replace-destination behavior normalized (and ate) it
+    /// on every save. The rewritten node loses its own inner comments by
+    /// design.
     #[test]
     fn save_rewrites_only_touched_nodes() {
         let dir = std::env::temp_dir().join(format!("keel-tui-touched-{}", std::process::id()));
@@ -5055,11 +5153,11 @@ retention:
         assert!(st.profile.is_some(), "profile must load: {:?}", st.profile_err);
         assert_eq!(st.plan.as_ref().unwrap().items.len(), 2);
 
-        // Remove the second source (/etc) → only `sources` is touched.
+        // Toggle the second source (/etc) off → only `sources` is touched.
         st.plan_sel = 1;
-        remove_selected_source(&mut st);
-        assert!(st.touched.contains("sources"), "removal must mark sources");
-        assert!(!st.touched.contains("destination"), "a source removal must not mark destination");
+        toggle_active_source(&mut st);
+        assert!(st.touched.contains("sources"), "toggle must mark sources");
+        assert!(!st.touched.contains("destination"), "a source toggle must not mark destination");
 
         save_profile(&mut st);
         assert!(st.touched.is_empty(), "a successful save clears the touched set");
@@ -5080,10 +5178,12 @@ retention:
         // …and so does everything else around the nodes.
         assert!(text.contains("# keel profile — generated by `keel suggest` on TEST."));
         assert!(text.contains("keep: 4"));
-        // The reduced list is on disk; the removed source is gone.
-        assert!(!text.contains("/etc"), "the removed source must be gone, got:\n{text}");
+        // The source STAYS (checkbox, not removal) — only the flag lands.
+        assert!(text.contains("/etc"), "the toggled source must stay, got:\n{text}");
+        assert!(text.contains("active: false"), "the flag must be persisted, got:\n{text}");
         let re: profile::Profile = serde_yaml::from_str(&text).unwrap();
-        assert_eq!(re.sources.len(), 1, "one source left on disk");
+        assert_eq!(re.sources.len(), 2, "both sources on disk");
+        assert!(!re.sources[1].active(), "the second source is inactive on disk");
 
         std::fs::remove_dir_all(&dir).ok();
     }

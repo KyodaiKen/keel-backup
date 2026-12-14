@@ -125,6 +125,10 @@ pub struct Plan {
     pub destination: String,
     pub day_dir: PathBuf,
     pub items: Vec<PlanItem>,
+    /// Inactive sources (`active: false`, Kyo 2026-12-14): display-only
+    /// entries for the TUI plan-tab checkbox. NOT validated, no methods,
+    /// never run — `items` is exactly what a run backs up.
+    pub skipped: Vec<PlanItem>,
 }
 
 /// Build the plan. No side effects (reads profile + /proc only).
@@ -153,6 +157,53 @@ fn parse_methods(i: usize, methods: Option<&Vec<String>>, default: &[MethodKind]
                 })
                 .collect()
         }
+    }
+}
+
+/// Display-only plan entry for an INACTIVE source (`active: false`): no
+/// validation (the source may be broken while inactive — that is allowed),
+/// no methods. The TUI plan tab shows it as an unchecked checkbox row; the
+/// run never sees it (`items` carries only active sources).
+fn inactive_item(i: usize, spec: &SourceSpec, category: String) -> PlanItem {
+    let source = match spec {
+        SourceSpec::Tree { path, .. } => path.display().to_string(),
+        SourceSpec::PgDump { database, .. } => format!("pg_dump database {database}"),
+        SourceSpec::PodmanSave { images, .. } => {
+            if images.is_empty() {
+                "podman commit".to_string()
+            } else {
+                format!("podman: {}", images.join(", "))
+            }
+        }
+        SourceSpec::SystemdState { .. } => "systemd unit files (list-unit-files)".into(),
+        SourceSpec::Gpt { device, .. } => match device {
+            Some(d) => format!("GPT layout of {}", d.display()),
+            None => "GPT layout (auto disk)".into(),
+        },
+        SourceSpec::Efi { .. } => "UEFI NVRAM boot variables (efibootmgr -v)".into(),
+        SourceSpec::Creds { .. } => "credentials snapshot".into(),
+    };
+    let name = match spec.name() {
+        Some(n) => n,
+        None => match spec {
+            SourceSpec::Tree { path, .. } => engine::name_for(path),
+            SourceSpec::PgDump { database, .. } => format!("pg-{database}"),
+            SourceSpec::Gpt { .. } => "gpt".into(),
+            SourceSpec::Efi { .. } => "efi-nvram".into(),
+            SourceSpec::Creds { .. } => "creds".into(),
+            SourceSpec::SystemdState { .. } => "systemd-state".into(),
+            SourceSpec::PodmanSave { .. } => "podman".into(),
+        },
+    };
+    PlanItem {
+        idx: i,
+        name,
+        source,
+        tree: None,
+        excludes: Vec::new(),
+        spec: spec.clone(),
+        category,
+        methods: Vec::new(),
     }
 }
 
@@ -228,12 +279,19 @@ pub fn build_plan(profile_path: &Path, profile: &Profile) -> Result<Plan> {
     let borg_cfg = profile.methods.borg.as_ref();
 
     let mut items = Vec::new();
+    let mut skipped = Vec::new();
     for (i, spec) in profile.sources.iter().enumerate() {
         let category = if spec.category().is_empty() {
             "extra".into()
         } else {
             spec.category()
         };
+        // Inactive source (Kyo, 2026-12-14): display-only for the TUI's
+        // checkbox — not validated, not planned, never run.
+        if !spec.active() {
+            skipped.push(inactive_item(i, spec, category));
+            continue;
+        }
         match spec {
             SourceSpec::Tree { path, methods, excludes, name, .. } => {
                 if !path.is_absolute() {
@@ -468,6 +526,7 @@ pub fn build_plan(profile_path: &Path, profile: &Profile) -> Result<Plan> {
         destination: describe_destination(&profile.destination),
         day_dir,
         items,
+        skipped,
     })
 }
 
@@ -594,6 +653,18 @@ pub fn run(plan: &Plan, profile: &Profile, ev: &EventArc, dry_run: bool) -> Resu
                 if keys.len() == 1 { "" } else { "s" }
             )),
         );
+    }
+
+    // Every source inactive (`active: false`)? Nothing to do — say so and
+    // stop before mounting/creating a day dir (Kyo, 2026-12-14).
+    if plan.items.is_empty() {
+        emit(
+            ev,
+            &RunEvent::Note(
+                "no active sources — every source is `active: false`; nothing to back up".into(),
+            ),
+        );
+        return Ok(());
     }
 
     // ---- destination ---------------------------------------------------
@@ -1832,7 +1903,7 @@ pub fn run(plan: &Plan, profile: &Profile, ev: &EventArc, dry_run: bool) -> Resu
                 bc.keep_monthly,
                 &borg_pass,
             ) {
-                Ok(()) => emit(
+                Ok(true) => emit(
                     ev,
                     &RunEvent::Retained(format!(
                         "borg prune applied to {}: keep daily {}/weekly {}/monthly {}",
@@ -1840,6 +1911,13 @@ pub fn run(plan: &Plan, profile: &Profile, ev: &EventArc, dry_run: bool) -> Resu
                         bc.keep_daily,
                         bc.keep_weekly,
                         bc.keep_monthly
+                    )),
+                ),
+                Ok(false) => emit(
+                    ev,
+                    &RunEvent::Retained(format!(
+                        "borg pruning disabled (keep_daily/weekly/monthly all 0) — {} kept in full",
+                        bc.repo.display()
                     )),
                 ),
                 Err(e) => emit(
@@ -2293,6 +2371,38 @@ fn prune_old(plan: &Plan, keep: u32) -> Option<String> {
             removed.len(),
             removed.first().map(String::as_str).unwrap_or("")
         ))
+    }
+}
+
+#[cfg(test)]
+mod skip_tests {
+    use super::*;
+
+    /// Inactive sources (Kyo, 2026-12-14) are skipped in build_plan: they
+    /// land in `plan.skipped` display-only and are never validated — an
+    /// inactive source with a nonexistent path must NOT bail the whole plan.
+    #[test]
+    fn build_plan_skips_inactive_sources_without_validation() {
+        let dir = std::env::temp_dir().join(format!("keel-plan-skip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let prof_yaml = format!(
+            "name: skiptest\ndestination:\n  mount_point: {}\nsources:\n  - path: /\n    name: root\n  - path: /definitely/not/here\n    name: ghost\n    active: false\n",
+            dir.display()
+        );
+        let pp = dir.join("profile.yaml");
+        std::fs::write(&pp, &prof_yaml).unwrap();
+        let prof: Profile = serde_yaml::from_str(&prof_yaml).unwrap();
+
+        let plan = build_plan(&pp, &prof).expect("inactive source must not bail the plan");
+        assert_eq!(plan.items.len(), 1, "only the active source is planned");
+        assert_eq!(plan.items[0].idx, 0);
+        assert_eq!(plan.skipped.len(), 1, "the inactive one is skipped");
+        assert_eq!(plan.skipped[0].idx, 1);
+        assert_eq!(plan.skipped[0].name, "ghost");
+        assert!(plan.skipped[0].methods.is_empty(), "skipped items carry no methods");
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
 

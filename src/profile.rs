@@ -180,6 +180,11 @@ pub struct SubvolumeOverride {
 #[serde(deny_unknown_fields)]
 pub enum SourceSpec {
     Tree {
+        /// false = inactive: kept in the profile but skipped by the plan and
+        /// every run — the TUI plan tab's checkbox toggles this. Default true.
+        #[serde(default = "default_active")]
+        #[serde(skip_serializing_if = "is_active")]
+        active: bool,
         /// Absolute path of the subvolume (btrfs) or directory to back up.
         path: PathBuf,
         /// Category used for the day-dir subdirectory: `os`, `home`, or `extra`.
@@ -223,6 +228,10 @@ pub enum SourceSpec {
         per: Vec<SubvolumeOverride>,
     },
     PgDump {
+        /// false = inactive: skipped by the plan and every run. Default true.
+        #[serde(default = "default_active")]
+        #[serde(skip_serializing_if = "is_active")]
+        active: bool,
         /// Database name to dump.
         database: String,
         /// DB user (`pg_dump -U`).
@@ -255,6 +264,10 @@ pub enum SourceSpec {
         name: Option<String>,
     },
     PodmanSave {
+        /// false = inactive: skipped by the plan and every run. Default true.
+        #[serde(default = "default_active")]
+        #[serde(skip_serializing_if = "is_active")]
+        active: bool,
         /// Image refs to `podman save` (e.g. `localhost/devenv:44`).
         /// Required unless `commit` is the only source of an image.
         #[serde(default)]
@@ -283,6 +296,10 @@ pub enum SourceSpec {
         name: Option<String>,
     },
     SystemdState {
+        /// false = inactive: skipped by the plan and every run. Default true.
+        #[serde(default = "default_active")]
+        #[serde(skip_serializing_if = "is_active")]
+        active: bool,
         /// How to package the unit-state snapshot: any subset of `btrfs`,
         /// `borg`, `tar`, `squashfs`. Omitted → `tar`.
         #[serde(default)]
@@ -295,6 +312,10 @@ pub enum SourceSpec {
         name: Option<String>,
     },
     Gpt {
+        /// false = inactive: skipped by the plan and every run. Default true.
+        #[serde(default = "default_active")]
+        #[serde(skip_serializing_if = "is_active")]
+        active: bool,
         /// Whole disk to dump (e.g. `/dev/nvme0n1` or `nvme0n1`).
         /// Omitted = auto: the disk holding `/`.
         #[serde(default)]
@@ -312,6 +333,10 @@ pub enum SourceSpec {
         category: String,
     },
     Efi {
+        /// false = inactive: skipped by the plan and every run. Default true.
+        #[serde(default = "default_active")]
+        #[serde(skip_serializing_if = "is_active")]
+        active: bool,
         /// How to package the NVRAM snapshot: any subset of `btrfs`, `borg`,
         /// `tar`, `squashfs`. Omitted → `tar`.
         #[serde(default)]
@@ -324,6 +349,10 @@ pub enum SourceSpec {
         category: String,
     },
     Creds {
+        /// false = inactive: skipped by the plan and every run. Default true.
+        #[serde(default = "default_active")]
+        #[serde(skip_serializing_if = "is_active")]
+        active: bool,
         /// Extra files/directories (absolute) to snapshot beyond the
         /// baseline set (`shadow`, `gshadow`, `sudoers.d`, `machine-id`).
         /// Explicitly listed paths that do not exist are an error (typo guard);
@@ -356,6 +385,31 @@ impl SourceSpec {
             SourceSpec::Creds { category, .. } => category.clone(),
         }
     }
+    /// false = inactive: kept in the profile but skipped by the plan and
+    /// every run (the TUI plan tab's checkbox toggles this).
+    pub fn active(&self) -> bool {
+        match self {
+            SourceSpec::Tree { active, .. } => *active,
+            SourceSpec::PgDump { active, .. } => *active,
+            SourceSpec::PodmanSave { active, .. } => *active,
+            SourceSpec::SystemdState { active, .. } => *active,
+            SourceSpec::Gpt { active, .. } => *active,
+            SourceSpec::Efi { active, .. } => *active,
+            SourceSpec::Creds { active, .. } => *active,
+        }
+    }
+    /// Set the active flag (TUI plan-tab checkbox).
+    pub fn set_active(&mut self, v: bool) {
+        match self {
+            SourceSpec::Tree { active, .. } => *active = v,
+            SourceSpec::PgDump { active, .. } => *active = v,
+            SourceSpec::PodmanSave { active, .. } => *active = v,
+            SourceSpec::SystemdState { active, .. } => *active = v,
+            SourceSpec::Gpt { active, .. } => *active = v,
+            SourceSpec::Efi { active, .. } => *active = v,
+            SourceSpec::Creds { active, .. } => *active = v,
+        }
+    }
     pub fn name(&self) -> Option<String> {
         match self {
             SourceSpec::Tree { name, .. } => name.clone(),
@@ -379,6 +433,9 @@ impl<'de> Deserialize<'de> for SourceSpec {
         struct Raw {
             #[serde(default)]
             kind: Option<String>,
+            // shared: the active flag (plan-tab checkbox)
+            #[serde(default = "default_active")]
+            active: bool,
             // tree
             #[serde(default)]
             path: Option<PathBuf>,
@@ -480,6 +537,7 @@ impl<'de> Deserialize<'de> for SourceSpec {
                     }
                 }
                 Ok(SourceSpec::Tree {
+                    active: r.active,
                     path,
                     category: cat,
                     name: r.name,
@@ -497,6 +555,7 @@ impl<'de> Deserialize<'de> for SourceSpec {
                     return Err(inf("tree/`path`"));
                 }
                 Ok(SourceSpec::PgDump {
+                    active: r.active,
                     database,
                     user: r.user,
                     host: r.host,
@@ -512,6 +571,7 @@ impl<'de> Deserialize<'de> for SourceSpec {
                     return Err(inf("tree/`path` or pg_dump/`database`"));
                 }
                 Ok(SourceSpec::PodmanSave {
+                    active: r.active,
                     images: r.images.unwrap_or_default(),
                     commit: r.commit,
                     run_as: r.run_as,
@@ -525,6 +585,7 @@ impl<'de> Deserialize<'de> for SourceSpec {
                     return Err(inf("tree/pg_dump/podman_save"));
                 }
                 Ok(SourceSpec::SystemdState {
+                    active: r.active,
                     category: cat,
                     name: r.name,
                     methods: r.methods,
@@ -543,6 +604,7 @@ impl<'de> Deserialize<'de> for SourceSpec {
                     }
                 }
                 Ok(SourceSpec::Gpt {
+                    active: r.active,
                     device,
                     category: r.category.unwrap_or_else(default_boot_category),
                     name: r.name,
@@ -554,6 +616,7 @@ impl<'de> Deserialize<'de> for SourceSpec {
                     return Err(inf("tree/pg_dump/podman_save/gpt"));
                 }
                 Ok(SourceSpec::Efi {
+                    active: r.active,
                     category: r.category.unwrap_or_else(default_boot_category),
                     name: r.name,
                     methods: r.methods,
@@ -571,6 +634,7 @@ impl<'de> Deserialize<'de> for SourceSpec {
                     }
                 }
                 Ok(SourceSpec::Creds {
+                    active: r.active,
                     include: r.include.unwrap_or_default(),
                     category: cat,
                     name: r.name,
@@ -663,6 +727,16 @@ pub(crate) fn default_keep_weekly() -> u32 {
 }
 pub(crate) fn default_keep_monthly() -> u32 {
     12
+}
+
+/// Sources are active unless the profile says otherwise (`active: false`).
+pub(crate) fn default_active() -> bool {
+    true
+}
+/// skip_serializing_if target: an ACTIVE source is the default — the flag
+/// stays out of the YAML; only `active: false` is written.
+fn is_active(b: &bool) -> bool {
+    *b
 }
 
 impl BorgMethod {
@@ -1032,6 +1106,40 @@ pub fn remove_top_level_node(text: &str, key: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Per-source `active` marker (Kyo, 2026-12-14): absent = true (serde
+    /// default), `active: false` parses, true stays HIDDEN on serialization,
+    /// false survives a roundtrip, and `set_active` flips it back. Tree and
+    /// PgDump variants (the serde wiring is per-variant, so cover both).
+    #[test]
+    fn source_active_marker_default_hidden_roundtrip() {
+        let base = "name: act\ndestination:\n  mount_point: /mnt/backup\nsources:\n";
+        // Absent → default true; hidden when serialized.
+        let p: Profile = serde_yaml::from_str(&format!("{base}  - path: /\n")).unwrap();
+        assert!(p.sources[0].active(), "absent active must default to true");
+        let s = serde_yaml::to_string(&p).unwrap();
+        assert!(!s.contains("active"), "active: true must stay hidden, got:\n{s}");
+
+        // Explicit false parses — Tree variant.
+        let p: Profile =
+            serde_yaml::from_str(&format!("{base}  - path: /\n    active: false\n")).unwrap();
+        assert!(!p.sources[0].active());
+        let s = serde_yaml::to_string(&p).unwrap();
+        assert!(s.contains("active: false"), "false must serialize, got:\n{s}");
+        let rt: Profile = serde_yaml::from_str(&s).unwrap();
+        assert!(!rt.sources[0].active(), "roundtrip must preserve false");
+
+        // PgDump variant — same wiring.
+        let pg = "name: act\ndestination:\n  mount_point: /mnt/backup\nsources:\n  - kind: pg_dump\n    database: app\n    active: false\n";
+        let p: Profile = serde_yaml::from_str(pg).unwrap();
+        assert!(!p.sources[0].active(), "pg_dump must honour active: false");
+
+        // set_active flips back and hides again.
+        let mut p: Profile = serde_yaml::from_str(pg).unwrap();
+        p.sources[0].set_active(true);
+        let s = serde_yaml::to_string(&p).unwrap();
+        assert!(!s.contains("active"), "flipped-back true must hide again, got:\n{s}");
+    }
 
     /// Kyo's profile came from `keel suggest` — full of comments. Replacing
     /// the destination node must leave every other byte untouched, and the

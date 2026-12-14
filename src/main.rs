@@ -219,6 +219,13 @@ fn cmd_plan(profile_ref: Option<&str>) -> Result<()> {
             }
         }
     }
+    if !p.skipped.is_empty() {
+        println!();
+        println!("skipped (inactive — set `active: true` on the source to back it up):");
+        for it in &p.skipped {
+            println!("  {}  ←  {}  [inactive]", it.category, it.source);
+        }
+    }
     println!("\nRun it with: sudo keel run");
     Ok(())
 }
