@@ -1,0 +1,294 @@
+//! Profile store: where profiles live, listing, path resolution, loading,
+//! and the per-profile env file.
+
+use anyhow::{Context, Result};
+use std::path::{Path, PathBuf};
+
+use super::schema::Profile;
+use super::sources::SourceSpec;
+
+/// Home dirs to search for profiles: `$HOME` first, then — when running
+/// under sudo (HOME is the target user's, usually /root) — the invoking
+/// user's home, so `sudo keel run` still finds the operator's profiles.
+fn profile_homes() -> Vec<PathBuf> {
+    let mut homes: Vec<PathBuf> = Vec::new();
+    if let Some(h) = std::env::var_os("HOME") {
+        homes.push(PathBuf::from(h));
+    }
+    if let Some(user) = std::env::var("SUDO_USER")
+        .ok()
+        .filter(|u| !u.is_empty() && u != "root")
+    {
+        if let Ok(out) = std::process::Command::new("getent").args(["passwd", &user]).output() {
+            if let Some(line) = String::from_utf8_lossy(&out.stdout).lines().next() {
+                if let Some(home) = line.split(':').nth(5) {
+                    let hb = PathBuf::from(home);
+                    if !homes.contains(&hb) {
+                        homes.push(hb);
+                    }
+                }
+            }
+        }
+    }
+    homes
+}
+
+/// True when ANY profile exists for this user — the default
+/// `~/.config/keel/profile.yaml` or any named `~/.config/keel/profiles/*.yaml`.
+/// The TUI onboarding (#14) auto-seeds only when this is false: a machine
+/// that already has profiles (even named ones the default lookup doesn't
+/// load) is not "fresh", and seeding a generic profile there would be noise
+/// next to the operator's real ones.
+pub fn has_any() -> bool {
+    if resolve_path(None).is_ok() {
+        return true;
+    }
+    for home in profile_homes() {
+        let dir = home.join(".config/keel/profiles");
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for e in entries.flatten() {
+                let n = e.file_name().to_string_lossy().into_owned();
+                if n.ends_with(".yaml") || n.ends_with(".yml") {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// One profile the TUI profile switcher (#18) can switch between. `name` is
+/// the display label and the `--profile` argument that selects it (the file
+/// stem for named profiles, `default` for `profile.yaml`). `is_default` marks
+/// the `profile.yaml` the bare `keel` loads when given no `--profile`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProfileEntry {
+    pub name: String,
+    pub path: PathBuf,
+    pub is_default: bool,
+}
+
+/// Enumerate the profiles under one `.config/keel` directory: the default
+/// `profile.yaml` (when present) first, then every named `profiles/*.{yaml,yml}`
+/// sorted by name. The seam the switcher tests use — [`list_available`] is the
+/// HOME-driven wrapper.
+pub fn list_available_in(keel_dir: &Path) -> Vec<ProfileEntry> {
+    let mut out: Vec<ProfileEntry> = Vec::new();
+    let dflt = keel_dir.join("profile.yaml");
+    if dflt.is_file() {
+        out.push(ProfileEntry {
+            name: "default".into(),
+            path: dflt,
+            is_default: true,
+        });
+    }
+    let dir = keel_dir.join("profiles");
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        let mut named: Vec<ProfileEntry> = entries
+            .flatten()
+            .filter_map(|e| {
+                let p = e.path();
+                let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
+                if (ext == "yaml" || ext == "yml") && p.is_file() {
+                    let name = p.file_stem()?.to_string_lossy().into_owned();
+                    Some(ProfileEntry {
+                        name,
+                        path: p,
+                        is_default: false,
+                    })
+                } else {
+                    None
+                }
+            })
+            .collect();
+        named.sort_by(|a, b| a.name.cmp(&b.name));
+        out.extend(named);
+    }
+    out
+}
+
+/// Every profile available to switch between for this user: the default
+/// `profile.yaml` plus the named `profiles/*.yaml`, across [`profile_homes`]
+/// (deduplicated by path). Used by the TUI profile switcher (#18).
+pub fn list_available() -> Vec<ProfileEntry> {
+    let mut out: Vec<ProfileEntry> = Vec::new();
+    for home in profile_homes() {
+        for e in list_available_in(&home.join(".config/keel")) {
+            if !out.iter().any(|x| x.path == e.path) {
+                out.push(e);
+            }
+        }
+    }
+    out
+}
+
+/// The default profile path for this user: `$HOME/.config/keel/profile.yaml`
+/// (first home from [`profile_homes`]). Where a seeded onboarding profile
+/// (keel #14) saves when no profile file existed yet — and where
+/// [`resolve_path`] falls back to when nothing else is given.
+pub fn default_path() -> PathBuf {
+    profile_homes()
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".config/keel/profile.yaml")
+}
+
+/// The path a named profile (#18) saves to: `<first home>/.config/keel/
+/// profiles/<name>.yaml`. Mirrors [`default_path`]'s home selection, so a
+/// created profile lands where [`resolve_path`] / [`list_available`] look.
+pub fn named_path(name: &str) -> PathBuf {
+    profile_homes()
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".config/keel/profiles")
+        .join(format!("{name}.yaml"))
+}
+
+/// Resolve a profile reference to a file path.
+///
+/// Order: explicit `--profile` (file path or name) → `$KEEL_PROFILE` (same)
+/// → `~/.config/keel/profile.yaml`.
+pub fn resolve_path(explicit: Option<&str>) -> Result<PathBuf> {
+    let candidates: Vec<PathBuf> = {
+        let mut v = Vec::new();
+        let homes = profile_homes();
+        for ref_ in [explicit, std::env::var("KEEL_PROFILE").ok().as_deref()].into_iter().flatten()
+        {
+            let p = PathBuf::from(ref_);
+            if p.is_file() {
+                v.push(p);
+            } else {
+                for home in &homes {
+                    for ext in ["yaml", "yml"] {
+                        let named = home.join(".config/keel/profiles").join(format!("{ref_}.{ext}"));
+                        if named.is_file() {
+                            v.push(named);
+                        }
+                    }
+                }
+            }
+        }
+        if v.is_empty() {
+            for home in &homes {
+                let dflt = home.join(".config/keel/profile.yaml");
+                if dflt.is_file() {
+                    v.push(dflt);
+                }
+            }
+        }
+        v
+    };
+    candidates
+        .into_iter()
+        .next()
+        .context("no profile found — pass --profile <path-or-name>, or create one with `keel suggest > profile.yaml`")
+}
+
+/// Load and parse the profile.
+pub fn load(explicit: Option<&str>) -> Result<(PathBuf, Profile)> {
+    let path = resolve_path(explicit)?;
+    let text = std::fs::read_to_string(&path)
+        .with_context(|| format!("reading profile {}", path.display()))?;
+    let profile: Profile =
+        serde_yaml::from_str(&text).with_context(|| format!("parsing profile {}", path.display()))?;
+    Ok((path, profile))
+}
+
+/// True when the profile backs up `/` (a tree source at the root) but has no
+/// `kind: gpt` companion source (TODO #6). A root backup without the GPT dump
+/// cannot recreate the partition table on a fresh disk — doctor warns on this.
+pub fn root_source_without_gpt(prof: &Profile) -> bool {
+    let has_root = prof
+        .sources
+        .iter()
+        .any(|s| matches!(s, SourceSpec::Tree { path, .. } if path == std::path::Path::new("/")));
+    let has_gpt = prof.sources.iter().any(|s| matches!(s, SourceSpec::Gpt { .. }));
+    has_root && !has_gpt
+}
+
+/// Load an `env_file` (KEY=VALUE lines) into the process environment.
+/// Returns the key names (never the values) for logging.
+pub fn load_env_file(path: &Path) -> Result<Vec<String>> {
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("reading env file {}", path.display()))?;
+    let mut keys = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (k, v) = line
+            .split_once('=')
+            .with_context(|| format!("bad line in env file {}: {line:?}", path.display()))?;
+        let k = k.trim();
+        if !k.is_empty() {
+            let mut v = v.trim();
+            if (v.starts_with('"') && v.ends_with('"')) || (v.starts_with('\'') && v.ends_with('\'')) {
+                v = &v[1..v.len() - 1];
+            }
+            std::env::set_var(k, v);
+            keys.push(k.to_string());
+        }
+    }
+    Ok(keys)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn root_source_without_gpt_flags_missing_companion() {
+        // root backed up, no gpt → warn
+        let no_gpt = r#"
+name: x
+destination:
+  mount_point: /m
+sources:
+  - path: /
+    category: os
+    name: rootfs
+"#;
+        let p: Profile = serde_yaml::from_str(no_gpt).unwrap();
+        assert!(root_source_without_gpt(&p));
+
+        // root + gpt companion → ok
+        let with_gpt = r#"
+name: x
+destination:
+  mount_point: /m
+sources:
+  - path: /
+    category: os
+    name: rootfs
+  - kind: gpt
+"#;
+        let p: Profile = serde_yaml::from_str(with_gpt).unwrap();
+        assert!(!root_source_without_gpt(&p));
+
+        // gpt only (no root) → not our concern
+        let gpt_only = r#"
+name: x
+destination:
+  mount_point: /m
+sources:
+  - kind: gpt
+"#;
+        let p: Profile = serde_yaml::from_str(gpt_only).unwrap();
+        assert!(!root_source_without_gpt(&p));
+
+        // non-root tree only → not our concern
+        let other = r#"
+name: x
+destination:
+  mount_point: /m
+sources:
+  - path: /home
+    category: home
+"#;
+        let p: Profile = serde_yaml::from_str(other).unwrap();
+        assert!(!root_source_without_gpt(&p));
+    }
+}
