@@ -807,6 +807,18 @@ pub fn default_path() -> PathBuf {
         .join(".config/keel/profile.yaml")
 }
 
+/// The path a named profile (#18) saves to: `<first home>/.config/keel/
+/// profiles/<name>.yaml`. Mirrors [`default_path`]'s home selection, so a
+/// created profile lands where [`resolve_path`] / [`list_available`] look.
+pub fn named_path(name: &str) -> PathBuf {
+    profile_homes()
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".config/keel/profiles")
+        .join(format!("{name}.yaml"))
+}
+
 /// Resolve a profile reference to a file path.
 ///
 /// Order: explicit `--profile` (file path or name) → `$KEEL_PROFILE` (same)

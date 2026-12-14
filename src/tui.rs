@@ -55,6 +55,17 @@ struct Switch {
     scroll: usize,
 }
 
+/// New-profile name prompt (#18): a hand-rolled single-line text input —
+/// ratatui 0.29 has no input widget and keel adds no deps. Opened with `n`;
+/// Enter validates the name and seeds a profile under it, Esc cancels.
+/// The same primitive the Inc 4b settings editor reuses.
+#[derive(Debug, Clone)]
+struct NamePrompt {
+    title: String,
+    chars: Vec<char>,
+    cursor: usize,
+}
+
 #[derive(Debug, Clone)]
 struct State {
     tab: usize,
@@ -98,6 +109,8 @@ struct State {
     picker: Option<Pick>,
     // profile switcher overlay (#18)
     switcher: Option<Switch>,
+    // new-profile name prompt (#18)
+    name_prompt: Option<NamePrompt>,
     profile_dirty: bool,
     // Source selection (#14): set when a source was removed, so `s` rewrites
     // the `sources:` node. Left false when sources are untouched, so a save
@@ -151,6 +164,7 @@ impl State {
             msg: String::new(),
             picker: None,
             switcher: None,
+            name_prompt: None,
             profile_dirty: false,
             sources_touched: false,
             seeded: None,
@@ -581,6 +595,28 @@ fn seed_suggested(st: &mut State) {
     seed_suggested_into(st, profile::default_path());
 }
 
+/// Generate + parse + plan a suggested profile and load it into `st`,
+/// targeting `pp`. Marks the profile dirty (nothing on disk until `s`) and
+/// points `active_ref` at `pp`, so save, reload and the elevated run all
+/// key off the SAME file (#18). The Err string is the user-facing message.
+/// Shared by `o` (seed) and `n` (new named profile).
+fn load_suggested_into(st: &mut State, pp: PathBuf) -> Result<(), String> {
+    let sug = suggest::generate(None).map_err(|e| format!("onboarding failed: {e:#}"))?;
+    let prof: profile::Profile = serde_yaml::from_str(&sug.yaml)
+        .map_err(|e| format!("suggested profile failed to parse: {e}"))?;
+    match plan::build_plan(&pp, &prof) {
+        Ok(p) => st.plan = Some(p),
+        Err(e) => st.plan_err = Some(format!("{e:#}")),
+    }
+    st.profile_yaml = sug.yaml.clone();
+    st.profile = Some((pp.clone(), prof));
+    st.profile_err = None;
+    st.seeded = Some(sug.yaml);
+    st.profile_dirty = true; // seeded — not on disk until saved
+    st.active_ref = Some(pp.to_string_lossy().into_owned());
+    Ok(())
+}
+
 /// [`seed_suggested`] against an explicit target path — the seam tests use
 /// to seed into a temp dir instead of the real `~/.config/keel/profile.yaml`.
 fn seed_suggested_into(st: &mut State, pp: PathBuf) {
@@ -588,30 +624,12 @@ fn seed_suggested_into(st: &mut State, pp: PathBuf) {
         st.msg = "a profile is already loaded — nothing to seed (r reloads)".into();
         return;
     }
-    match suggest::generate(None) {
-        Err(e) => st.msg = format!("onboarding failed: {e:#}"),
-        Ok(sug) => {
-            let prof: profile::Profile = match serde_yaml::from_str(&sug.yaml) {
-                Ok(p) => p,
-                Err(e) => {
-                    st.msg = format!("suggested profile failed to parse: {e}");
-                    return;
-                }
-            };
-            match plan::build_plan(&pp, &prof) {
-                Ok(p) => st.plan = Some(p),
-                Err(e) => st.plan_err = Some(format!("{e:#}")),
-            }
-            st.profile_yaml = sug.yaml.clone();
-            st.profile = Some((pp.clone(), prof));
-            st.profile_err = None;
-            st.seeded = Some(sug.yaml);
-            st.profile_dirty = true; // seeded — not on disk until saved
-            st.msg = format!(
-                "seeded a starting profile from detection (unsaved) — [d] pick a destination, [s] save to {}",
-                pp.display()
-            );
-        }
+    match load_suggested_into(st, pp.clone()) {
+        Err(e) => st.msg = e,
+        Ok(()) => st.msg = format!(
+            "seeded a starting profile from detection (unsaved) — [d] pick a destination, [s] save to {}",
+            pp.display()
+        ),
     }
 }
 
@@ -757,6 +775,61 @@ fn switch_to_profile(st: &mut State) {
     st.msg = format!("switched to profile `{name}` → {}", path.display());
 }
 
+/// Validate a typed profile name (#18): trim, then require a non-empty
+/// single path component — ASCII letters, digits, `-` `_` `.` only, and no
+/// `..` anywhere (a name must never escape the profiles/ dir). Returns the
+/// trimmed name.
+fn valid_profile_name(name: &str) -> Result<String, String> {
+    let t = name.trim();
+    if t.is_empty() {
+        return Err("profile name must not be empty".into());
+    }
+    if t == "." || t.contains("..") {
+        return Err("profile name must not be `.` or contain `..`".into());
+    }
+    if !t
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return Err(
+            "profile name: ASCII letters, digits and - _ . only — no spaces, paths or unicode".into(),
+        );
+    }
+    Ok(t.to_string())
+}
+
+/// Create a new named profile (#18): seed a detection profile under `name`
+/// and make it the session's profile. Refuses to clobber an existing file,
+/// and refuses while the current profile is dirty (unsaved edits belong to
+/// the profile you're leaving — save `s` / discard `r` first, same
+/// philosophy as the switch/elevate/quit guards). The name prompt stays
+/// open on every refusal so the user can fix the name; on success it
+/// closes, `active_ref` points at the new file, and nothing touches disk
+/// until `s`.
+fn create_profile_named(st: &mut State, name: &str, target: PathBuf) {
+    if target.exists() {
+        st.msg = format!(
+            "`{}` already exists — pick another name, or switch to it with p",
+            target.display()
+        );
+        return;
+    }
+    if st.profile_dirty {
+        st.msg = "save (s) or discard (r) before creating a new profile — unsaved changes belong to the current one".into();
+        return;
+    }
+    match load_suggested_into(st, target.clone()) {
+        Err(e) => st.msg = e,
+        Ok(()) => {
+            st.name_prompt = None;
+            st.msg = format!(
+                "new profile `{name}` seeded from detection (unsaved) — [s] saves to {}",
+                target.display()
+            );
+        }
+    }
+}
+
 /// Status-message tone (#7b): the message inherits the run outcome —
 /// red after a failed run, green after a clean one, plain bold otherwise
 /// (e.g. while running, or for profile-edit messages).
@@ -834,6 +907,10 @@ fn render(f: &mut Frame, st: &State) {
         render_switcher(f, st, chunks[1]);
     }
 
+    if st.name_prompt.is_some() {
+        render_name_prompt(f, st, chunks[1]);
+    }
+
     let profile_s = match &st.profile {
         Some((pp, p)) => format!("{} ({})", p.name, pp.display()),
         None => "— no profile —".to_string(),
@@ -847,7 +924,7 @@ fn render(f: &mut Frame, st: &State) {
     };
     let dirty = if st.profile_dirty { " · UNSAVED " } else { "" };
     let status = format!(
-        " keel {}  ·  profile: {profile_s}{run_s}{dirty}  ·  keys: 1-4 tabs · o seed · d destination · p profiles · s save · i info · r reload · q quit ",
+        " keel {}  ·  profile: {profile_s}{run_s}{dirty}  ·  keys: 1-4 tabs · o seed · n new · d destination · p profiles · s save · i info · r reload · q quit ",
         env!("CARGO_PKG_VERSION")
     );
     let status_line = Paragraph::new(Line::from(vec![Span::styled(
@@ -1485,6 +1562,71 @@ fn render_switcher(f: &mut Frame, st: &State, area: ratatui::layout::Rect) {
     );
 }
 
+/// New-profile name prompt (#18): a centered box with the typed buffer and
+/// an inverted block at the cursor. Hand-rolled input — keel adds no deps.
+fn render_name_prompt(f: &mut Frame, st: &State, area: ratatui::layout::Rect) {
+    let Some(np) = &st.name_prompt else { return };
+    let w = area.width.saturating_sub(4).clamp(40, 84);
+    let h = 9u16;
+    let parea = ratatui::layout::Rect {
+        x: area.x + area.width.saturating_sub(w) / 2,
+        y: area.y + area.height.saturating_sub(h) / 2,
+        width: w,
+        height: h,
+    };
+
+    let mut lines: Vec<Line> = Vec::new();
+    lines.push(Line::styled(
+        " new profile  —  Enter creates · Esc cancels ",
+        Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+    ));
+    lines.push(Line::from(Span::raw("")));
+
+    // The buffer with an inverted block at the cursor. Long buffers window
+    // so the cursor stays visible (MAXW chars shown at once).
+    const MAXW: usize = 56;
+    let cut = np.cursor.min(np.chars.len());
+    let start = cut.saturating_sub(MAXW - 1);
+    let end = (start + MAXW).min(np.chars.len());
+    let before: String = np.chars[start..cut].iter().collect();
+    let block = np.chars.get(cut).copied().unwrap_or(' ');
+    let after: String = np.chars[cut..end].iter().skip(1).collect();
+    let mut spans: Vec<Span> = Vec::new();
+    spans.push(Span::styled(
+        format!("  {before}"),
+        Style::default().fg(Color::White),
+    ));
+    spans.push(Span::styled(
+        block.to_string(),
+        Style::default()
+            .fg(Color::Black)
+            .bg(Color::Cyan)
+            .add_modifier(Modifier::BOLD),
+    ));
+    spans.push(Span::styled(after, Style::default().fg(Color::White)));
+    lines.push(Line::from(spans));
+
+    lines.push(Line::from(Span::raw("")));
+    lines.push(Line::styled(
+        "  name: ASCII letters, digits, - _ .  (one path component, no ..)",
+        Style::default().fg(Color::DarkGray),
+    ));
+    lines.push(Line::styled(
+        "  seeds from this host's detection — s saves it, r reloads discards",
+        Style::default().fg(Color::Cyan),
+    ));
+
+    f.render_widget(
+        Paragraph::new(lines).block(
+            Block::default()
+                .borders(ratatui::widgets::Borders::ALL)
+                .title(format!(" {} ", np.title))
+                .border_style(Style::default().fg(Color::Yellow)),
+        ),
+        parea,
+    );
+}
+
 /// `kind:` name of a candidate (for the picker preview line).
 fn cand_kind(c: &DestinationCandidate) -> &'static str {
     match c {
@@ -1664,6 +1806,78 @@ fn run_loop(
             continue;
         }
 
+        // new-profile name prompt (#18) — hand-rolled text input, BEFORE the
+        // quit handler so Esc cancels the prompt instead of quitting, and `q`
+        // types as a letter. Enter/CR/LF are matched before the generic Char
+        // arm, so they submit instead of typing.
+        if st.name_prompt.is_some() {
+            match ev.code {
+                KeyCode::Enter | KeyCode::Char('\r') | KeyCode::Char('\n') => {
+                    let raw: String = st.name_prompt.as_ref().unwrap().chars.iter().collect();
+                    match valid_profile_name(&raw) {
+                        // Invalid name: the prompt stays open with the buffer
+                        // intact — the message explains why.
+                        Err(e) => st.msg = e,
+                        Ok(clean) => {
+                            let target = profile::named_path(&clean);
+                            create_profile_named(&mut st, &clean, target);
+                        }
+                    }
+                }
+                KeyCode::Esc => {
+                    st.name_prompt = None;
+                    st.msg = "new profile cancelled".into();
+                }
+                KeyCode::Backspace => {
+                    if let Some(np) = st.name_prompt.as_mut() {
+                        if np.cursor > 0 {
+                            np.chars.remove(np.cursor - 1);
+                            np.cursor -= 1;
+                        }
+                    }
+                }
+                KeyCode::Delete => {
+                    if let Some(np) = st.name_prompt.as_mut() {
+                        if np.cursor < np.chars.len() {
+                            np.chars.remove(np.cursor);
+                        }
+                    }
+                }
+                KeyCode::Left => {
+                    if let Some(np) = st.name_prompt.as_mut() {
+                        np.cursor = np.cursor.saturating_sub(1);
+                    }
+                }
+                KeyCode::Right => {
+                    if let Some(np) = st.name_prompt.as_mut() {
+                        if np.cursor < np.chars.len() {
+                            np.cursor += 1;
+                        }
+                    }
+                }
+                KeyCode::Home => {
+                    if let Some(np) = st.name_prompt.as_mut() {
+                        np.cursor = 0;
+                    }
+                }
+                KeyCode::End => {
+                    if let Some(np) = st.name_prompt.as_mut() {
+                        np.cursor = np.chars.len();
+                    }
+                }
+                // Generic character LAST: Enter/CR/LF above matched first,
+                // so everything else types.
+                KeyCode::Char(c) => {
+                    if let Some(np) = st.name_prompt.as_mut() {
+                        np.chars.insert(np.cursor.min(np.chars.len()), c);
+                        np.cursor += 1;
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+
         // quit handling (double-press guard while running)
         if ev.code == KeyCode::Char('q') || ev.code == KeyCode::Esc {
             if st.running && !st.quit_confirm {
@@ -1764,6 +1978,16 @@ fn run_loop(
             KeyCode::Char('p') | KeyCode::Char('P') => {
                 if !st.running {
                     open_switcher(&mut st);
+                }
+            }
+            // New named profile (#18): type a name, seed from detection.
+            KeyCode::Char('n') | KeyCode::Char('N') => {
+                if !st.running && st.name_prompt.is_none() {
+                    st.name_prompt = Some(NamePrompt {
+                        title: "new profile".into(),
+                        chars: Vec::new(),
+                        cursor: 0,
+                    });
                 }
             }
             // Source selection (#14) on the plan tab: space/x removes the
@@ -2439,6 +2663,83 @@ sources:
         );
         assert!(!st.profile_dirty, "a clean switch leaves nothing dirty");
         assert!(st.plan.is_some(), "plan must rebuild for beta: {:?}", st.plan_err);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Name validation for the new-profile prompt (#18): trim, single path
+    /// component, ASCII alphanumerics + `-` `_` `.` only, no `..`.
+    #[test]
+    fn valid_profile_name_rules() {
+        assert_eq!(valid_profile_name("work").unwrap(), "work");
+        assert_eq!(valid_profile_name("  laptop-01  ").unwrap(), "laptop-01", "must trim");
+        assert_eq!(valid_profile_name("a_b.c-1").unwrap(), "a_b.c-1");
+        assert_eq!(valid_profile_name("9").unwrap(), "9");
+        assert!(valid_profile_name("").is_err(), "empty must fail");
+        assert!(valid_profile_name("   ").is_err(), "whitespace-only must fail");
+        assert!(valid_profile_name(".").is_err(), "a lone dot must fail");
+        assert!(valid_profile_name("..").is_err(), "dotdot must fail");
+        assert!(valid_profile_name("a..b").is_err(), "dotdot anywhere must fail");
+        assert!(valid_profile_name("a/b").is_err(), "path separators must fail");
+        assert!(valid_profile_name("a\\b").is_err(), "backslash must fail");
+        assert!(valid_profile_name("wörk").is_err(), "non-ASCII must fail");
+        assert!(valid_profile_name("with space").is_err(), "spaces must fail");
+    }
+
+    /// New named profile (#18) end-to-end: type a name → seed from detection
+    /// under the given target → `active_ref` + save target follow, dirty
+    /// until `s`, prompt closed, nothing on disk. Refusals (existing file,
+    /// dirty profile) keep the prompt open. Explicit temp target — no
+    /// `$HOME` dependence.
+    #[test]
+    fn create_profile_named_seeds_and_switches() {
+        let dir = std::env::temp_dir().join(format!("keel-tui-newprof-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("profiles").join("work.yaml");
+
+        // Clean start, no profile loaded (a missing ref loads nothing).
+        let mut st = State::new(Some(dir.join("missing.yaml").display().to_string()));
+        assert!(st.profile.is_none(), "must start with no profile");
+
+        // Happy path: seed under `work`; the prompt closes on success.
+        st.name_prompt = Some(NamePrompt {
+            title: "new profile".into(),
+            chars: "work".chars().collect(),
+            cursor: 4,
+        });
+        create_profile_named(&mut st, "work", target.clone());
+
+        assert!(st.name_prompt.is_none(), "success must close the prompt");
+        assert_eq!(st.profile.as_ref().unwrap().0, target, "profile must target the new file");
+        assert_eq!(
+            st.active_ref,
+            Some(target.to_string_lossy().into_owned()),
+            "active_ref must follow the new profile"
+        );
+        assert!(st.profile_dirty, "seeded profile is unsaved until s");
+        assert!(!target.exists(), "creation must NOT write to disk");
+        assert!(st.msg.contains("seeded"), "msg must say seeded, got: {}", st.msg);
+        assert!(st.seeded.is_some(), "the seeded YAML must be remembered for the save");
+
+        // `s` commits it (save_profile mkdir -p's the profiles/ dir).
+        save_profile(&mut st);
+        assert!(target.is_file(), "s must create the file (and parent dirs)");
+        assert!(!st.profile_dirty, "save clears dirty");
+
+        // Refusal 1: the name is taken — prompt stays open.
+        st.name_prompt = Some(NamePrompt { title: "new profile".into(), chars: vec![], cursor: 0 });
+        create_profile_named(&mut st, "work", target.clone());
+        assert!(st.name_prompt.is_some(), "refusal must keep the prompt open");
+        assert!(st.msg.contains("already exists"), "got: {}", st.msg);
+
+        // Refusal 2: dirty profile — prompt stays open, nothing written.
+        st.profile_dirty = true;
+        let other = dir.join("profiles").join("other.yaml");
+        create_profile_named(&mut st, "other", other.clone());
+        assert!(st.name_prompt.is_some(), "dirty refusal must keep the prompt open");
+        assert!(st.msg.contains("save (s) or discard"), "got: {}", st.msg);
+        assert!(!other.exists(), "a refused create must not write");
 
         std::fs::remove_dir_all(&dir).ok();
     }
