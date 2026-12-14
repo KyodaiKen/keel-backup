@@ -222,7 +222,9 @@ pub(crate) struct State {
 impl State {
     pub(crate) fn new(profile_ref: Option<String>) -> Self {
         let mut st = State {
-            tab: 0,
+            // Plan tab first (Kyo, 2026-12-14): the plan is what users came
+            // to see — capabilities stay one keypress away.
+            tab: 1,
             caps: detect::registry(),
             cap_sel: 0,
             cap_show_hidden: false,
