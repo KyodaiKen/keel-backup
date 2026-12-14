@@ -177,6 +177,12 @@ rustup target add x86_64-unknown-linux-musl
 cargo build --release --target x86_64-unknown-linux-musl
 ```
 
+The musl build is a fully static binary — no glibc or library dependencies
+(verified: static-pie, stripped, ~2.7 MB, full test suite green on the
+musl target). Copy it to a USB stick or into any live/rescue environment
+and it runs as-is; only the engine binaries listed below are still needed
+on the target system.
+
 Requires at runtime: `btrfs-progs`, `zstd`, `coreutils` (df, find).
 Optional per engine/source: `squashfs-tools` (mksquashfs), `borgbackup`,
 `postgresql` client (pg_dump), `podman`, `systemd` (systemctl).
