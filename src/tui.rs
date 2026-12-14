@@ -79,6 +79,22 @@ struct NamePrompt {
     purpose: NamePurpose,
 }
 
+/// Settings field editor overlay (#18 Inc 4b): opened with `e`. List mode —
+/// ↑↓ move, Enter edits the value under the cursor, Esc/q close. Edit mode —
+/// a hand-rolled single-line input (same primitive as the name prompt):
+/// Enter validates + applies (errors keep the input open), Esc returns to
+/// the list. Applies mark the field's top-level node `touched` + dirty — `s`
+/// saves targeted (Inc 4a), `r` reloads discards.
+#[derive(Debug, Clone)]
+struct FieldEditor {
+    sel: usize,
+    scroll: usize,
+    /// Field being edited (None = list mode).
+    editing: Option<FieldId>,
+    chars: Vec<char>,
+    cursor: usize,
+}
+
 #[derive(Debug, Clone)]
 struct State {
     tab: usize,
@@ -124,6 +140,8 @@ struct State {
     switcher: Option<Switch>,
     // new-profile name prompt (#18)
     name_prompt: Option<NamePrompt>,
+    // settings field editor overlay (#18 Inc 4b)
+    field_editor: Option<FieldEditor>,
     // The loaded profile has never been on disk (seeded from detection):
     // `s` asks for a name under profiles/ before writing instead of silently
     // creating whatever path the session started with (Kyo, 2026-12-14).
@@ -187,6 +205,7 @@ impl State {
             picker: None,
             switcher: None,
             name_prompt: None,
+            field_editor: None,
             needs_name: false,
             profile_dirty: false,
             touched: BTreeSet::new(),
@@ -213,6 +232,8 @@ impl State {
         self.profile_yaml = String::new();
         self.seeded = None;
         self.needs_name = false;
+        // The editor's fields/values belong to the profile being replaced.
+        self.field_editor = None;
         let ref_owned = self.active_ref.clone();
         match profile::load(ref_owned.as_deref()) {
             Ok((pp, prof)) => {
@@ -672,10 +693,11 @@ fn seed_suggested_into(st: &mut State, pp: PathBuf) {
 /// values, so future editing phases need no save-side code — they just mark
 /// their nodes. For a freshly seeded onboarding profile (#14) that isn't on
 /// disk yet, the verbatim suggested YAML is the base — same comment
-/// preservation. Whole-document re-serialization is the fallback when no
-/// touched node was found in the original — there the header says comments
-/// are lost. Called by `s` only (a picker stamp never auto-saves — Kyo,
-/// 2026-12-13); no-ops when nothing is dirty.
+/// preservation. Whole-document re-serialization is the fallback when a
+/// touched node could not be targeted (missing from the original) — there
+/// the header says comments are lost. A node the in-memory profile omits (a
+/// cleared Option) is removed from the file. Called by `s` only (a picker
+/// stamp never auto-saves — Kyo, 2026-12-13); no-ops when nothing is dirty.
 ///
 /// Save-ask (Kyo, 2026-12-14): a profile that has never been on disk
 /// (`needs_name`, set by seeding from detection) is named before it is
@@ -723,22 +745,34 @@ fn write_profile_to_disk(st: &mut State) {
     // suggestion (onboarding — not on disk yet).
     let original = std::fs::read_to_string(&pp).ok().or_else(|| st.seeded.clone());
     // Targeted node edits preserve the original file's comments: replace
-    // every touched node, in sorted order (deterministic). A touched node
-    // missing from the original is skipped; if NOTHING could be replaced,
-    // `targeted` stays None and the whole-document fallback kicks in.
+    // every touched node, in sorted order (deterministic). A node the
+    // in-memory profile omits (a cleared Option / emptied list —
+    // skip_serializing_if) but the file still has is REMOVED: leaving the
+    // stale value would silently undo the edit. A touched node missing from
+    // the file cannot be targeted — if ANY is, `targeted` stays None and the
+    // whole-document fallback kicks in (an edit must never be silently lost).
     let mut targeted = None;
     if let Some(orig) = original.as_deref() {
         if let Ok(prof_val) = serde_yaml::to_value(&prof) {
             let mut cur = orig.to_string();
             let mut replaced_any = false;
+            let mut missing_any = false;
             for node in &st.touched {
-                let Some(v) = prof_val.get(*node) else { continue };
-                if let Some(after) = profile::replace_top_level_node(&cur, node, v) {
+                if let Some(v) = prof_val.get(*node) {
+                    match profile::replace_top_level_node(&cur, node, v) {
+                        Some(after) => {
+                            cur = after;
+                            replaced_any = true;
+                        }
+                        None => missing_any = true,
+                    }
+                } else if let Some(after) = profile::remove_top_level_node(&cur, node) {
                     cur = after;
                     replaced_any = true;
                 }
+                // else: node absent from both — nothing to do.
             }
-            if replaced_any {
+            if replaced_any && !missing_any {
                 targeted = Some(cur);
             }
         }
@@ -751,8 +785,8 @@ fn write_profile_to_disk(st: &mut State) {
                 return;
             };
             format!(
-                "# keel profile — re-serialized from the TUI (none of the edited top-level nodes\n\
-                 # were found in the original file, so comments could not be preserved)\n{yaml}"
+                "# keel profile — re-serialized from the TUI (not every edited top-level node\n\
+                 # could be targeted in the original file, so comments could not be preserved)\n{yaml}"
             )
         }
     };
@@ -922,6 +956,285 @@ fn create_profile_named(st: &mut State, name: &str, target: PathBuf) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Settings field editor (#18 Inc 4b) — edit profile fields in place (`e`).
+// ---------------------------------------------------------------------------
+
+/// One editable profile setting. `node` is the top-level YAML node marked
+/// `touched` on apply — saves stay targeted (Inc 4a). `optional` fields
+/// accept an empty input = unset. `hint` shows in the edit line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FieldId {
+    Name,
+    Description,
+    EnvFile,
+    MountPoint,
+    BackupsDir,
+    MinFree,
+    ZstdLevel,
+    ZstdThreads,
+    BorgRepo,
+    BorgPassphraseFile,
+    BorgCompression,
+    BorgKeepDaily,
+    BorgKeepWeekly,
+    BorgKeepMonthly,
+    RetentionKeep,
+}
+
+struct FieldDef {
+    id: FieldId,
+    label: &'static str,
+    section: &'static str,
+    node: &'static str,
+    optional: bool,
+    hint: &'static str,
+}
+
+const FIELDS: &[FieldDef] = &[
+    FieldDef { id: FieldId::Name,               label: "name",            section: "profile",      node: "name",        optional: false, hint: "non-empty — shown in logs and the status bar" },
+    FieldDef { id: FieldId::Description,        label: "description",     section: "profile",      node: "description", optional: true,  hint: "free text — empty unsets" },
+    FieldDef { id: FieldId::EnvFile,            label: "env_file",        section: "profile",      node: "env_file",    optional: true,  hint: "KEY=VALUE secrets file path — empty unsets" },
+    FieldDef { id: FieldId::MountPoint,         label: "mount_point",     section: "destination",  node: "destination", optional: false, hint: "non-empty — where the backup drive is mounted" },
+    FieldDef { id: FieldId::BackupsDir,         label: "backups_dir",     section: "destination",  node: "destination", optional: false, hint: "non-empty — subdir under the mount point" },
+    FieldDef { id: FieldId::MinFree,            label: "min_free",        section: "destination",  node: "destination", optional: true,  hint: "lower bound like 50G — empty unsets" },
+    FieldDef { id: FieldId::ZstdLevel,          label: "zstd_level",      section: "engines",      node: "engines",     optional: false, hint: "number 1..=22" },
+    FieldDef { id: FieldId::ZstdThreads,        label: "zstd_threads",    section: "engines",      node: "engines",     optional: true,  hint: "number ≥1 — empty = auto (all cores)" },
+    FieldDef { id: FieldId::BorgRepo,           label: "repo",            section: "methods.borg", node: "methods",     optional: false, hint: "non-empty — repo dir or ssh:// URL" },
+    FieldDef { id: FieldId::BorgPassphraseFile, label: "passphrase_file", section: "methods.borg", node: "methods",     optional: false, hint: "non-empty — file holding the repo passphrase" },
+    FieldDef { id: FieldId::BorgCompression,    label: "compression",     section: "methods.borg", node: "methods",     optional: false, hint: "non-empty — borg spec, e.g. zstd,6" },
+    FieldDef { id: FieldId::BorgKeepDaily,      label: "keep_daily",      section: "methods.borg", node: "methods",     optional: false, hint: "number ≥0 — prune policy" },
+    FieldDef { id: FieldId::BorgKeepWeekly,     label: "keep_weekly",     section: "methods.borg", node: "methods",     optional: false, hint: "number ≥0 — prune policy" },
+    FieldDef { id: FieldId::BorgKeepMonthly,    label: "keep_monthly",    section: "methods.borg", node: "methods",     optional: false, hint: "number ≥0 — prune policy" },
+    FieldDef { id: FieldId::RetentionKeep,      label: "keep",            section: "retention",    node: "retention",   optional: true,  hint: "number ≥1 — day dirs kept per host — empty unsets" },
+];
+
+/// The editable fields for this profile: the borg fields exist only when a
+/// borg method is configured (the editor edits settings — it doesn't add
+/// methods).
+fn visible_fields(prof: &profile::Profile) -> Vec<&'static FieldDef> {
+    FIELDS
+        .iter()
+        .filter(|f| f.section != "methods.borg" || prof.methods.borg.is_some())
+        .collect()
+}
+
+/// The current value of a field as editable text (empty = unset).
+fn field_value(id: FieldId, prof: &profile::Profile) -> String {
+    match id {
+        FieldId::Name => prof.name.clone(),
+        FieldId::Description => prof.description.clone().unwrap_or_default(),
+        FieldId::EnvFile => prof
+            .env_file
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default(),
+        FieldId::MountPoint => prof.destination.mount_point.display().to_string(),
+        FieldId::BackupsDir => prof.destination.backups_dir.clone(),
+        FieldId::MinFree => prof.destination.min_free.clone().unwrap_or_default(),
+        FieldId::ZstdLevel => prof.engines.zstd_level.to_string(),
+        FieldId::ZstdThreads => prof.engines.zstd_threads.map(|t| t.to_string()).unwrap_or_default(),
+        FieldId::BorgRepo => prof
+            .methods
+            .borg
+            .as_ref()
+            .map(|b| b.repo.display().to_string())
+            .unwrap_or_default(),
+        FieldId::BorgPassphraseFile => prof
+            .methods
+            .borg
+            .as_ref()
+            .map(|b| b.passphrase_file.display().to_string())
+            .unwrap_or_default(),
+        FieldId::BorgCompression => prof
+            .methods
+            .borg
+            .as_ref()
+            .map(|b| b.compression.clone())
+            .unwrap_or_default(),
+        FieldId::BorgKeepDaily => prof
+            .methods
+            .borg
+            .as_ref()
+            .map(|b| b.keep_daily.to_string())
+            .unwrap_or_default(),
+        FieldId::BorgKeepWeekly => prof
+            .methods
+            .borg
+            .as_ref()
+            .map(|b| b.keep_weekly.to_string())
+            .unwrap_or_default(),
+        FieldId::BorgKeepMonthly => prof
+            .methods
+            .borg
+            .as_ref()
+            .map(|b| b.keep_monthly.to_string())
+            .unwrap_or_default(),
+        FieldId::RetentionKeep => prof.retention.keep.map(|k| k.to_string()).unwrap_or_default(),
+    }
+}
+
+/// Validate + apply typed text to the in-memory profile. The Err string is
+/// the user-facing message (the input stays open on refusal). Empty input
+/// unsets the optional fields; everything else is strict.
+fn field_apply(id: FieldId, prof: &mut profile::Profile, raw: &str) -> Result<(), String> {
+    let t = raw.trim();
+    match id {
+        FieldId::Name => {
+            if t.is_empty() {
+                return Err("name must not be empty".into());
+            }
+            prof.name = t.to_string();
+        }
+        FieldId::Description => {
+            prof.description = if t.is_empty() { None } else { Some(t.to_string()) };
+        }
+        FieldId::EnvFile => {
+            prof.env_file = if t.is_empty() { None } else { Some(PathBuf::from(t)) };
+        }
+        FieldId::MountPoint => {
+            if t.is_empty() {
+                return Err("mount_point must not be empty".into());
+            }
+            prof.destination.mount_point = PathBuf::from(t);
+        }
+        FieldId::BackupsDir => {
+            if t.is_empty() {
+                return Err("backups_dir must not be empty".into());
+            }
+            prof.destination.backups_dir = t.to_string();
+        }
+        FieldId::MinFree => {
+            // Stored raw ("50G", "10%", …) — the run checks it, not the editor.
+            prof.destination.min_free = if t.is_empty() { None } else { Some(t.to_string()) };
+        }
+        FieldId::ZstdLevel => {
+            let v: u8 = t
+                .parse()
+                .map_err(|_| format!("zstd_level must be a number 1..=22 (got {t:?})"))?;
+            if !(1..=22).contains(&v) {
+                return Err(format!("zstd_level must be 1..=22 (got {v})"));
+            }
+            prof.engines.zstd_level = v;
+        }
+        FieldId::ZstdThreads => {
+            if t.is_empty() {
+                prof.engines.zstd_threads = None;
+            } else {
+                let v: usize = t.parse().map_err(|_| {
+                    format!("zstd_threads must be a number ≥1 or empty for auto (got {t:?})")
+                })?;
+                if v < 1 {
+                    return Err(format!("zstd_threads must be ≥1 or empty for auto (got {v})"));
+                }
+                prof.engines.zstd_threads = Some(v);
+            }
+        }
+        FieldId::BorgRepo => {
+            let b = prof.methods.borg.as_mut().ok_or("no borg method configured")?;
+            if t.is_empty() {
+                return Err("borg repo must not be empty".into());
+            }
+            b.repo = PathBuf::from(t);
+        }
+        FieldId::BorgPassphraseFile => {
+            let b = prof.methods.borg.as_mut().ok_or("no borg method configured")?;
+            if t.is_empty() {
+                return Err("borg passphrase_file must not be empty".into());
+            }
+            b.passphrase_file = PathBuf::from(t);
+        }
+        FieldId::BorgCompression => {
+            let b = prof.methods.borg.as_mut().ok_or("no borg method configured")?;
+            if t.is_empty() {
+                return Err("borg compression must not be empty".into());
+            }
+            b.compression = t.to_string();
+        }
+        FieldId::BorgKeepDaily | FieldId::BorgKeepWeekly | FieldId::BorgKeepMonthly => {
+            let b = prof.methods.borg.as_mut().ok_or("no borg method configured")?;
+            let v: u32 = t
+                .parse()
+                .map_err(|_| format!("{} must be a number ≥0 (got {t:?})", field_label(id)))?;
+            match id {
+                FieldId::BorgKeepDaily => b.keep_daily = v,
+                FieldId::BorgKeepWeekly => b.keep_weekly = v,
+                _ => b.keep_monthly = v,
+            }
+        }
+        FieldId::RetentionKeep => {
+            if t.is_empty() {
+                prof.retention.keep = None;
+            } else {
+                let v: u32 = t.parse().map_err(|_| {
+                    format!("retention.keep must be a number ≥1 or empty to unset (got {t:?})")
+                })?;
+                if v < 1 {
+                    return Err(format!("retention.keep must be ≥1 or empty to unset (got {v})"));
+                }
+                prof.retention.keep = Some(v);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn field_label(id: FieldId) -> &'static str {
+    FIELDS.iter().find(|f| f.id == id).map(|f| f.label).unwrap_or("field")
+}
+
+/// Open the settings field editor (`e`). Refuses without a loaded profile.
+fn open_field_editor(st: &mut State) {
+    if st.profile.is_none() {
+        st.msg = "no profile loaded — nothing to edit (o seeds, n creates)".into();
+        return;
+    }
+    st.field_editor = Some(FieldEditor { sel: 0, scroll: 0, editing: None, chars: Vec::new(), cursor: 0 });
+}
+
+/// Enter in edit mode: validate + apply the typed value. On success: rebuild
+/// the plan (mount_point/backups_dir feed it), mark the field's node touched
+/// + dirty, close the input — the list stays open. On error: the message
+/// says why, the input stays open with the buffer intact.
+fn apply_field_edit(st: &mut State) {
+    // Owned snapshot first (the plan-borrow pattern): id, typed text, and
+    // the field's node/label — then the profile can be mutably borrowed.
+    let Some((id, raw, node, label)) = st.field_editor.as_ref().and_then(|fe| {
+        let id = fe.editing?;
+        let raw: String = fe.chars.iter().collect();
+        let f = FIELDS.iter().find(|f| f.id == id)?;
+        Some((id, raw, f.node, f.label))
+    }) else {
+        return;
+    };
+    let Some((pp, prof)) = st.profile.as_mut() else {
+        st.msg = "no profile loaded".into();
+        st.field_editor = None;
+        return;
+    };
+    if let Err(e) = field_apply(id, prof, &raw) {
+        st.msg = e;
+        return;
+    }
+    let rebuilt = plan::build_plan(pp, prof);
+    match rebuilt {
+        Ok(p) => {
+            st.plan = Some(p);
+            st.plan_err = None;
+        }
+        Err(e) => st.plan_err = Some(format!("{e:#}")),
+    }
+    st.profile_dirty = true;
+    st.touched.insert(node);
+    let shown = if raw.trim().is_empty() { "(unset)".to_string() } else { raw.trim().to_string() };
+    st.msg = format!("{label} = {shown} — [s] saves it, [r] reloads discards");
+    if let Some(fe) = st.field_editor.as_mut() {
+        fe.editing = None;
+        fe.chars.clear();
+        fe.cursor = 0;
+    }
+}
+
 /// Status-message tone (#7b): the message inherits the run outcome —
 /// red after a failed run, green after a clean one, plain bold otherwise
 /// (e.g. while running, or for profile-edit messages).
@@ -1002,6 +1315,9 @@ fn render(f: &mut Frame, st: &State) {
     if st.name_prompt.is_some() {
         render_name_prompt(f, st, chunks[1]);
     }
+    if st.field_editor.is_some() {
+        render_field_editor(f, st, chunks[1]);
+    }
 
     let profile_s = match &st.profile {
         Some((pp, p)) => format!("{} ({})", p.name, pp.display()),
@@ -1016,7 +1332,7 @@ fn render(f: &mut Frame, st: &State) {
     };
     let dirty = if st.profile_dirty { " · UNSAVED " } else { "" };
     let status = format!(
-        " keel {}  ·  profile: {profile_s}{run_s}{dirty}  ·  keys: 1-4 tabs · o seed · n new · d destination · p profiles · s save · i info · r reload · q quit ",
+        " keel {}  ·  profile: {profile_s}{run_s}{dirty}  ·  keys: 1-4 tabs · o seed · n new · d destination · p profiles · e settings · s save · i info · r reload · q quit ",
         env!("CARGO_PKG_VERSION")
     );
     let status_line = Paragraph::new(Line::from(vec![Span::styled(
@@ -1725,6 +2041,148 @@ fn render_name_prompt(f: &mut Frame, st: &State, area: ratatui::layout::Rect) {
     );
 }
 
+/// Settings field editor overlay (#18 Inc 4b): the field list grouped by
+/// section, or — in edit mode — the value input with a block cursor (same
+/// windowing idiom as the name prompt).
+fn render_field_editor(f: &mut Frame, st: &State, area: ratatui::layout::Rect) {
+    let Some(fe) = &st.field_editor else { return };
+    let Some((_, prof)) = &st.profile else { return };
+    let fields = visible_fields(prof);
+
+    // ---- edit mode: the value input -------------------------------------
+    if let Some(id) = fe.editing {
+        let def = FIELDS.iter().find(|f| f.id == id);
+        let w = area.width.saturating_sub(4).clamp(40, 84);
+        let h = 8u16;
+        let parea = ratatui::layout::Rect {
+            x: area.x + area.width.saturating_sub(w) / 2,
+            y: area.y + area.height.saturating_sub(h) / 2,
+            width: w,
+            height: h,
+        };
+        let mut lines: Vec<Line> = Vec::new();
+        let label = def.map(|d| d.label).unwrap_or("?");
+        // Surfacing required/optional up front is the beginner-friendly half
+        // of the editor: you can see before typing whether empty is allowed.
+        let req = def.map(|d| if d.optional { "optional" } else { "required" }).unwrap_or("");
+        lines.push(Line::styled(
+            format!(" {label} ({req})  —  Enter applies · Esc cancels "),
+            Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+        ));
+        lines.push(Line::from(Span::raw("")));
+        // Buffer with an inverted block at the cursor; long buffers window
+        // so the cursor stays visible (same idiom as the name prompt).
+        const MAXW: usize = 56;
+        let cut = fe.cursor.min(fe.chars.len());
+        let start = cut.saturating_sub(MAXW - 1);
+        let end = (start + MAXW).min(fe.chars.len());
+        let before: String = fe.chars[start..cut].iter().collect();
+        let block = fe.chars.get(cut).copied().unwrap_or(' ');
+        let after: String = fe.chars[cut..end].iter().skip(1).collect();
+        let mut spans: Vec<Span> = Vec::new();
+        spans.push(Span::styled(format!("  {before}"), Style::default().fg(Color::White)));
+        spans.push(Span::styled(
+            block.to_string(),
+            Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD),
+        ));
+        spans.push(Span::styled(after, Style::default().fg(Color::White)));
+        lines.push(Line::from(spans));
+        lines.push(Line::from(Span::raw("")));
+        let hint = def.map(|d| d.hint).unwrap_or("");
+        lines.push(Line::styled(format!("  {hint}"), Style::default().fg(Color::DarkGray)));
+        f.render_widget(
+            Paragraph::new(lines).block(
+                Block::default()
+                    .borders(ratatui::widgets::Borders::ALL)
+                    .title(" edit value ")
+                    .border_style(Style::default().fg(Color::Cyan)),
+            ),
+            parea,
+        );
+        return;
+    }
+
+    // ---- list mode: fields grouped by section ---------------------------
+    let mut rows: Vec<Line> = Vec::new();
+    let mut last_section = "";
+    for (fi, fd) in fields.iter().enumerate() {
+        if fd.section != last_section {
+            rows.push(Line::styled(
+                format!(" {}", fd.section),
+                Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+            ));
+            last_section = fd.section;
+        }
+        let sel = fi == fe.sel;
+        let val = field_value(fd.id, prof);
+        let unset = val.is_empty();
+        let val_shown = if unset { "(unset)".to_string() } else { val };
+        let mut spans: Vec<Span> = Vec::new();
+        spans.push(Span::styled(
+            if sel { "▸ " } else { "   " },
+            Style::default().fg(Color::Yellow),
+        ));
+        spans.push(Span::styled(
+            format!("{:<18}", fd.label),
+            Style::default()
+                .fg(if sel { Color::White } else { Color::Cyan })
+                .add_modifier(Modifier::BOLD),
+        ));
+        spans.push(Span::styled(
+            val_shown,
+            Style::default().fg(match sel {
+                true => Color::White,
+                false if unset => Color::DarkGray,
+                false => Color::Gray,
+            }),
+        ));
+        let mut line = Line::from(spans);
+        if sel {
+            line = line.style(Style::default().bg(Color::Blue));
+        }
+        rows.push(line);
+    }
+
+    let w = area.width.saturating_sub(4).clamp(40, 90);
+    let h = area.height.saturating_sub(4).clamp(6, rows.len() as u16 + 6);
+    let parea = ratatui::layout::Rect {
+        x: area.x + area.width.saturating_sub(w) / 2,
+        y: area.y + area.height.saturating_sub(h) / 2,
+        width: w,
+        height: h,
+    };
+    let mut lines: Vec<Line> = Vec::new();
+    lines.push(Line::styled(
+        " settings editor  —  ↑↓ move · Enter edit · Esc/q close ",
+        Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+    ));
+    lines.push(Line::from(Span::raw("")));
+    lines.extend(rows);
+    lines.push(Line::from(Span::raw("")));
+    lines.push(Line::styled(
+        " edits apply in memory — [s] saves, [r] reloads discards ",
+        Style::default().fg(Color::Cyan),
+    ));
+    // Keep the selection visible inside the inner box (same idiom as the picker).
+    let inner_h = (h as usize).saturating_sub(4);
+    let n = lines.len();
+    let offset = fe
+        .scroll
+        .min(n.saturating_sub(1))
+        .min(inner_h.saturating_sub(1));
+    f.render_widget(
+        Paragraph::new(lines)
+            .block(
+                Block::default()
+                    .borders(ratatui::widgets::Borders::ALL)
+                    .title(" settings editor ")
+                    .border_style(Style::default().fg(Color::Cyan)),
+            )
+            .scroll((offset as u16, 0)),
+        parea,
+    );
+}
+
 /// `kind:` name of a candidate (for the picker preview line).
 fn cand_kind(c: &DestinationCandidate) -> &'static str {
     match c {
@@ -1990,6 +2448,137 @@ fn run_loop(
             continue;
         }
 
+        // settings field editor (#18 Inc 4b) — swallows its own keys: list
+        // mode navigates, edit mode types. Before the quit handler so `q`
+        // closes the editor instead of quitting, and Esc steps back instead
+        // of quitting.
+        if st.field_editor.is_some() {
+            let editing = st.field_editor.as_ref().unwrap().editing.is_some();
+            if editing {
+                match ev.code {
+                    KeyCode::Enter | KeyCode::Char('\r') | KeyCode::Char('\n') => {
+                        apply_field_edit(&mut st);
+                    }
+                    KeyCode::Esc => {
+                        if let Some(fe) = st.field_editor.as_mut() {
+                            fe.editing = None;
+                            fe.chars.clear();
+                            fe.cursor = 0;
+                        }
+                        st.msg = "edit cancelled".into();
+                    }
+                    KeyCode::Backspace => {
+                        if let Some(fe) = st.field_editor.as_mut() {
+                            if fe.cursor > 0 {
+                                fe.chars.remove(fe.cursor - 1);
+                                fe.cursor -= 1;
+                            }
+                        }
+                    }
+                    KeyCode::Delete => {
+                        if let Some(fe) = st.field_editor.as_mut() {
+                            if fe.cursor < fe.chars.len() {
+                                fe.chars.remove(fe.cursor);
+                            }
+                        }
+                    }
+                    KeyCode::Left => {
+                        if let Some(fe) = st.field_editor.as_mut() {
+                            fe.cursor = fe.cursor.saturating_sub(1);
+                        }
+                    }
+                    KeyCode::Right => {
+                        if let Some(fe) = st.field_editor.as_mut() {
+                            if fe.cursor < fe.chars.len() {
+                                fe.cursor += 1;
+                            }
+                        }
+                    }
+                    KeyCode::Home => {
+                        if let Some(fe) = st.field_editor.as_mut() {
+                            fe.cursor = 0;
+                        }
+                    }
+                    KeyCode::End => {
+                        if let Some(fe) = st.field_editor.as_mut() {
+                            fe.cursor = fe.chars.len();
+                        }
+                    }
+                    // Generic character LAST: Enter/CR/LF above matched first,
+                    // so everything else types.
+                    KeyCode::Char(c) => {
+                        if let Some(fe) = st.field_editor.as_mut() {
+                            fe.chars.insert(fe.cursor.min(fe.chars.len()), c);
+                            fe.cursor += 1;
+                        }
+                    }
+                    _ => {}
+                }
+            } else {
+                match ev.code {
+                    KeyCode::Up => {
+                        if let Some(fe) = st.field_editor.as_mut() {
+                            if fe.sel > 0 {
+                                fe.sel -= 1;
+                            }
+                            if fe.sel < fe.scroll {
+                                fe.scroll = fe.sel;
+                            }
+                        }
+                    }
+                    KeyCode::Down => {
+                        // Clamp to the last visible field (the borg fields are
+                        // hidden without a borg method).
+                        let last = st
+                            .profile
+                            .as_ref()
+                            .map(|(_, p)| visible_fields(p).len())
+                            .unwrap_or(0);
+                        if let Some(fe) = st.field_editor.as_mut() {
+                            if last > 0 && fe.sel + 1 < last {
+                                fe.sel += 1;
+                            }
+                            if fe.sel >= fe.scroll + 10 {
+                                fe.scroll = fe.sel;
+                            }
+                        }
+                    }
+                    KeyCode::Enter | KeyCode::Char('\r') | KeyCode::Char('\n') => {
+                        // Start editing: prefill with the current value
+                        // (owned snapshot first — the plan-borrow pattern).
+                        let prefill: Option<(FieldId, String)> = st
+                            .profile
+                            .as_ref()
+                            .and_then(|(_, p)| {
+                                let fields = visible_fields(p);
+                                let sel = st.field_editor.as_ref().map(|fe| fe.sel).unwrap_or(0);
+                                let f = fields.get(sel.min(fields.len().saturating_sub(1)))?;
+                                Some((f.id, field_value(f.id, p)))
+                            });
+                        match prefill {
+                            Some((id, val)) => {
+                                if let Some(fe) = st.field_editor.as_mut() {
+                                    fe.editing = Some(id);
+                                    fe.chars = val.chars().collect();
+                                    fe.cursor = fe.chars.len();
+                                }
+                            }
+                            None => {
+                                st.msg = "no profile loaded — nothing to edit".into();
+                                st.field_editor = None;
+                            }
+                        }
+                    }
+                    KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('Q') => {
+                        st.field_editor = None;
+                        st.msg = "settings editor closed".into();
+                    }
+                    _ => {}
+                }
+            }
+            continue;
+        }
+
         // quit handling (double-press guard while running)
         if ev.code == KeyCode::Char('q') || ev.code == KeyCode::Esc {
             if st.running && !st.quit_confirm {
@@ -2101,6 +2690,12 @@ fn run_loop(
                         cursor: 0,
                         purpose: NamePurpose::NewProfile,
                     });
+                }
+            }
+            // Settings field editor (#18 Inc 4b): edit profile fields in place.
+            KeyCode::Char('e') | KeyCode::Char('E') => {
+                if !st.running && st.field_editor.is_none() {
+                    open_field_editor(&mut st);
                 }
             }
             // Source selection (#14) on the plan tab: space/x removes the
@@ -2998,6 +3593,168 @@ retention:
         assert!(!text.contains("/etc"), "the removed source must be gone, got:\n{text}");
         let re: profile::Profile = serde_yaml::from_str(&text).unwrap();
         assert_eq!(re.sources.len(), 1, "one source left on disk");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // ---- #18 Inc 4b: settings field editor -------------------------------
+
+    /// The editor applies + validates + saves a targeted edit: change
+    /// `zstd_level` to 9 through it, an out-of-range value is refused with
+    /// the input staying open, and `s` writes the touched `engines` node —
+    /// the comment above the node and the sibling `zstd_threads` survive.
+    #[test]
+    fn field_editor_applies_validates_and_saves_targeted() {
+        let dir = std::env::temp_dir().join(format!("keel-tui-fielddedit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pp = dir.join("profile.yaml");
+        let orig = r#"# keel profile — generated by `keel suggest` on TEST.
+
+name: TEST
+# engines note — sits ABOVE the node, must survive a targeted engines save
+engines:
+  zstd_level: 6
+  zstd_threads: 2
+destination:
+  mount_point: /mnt/backup
+sources:
+  - path: /
+    name: rootfs
+"#;
+        std::fs::write(&pp, orig).unwrap();
+
+        let mut st = State::new(Some(pp.display().to_string()));
+        assert!(st.profile.is_some(), "profile must load: {:?}", st.profile_err);
+        assert_eq!(st.profile.as_ref().unwrap().1.engines.zstd_level, 6);
+
+        // Open the editor and move the selection onto zstd_level.
+        open_field_editor(&mut st);
+        assert!(st.field_editor.is_some(), "editor must open with a profile loaded");
+        let fields = visible_fields(&st.profile.as_ref().unwrap().1);
+        let zidx = fields.iter().position(|f| f.id == FieldId::ZstdLevel).unwrap();
+        st.field_editor.as_mut().unwrap().sel = zidx;
+
+        // Enter on the field → edit mode; type "9" and apply.
+        st.field_editor.as_mut().unwrap().editing = Some(FieldId::ZstdLevel);
+        st.field_editor.as_mut().unwrap().chars = "9".chars().collect();
+        st.field_editor.as_mut().unwrap().cursor = 1;
+        apply_field_edit(&mut st);
+        assert_eq!(st.profile.as_ref().unwrap().1.engines.zstd_level, 9);
+        assert!(st.touched.contains("engines"), "an engines edit must mark engines");
+        assert!(st.profile_dirty, "an applied edit marks the profile dirty");
+        assert!(st.field_editor.as_ref().unwrap().editing.is_none(), "a successful apply closes the input");
+
+        // An invalid value is refused: the message explains the range, the
+        // value is unchanged and the input stays open.
+        st.field_editor.as_mut().unwrap().editing = Some(FieldId::ZstdLevel);
+        st.field_editor.as_mut().unwrap().chars = "0".chars().collect();
+        st.field_editor.as_mut().unwrap().cursor = 1;
+        apply_field_edit(&mut st);
+        assert!(st.msg.contains("1..=22"), "refusal must explain the range, got: {}", st.msg);
+        assert_eq!(st.profile.as_ref().unwrap().1.engines.zstd_level, 9, "a refused edit changes nothing");
+        assert!(st.field_editor.as_ref().unwrap().editing.is_some(), "a refused edit keeps the input open");
+
+        // Close the editor and save — targeted engines replacement.
+        st.field_editor = None;
+        save_profile(&mut st);
+        let text = std::fs::read_to_string(&pp).unwrap();
+        assert!(text.contains("zstd_level: 9"), "the new level is on disk, got:\n{text}");
+        assert!(text.contains("name: TEST"));
+        assert!(text.contains("# engines note"), "the comment above the node survives, got:\n{text}");
+        assert!(text.contains("generated by `keel suggest`"), "the suggest header survives, got:\n{text}");
+        assert!(!text.contains("saved from the TUI"), "no re-serialization header on a targeted save");
+        // zstd_threads (the sibling field inside the rewritten node) survives.
+        let re: profile::Profile = serde_yaml::from_str(&text).unwrap();
+        assert_eq!(re.engines.zstd_level, 9);
+        assert_eq!(re.engines.zstd_threads, Some(2), "the sibling field survives the node rewrite");
+        assert_eq!(re.name, "TEST");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The borg fields exist only when a borg method is configured — the
+    /// editor edits settings, it doesn't add methods (#18 Inc 4b).
+    #[test]
+    fn field_editor_borg_fields_appear_only_with_borg_method() {
+        let no_borg: profile::Profile = serde_yaml::from_str(
+            "name: T\ndestination:\n  mount_point: /mnt/backup\n",
+        )
+        .unwrap();
+        let with_borg: profile::Profile = serde_yaml::from_str(
+            "name: T\ndestination:\n  mount_point: /mnt/backup\nmethods:\n  borg:\n    repo: /mnt/backup/borg\n    passphrase_file: /home/kyo/bp.txt\n",
+        )
+        .unwrap();
+
+        // No borg method → the six borg fields are hidden (9 of 15 left).
+        let f1 = visible_fields(&no_borg);
+        assert!(!f1.iter().any(|f| f.section == "methods.borg"), "no borg fields without a borg method");
+        assert_eq!(f1.len(), 9, "15 fields minus the 6 borg ones");
+
+        // With one → all fifteen are visible, including the six borg fields.
+        let f2 = visible_fields(&with_borg);
+        assert_eq!(f2.len(), 15);
+        for id in [
+            FieldId::BorgRepo,
+            FieldId::BorgPassphraseFile,
+            FieldId::BorgCompression,
+            FieldId::BorgKeepDaily,
+            FieldId::BorgKeepWeekly,
+            FieldId::BorgKeepMonthly,
+        ] {
+            assert!(f2.iter().any(|f| f.id == id), "borg field {id:?} must be visible with a borg method");
+        }
+    }
+
+    /// Clearing an optional field (description) and saving REMOVES the node
+    /// from the file — the `skip_serializing_if`-omitted value must not leave
+    /// a stale line behind (#18 Inc 4b, the `remove_top_level_node` path).
+    #[test]
+    fn field_editor_cleared_description_removes_node_on_save() {
+        let dir = std::env::temp_dir().join(format!("keel-tui-fieldclear-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pp = dir.join("profile.yaml");
+        let orig = r#"# keel profile — generated by `keel suggest` on TEST.
+
+name: TEST
+description: gone soon
+destination:
+  mount_point: /mnt/backup
+sources:
+  - path: /
+    name: rootfs
+"#;
+        std::fs::write(&pp, orig).unwrap();
+
+        let mut st = State::new(Some(pp.display().to_string()));
+        assert!(st.profile.is_some(), "profile must load: {:?}", st.profile_err);
+        assert_eq!(st.profile.as_ref().unwrap().1.description.as_deref(), Some("gone soon"));
+
+        // Open the editor, select description, clear it, apply (empty = unset).
+        open_field_editor(&mut st);
+        let fields = visible_fields(&st.profile.as_ref().unwrap().1);
+        let didx = fields.iter().position(|f| f.id == FieldId::Description).unwrap();
+        st.field_editor.as_mut().unwrap().sel = didx;
+        st.field_editor.as_mut().unwrap().editing = Some(FieldId::Description);
+        st.field_editor.as_mut().unwrap().chars = Vec::new();
+        st.field_editor.as_mut().unwrap().cursor = 0;
+        apply_field_edit(&mut st);
+        assert!(st.profile.as_ref().unwrap().1.description.is_none(), "an empty input unsets the field");
+        assert!(st.touched.contains("description"), "clearing marks the description node");
+
+        st.field_editor = None;
+        save_profile(&mut st);
+        let text = std::fs::read_to_string(&pp).unwrap();
+        assert!(!text.contains("gone soon"), "the cleared value is gone, got:\n{text}");
+        assert!(!text.contains("description"), "the whole node is removed, got:\n{text}");
+        // Everything around it survives byte-for-byte.
+        assert!(text.contains("name: TEST"));
+        assert!(text.contains("# keel profile"), "the suggest header survives, got:\n{text}");
+        assert!(text.contains("mount_point: /mnt/backup"));
+        let re: profile::Profile = serde_yaml::from_str(&text).unwrap();
+        assert!(re.description.is_none(), "the re-parsed profile has no description");
+        assert_eq!(re.name, "TEST");
 
         std::fs::remove_dir_all(&dir).ok();
     }

@@ -960,6 +960,46 @@ pub fn replace_top_level_node(text: &str, key: &str, value: &impl Serialize) -> 
     Some(result.join("\n"))
 }
 
+/// Remove the top-level `key:` node (key line + indented block) from a YAML
+/// document, leaving every other byte — comments, key order, blank lines —
+/// exactly as written.
+///
+/// The "unset" half of the TUI's targeted edits (#18 Inc 4b): when the
+/// in-memory profile omits a node the file still has (a cleared `Option`, an
+/// emptied `sources` list — both `skip_serializing_if`), saving has to drop
+/// the node, not leave the stale value behind. Same block scan as
+/// [`replace_top_level_node`]; trailing blank lines stay as section spacing.
+///
+/// Returns `None` when `key:` is not found at top level.
+pub fn remove_top_level_node(text: &str, key: &str) -> Option<String> {
+    let prefix = format!("{key}:");
+    let lines: Vec<&str> = text.split('\n').collect();
+    let i = lines.iter().position(|l| {
+        let t = l.trim_end();
+        t == prefix.as_str()
+            || t
+                .strip_prefix(prefix.as_str())
+                .map_or(false, |rest| rest.starts_with(' ') || rest.starts_with('\t'))
+    })?;
+    let mut j = i + 1;
+    while j < lines.len() {
+        let l = lines[j];
+        if l.trim().is_empty() || l.starts_with([' ', '\t']) {
+            j += 1;
+        } else {
+            break;
+        }
+    }
+    // Same back-up as replace: blank lines at the block end are spacing
+    // between nodes and stay in `lines[j..]`.
+    while j > i + 1 && lines[j - 1].trim().is_empty() {
+        j -= 1;
+    }
+    let mut result: Vec<&str> = lines[..i].to_vec();
+    result.extend_from_slice(&lines[j..]);
+    Some(result.join("\n"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1045,6 +1085,31 @@ retention:
         // Indented look-alikes deeper in the doc are not top-level keys.
         let orig = "name: x\nsources:\n  - path: /\n    destination: wrong\n";
         assert!(replace_top_level_node(orig, "destination", &dest).is_none());
+    }
+
+    /// A cleared Option / emptied list means the node must go
+    /// (#18 Inc 4b): remove_top_level_node drops the key line + indented
+    /// block, keeps everything else byte-for-byte (section spacing
+    /// included), and the result still parses.
+    #[test]
+    fn remove_top_level_node_drops_only_the_block() {
+        let text = "name: TEST\ndescription: hello\n\n# section note\ndestination:\n  mount_point: /mnt/backup\n";
+        let out = remove_top_level_node(text, "description").unwrap();
+        assert_eq!(
+            out,
+            "name: TEST\n\n# section note\ndestination:\n  mount_point: /mnt/backup\n",
+            "only the node (and its own indented lines) may go"
+        );
+        // Missing key → None; same-prefix-different-key must not match.
+        assert!(remove_top_level_node(text, "retention").is_none());
+        assert!(remove_top_level_node("destination_extra: 1\n", "destination").is_none());
+        // Node at EOF, no trailing newline → everything before survives.
+        assert_eq!(remove_top_level_node("name: x\nonly:\n  a: 1\n", "only").unwrap(), "name: x\n");
+        // Last node → empty doc.
+        assert_eq!(remove_top_level_node("only:\n  a: 1\n", "only").unwrap(), "");
+        // Indented look-alikes deeper in the doc are not top-level keys.
+        let orig = "name: x\nsources:\n  - path: /\n    description: wrong\n";
+        assert!(remove_top_level_node(orig, "description").is_none());
     }
 
     #[test]
