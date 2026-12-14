@@ -46,6 +46,15 @@ struct Pick {
     scroll: usize,
 }
 
+/// Profile switcher overlay (#18): the profiles available to switch between,
+/// plus the cursor/scroll. Opened with `p`; Enter loads the selected profile.
+#[derive(Debug, Clone)]
+struct Switch {
+    entries: Vec<profile::ProfileEntry>,
+    sel: usize,
+    scroll: usize,
+}
+
 #[derive(Debug, Clone)]
 struct State {
     tab: usize,
@@ -87,6 +96,8 @@ struct State {
     msg: String,
     // destination picker (#5b) + unsaved-profile flag
     picker: Option<Pick>,
+    // profile switcher overlay (#18)
+    switcher: Option<Switch>,
     profile_dirty: bool,
     // Source selection (#14): set when a source was removed, so `s` rewrites
     // the `sources:` node. Left false when sources are untouched, so a save
@@ -139,6 +150,7 @@ impl State {
             log_scroll: 0,
             msg: String::new(),
             picker: None,
+            switcher: None,
             profile_dirty: false,
             sources_touched: false,
             seeded: None,
@@ -685,6 +697,66 @@ fn open_picker(st: &mut State) {
     st.picker = Some(Pick { devices: devs, sel: 0, scroll: 0 });
 }
 
+/// Open the profile switcher (#18): list the available profiles (default +
+/// named) with the cursor on the currently loaded one. The loaded profile is
+/// always included, even when it lives outside the standard config dirs (the
+/// TUI launched with `--profile /path/to.yaml`).
+fn open_switcher(st: &mut State) {
+    let mut entries = profile::list_available();
+    if let Some((pp, _)) = &st.profile {
+        if !entries.iter().any(|e| &e.path == pp) {
+            let name = pp
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| pp.display().to_string());
+            entries.insert(
+                0,
+                profile::ProfileEntry {
+                    name,
+                    path: pp.clone(),
+                    is_default: false,
+                },
+            );
+        }
+    }
+    if entries.is_empty() {
+        st.msg = "no profiles to switch to — seed one with `o` first".into();
+        return;
+    }
+    let sel = st
+        .profile
+        .as_ref()
+        .and_then(|(pp, _)| entries.iter().position(|e| &e.path == pp))
+        .unwrap_or(0);
+    st.switcher = Some(Switch {
+        entries,
+        sel,
+        scroll: 0,
+    });
+}
+
+/// Load the profile the switcher points at (#18). Refuses while the current
+/// profile has unsaved changes — those edits belong to the profile you're
+/// leaving, so save (`s`) or discard (`r`) first (same philosophy as the
+/// elevate/quit guards). Switching is just "set active_ref + reload": the
+/// reloaded profile becomes the save target, and the elevated run passes this
+/// profile to the sudo'd child.
+fn switch_to_profile(st: &mut State) {
+    let Some(sw) = st.switcher.as_ref() else { return };
+    if st.profile_dirty {
+        st.msg = "save (s) or discard (r) before switching — unsaved changes belong to the current profile".into();
+        return;
+    }
+    let entry = &sw.entries[sw.sel.min(sw.entries.len().saturating_sub(1))];
+    let new_ref = entry.path.to_string_lossy().into_owned();
+    let name = entry.name.clone();
+    let path = entry.path.clone();
+    st.switcher = None;
+    st.active_ref = Some(new_ref);
+    st.reload();
+    st.msg = format!("switched to profile `{name}` → {}", path.display());
+}
+
 /// Status-message tone (#7b): the message inherits the run outcome —
 /// red after a failed run, green after a clean one, plain bold otherwise
 /// (e.g. while running, or for profile-edit messages).
@@ -758,6 +830,10 @@ fn render(f: &mut Frame, st: &State) {
         render_picker(f, st, chunks[1]);
     }
 
+    if st.switcher.is_some() {
+        render_switcher(f, st, chunks[1]);
+    }
+
     let profile_s = match &st.profile {
         Some((pp, p)) => format!("{} ({})", p.name, pp.display()),
         None => "— no profile —".to_string(),
@@ -771,7 +847,7 @@ fn render(f: &mut Frame, st: &State) {
     };
     let dirty = if st.profile_dirty { " · UNSAVED " } else { "" };
     let status = format!(
-        " keel {}  ·  profile: {profile_s}{run_s}{dirty}  ·  keys: 1-4 tabs · o seed · d destination · s save · i info · r reload · q quit ",
+        " keel {}  ·  profile: {profile_s}{run_s}{dirty}  ·  keys: 1-4 tabs · o seed · d destination · p profiles · s save · i info · r reload · q quit ",
         env!("CARGO_PKG_VERSION")
     );
     let status_line = Paragraph::new(Line::from(vec![Span::styled(
@@ -1335,6 +1411,80 @@ fn render_picker(f: &mut Frame, st: &State, area: ratatui::layout::Rect) {
     );
 }
 
+/// Profile switcher overlay (#18): the available profiles, the active one
+/// marked, Enter loads the selection.
+fn render_switcher(f: &mut Frame, st: &State, area: ratatui::layout::Rect) {
+    let Some(sw) = &st.switcher else { return };
+    let w = area.width.saturating_sub(4).clamp(40, 84);
+    let h = area.height.saturating_sub(4).clamp(6, (sw.entries.len() as u16) + 6);
+    let parea = ratatui::layout::Rect {
+        x: area.x + area.width.saturating_sub(w) / 2,
+        y: area.y + area.height.saturating_sub(h) / 2,
+        width: w,
+        height: h,
+    };
+
+    let active_path = st.profile.as_ref().map(|(pp, _)| pp.clone());
+    let mut lines: Vec<Line> = Vec::new();
+    lines.push(Line::styled(
+        " switch profile  —  ↑↓ move · Enter switches · Esc/q cancel ",
+        Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+    ));
+    lines.push(Line::from(Span::raw("")));
+    for (row, e) in sw.entries.iter().enumerate() {
+        let sel = row == sw.sel;
+        let is_active = active_path.as_ref() == Some(&e.path);
+        let mut spans: Vec<Span> = Vec::new();
+        spans.push(Span::styled(
+            if sel { "▸ " } else { "   " },
+            Style::default().fg(Color::Yellow),
+        ));
+        spans.push(Span::styled(
+            format!("{:<16}", e.name),
+            Style::default()
+                .fg(if sel { Color::White } else { Color::Cyan })
+                .add_modifier(Modifier::BOLD),
+        ));
+        if is_active {
+            spans.push(Span::styled("(active) ", Style::default().fg(Color::Green)));
+        } else if e.is_default {
+            spans.push(Span::styled("(default) ", Style::default().fg(Color::DarkGray)));
+        }
+        spans.push(Span::styled(
+            format!("{}", e.path.display()),
+            Style::default().fg(if sel { Color::White } else { Color::DarkGray }),
+        ));
+        let mut line = Line::from(spans);
+        if sel {
+            line = line.style(Style::default().bg(Color::Blue));
+        }
+        lines.push(line);
+    }
+    lines.push(Line::from(Span::raw("")));
+    lines.push(Line::styled(
+        " Enter loads the selected profile (save/discard unsaved changes first)",
+        Style::default().fg(Color::Cyan),
+    ));
+
+    let inner_h = (h as usize).saturating_sub(4);
+    let n = lines.len();
+    let offset = sw
+        .scroll
+        .min(n.saturating_sub(1))
+        .min(inner_h.saturating_sub(1));
+    f.render_widget(
+        Paragraph::new(lines)
+            .block(
+                Block::default()
+                    .borders(ratatui::widgets::Borders::ALL)
+                    .title(" profile switcher ")
+                    .border_style(Style::default().fg(Color::Yellow)),
+            )
+            .scroll((offset as u16, 0)),
+        parea,
+    );
+}
+
 /// `kind:` name of a candidate (for the picker preview line).
 fn cand_kind(c: &DestinationCandidate) -> &'static str {
     match c {
@@ -1474,6 +1624,46 @@ fn run_loop(
             continue;
         }
 
+        // profile switcher layer (#18) — same swallow-first pattern.
+        if st.switcher.is_some() {
+            match ev.code {
+                KeyCode::Up => {
+                    if let Some(sw) = st.switcher.as_mut() {
+                        if sw.sel > 0 {
+                            sw.sel -= 1;
+                        }
+                        if sw.sel < sw.scroll {
+                            sw.scroll = sw.sel;
+                        }
+                    }
+                }
+                KeyCode::Down => {
+                    if let Some(sw) = st.switcher.as_mut() {
+                        if let Some(last) = sw.entries.len().checked_sub(1) {
+                            if sw.sel < last {
+                                sw.sel += 1;
+                            }
+                        }
+                        if sw.sel >= sw.scroll + 10 {
+                            sw.scroll = sw.sel;
+                        }
+                    }
+                }
+                // Some terminals/SSH stacks report Enter as CR/LF — accept all.
+                KeyCode::Enter | KeyCode::Char('\r') | KeyCode::Char('\n') => {
+                    switch_to_profile(&mut st);
+                }
+                KeyCode::Char('q') | KeyCode::Char('Q') | KeyCode::Esc => {
+                    st.switcher = None;
+                    st.msg = "profile switcher closed".into();
+                }
+                _ => {
+                    st.msg = "switcher open — ↑↓ move · Enter switches · Esc/q close".into();
+                }
+            }
+            continue;
+        }
+
         // quit handling (double-press guard while running)
         if ev.code == KeyCode::Char('q') || ev.code == KeyCode::Esc {
             if st.running && !st.quit_confirm {
@@ -1568,6 +1758,12 @@ fn run_loop(
             KeyCode::Char('o') | KeyCode::Char('O') => {
                 if !st.running {
                     seed_suggested(&mut st);
+                }
+            }
+            // Profile switcher (#18): list + load another profile.
+            KeyCode::Char('p') | KeyCode::Char('P') => {
+                if !st.running {
+                    open_switcher(&mut st);
                 }
             }
             // Source selection (#14) on the plan tab: space/x removes the
@@ -2189,6 +2385,60 @@ sources:
             serde_yaml::from_str(&std::fs::read_to_string(&pp).unwrap()).unwrap();
         assert_eq!(on_disk.sources.len(), 1, "save must persist the reduced list");
         assert!(!st.profile_dirty, "save clears dirty");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Profile switcher (#18): enumerate the profiles under a config dir, and
+    /// switching loads a different file — the loaded profile, `active_ref`
+    /// and the save target all follow the switch. Uses `list_available_in`
+    /// (an explicit dir) so it never depends on the real `$HOME`.
+    #[test]
+    fn switcher_lists_profiles_and_switches_active_one() {
+        let dir = std::env::temp_dir().join(format!("keel-tui-switch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let keel_dir = dir.join(".config").join("keel");
+        std::fs::create_dir_all(keel_dir.join("profiles")).unwrap();
+
+        let prof_yaml = |name: &str| {
+            format!(
+                "name: {name}\ndestination:\n  candidates:\n    - kind: uuid\n      uuid: UUID-{name}\n  mount_point: /mnt/backup\nsources:\n  - path: /\n    name: rootfs\n"
+            )
+        };
+        std::fs::write(keel_dir.join("profile.yaml"), prof_yaml("default")).unwrap();
+        std::fs::write(keel_dir.join("profiles/alpha.yaml"), prof_yaml("alpha")).unwrap();
+        std::fs::write(keel_dir.join("profiles/beta.yaml"), prof_yaml("beta")).unwrap();
+
+        // 1) Enumeration: default first, then named profiles sorted by name.
+        let entries = profile::list_available_in(&keel_dir);
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["default", "alpha", "beta"]);
+        assert!(entries[0].is_default);
+        assert!(!entries[1].is_default && !entries[2].is_default);
+
+        // 2) Load alpha, then switch to beta.
+        let alpha = keel_dir.join("profiles/alpha.yaml");
+        let beta = keel_dir.join("profiles/beta.yaml");
+        let mut st = State::new(Some(alpha.display().to_string()));
+        assert!(st.profile.is_some(), "alpha must load: {:?}", st.profile_err);
+        assert_eq!(st.profile.as_ref().unwrap().0, alpha);
+
+        st.switcher = Some(Switch {
+            entries: profile::list_available_in(&keel_dir),
+            sel: 2, // beta
+            scroll: 0,
+        });
+        switch_to_profile(&mut st);
+
+        assert!(st.switcher.is_none(), "switch closes the switcher");
+        assert_eq!(st.profile.as_ref().unwrap().0, beta, "switch must load beta's file");
+        assert_eq!(
+            st.active_ref,
+            Some(beta.to_string_lossy().into_owned()),
+            "active_ref must follow the switch"
+        );
+        assert!(!st.profile_dirty, "a clean switch leaves nothing dirty");
+        assert!(st.plan.is_some(), "plan must rebuild for beta: {:?}", st.plan_err);
 
         std::fs::remove_dir_all(&dir).ok();
     }

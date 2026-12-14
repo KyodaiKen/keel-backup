@@ -730,6 +730,71 @@ pub fn has_any() -> bool {
     false
 }
 
+/// One profile the TUI profile switcher (#18) can switch between. `name` is
+/// the display label and the `--profile` argument that selects it (the file
+/// stem for named profiles, `default` for `profile.yaml`). `is_default` marks
+/// the `profile.yaml` the bare `keel` loads when given no `--profile`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProfileEntry {
+    pub name: String,
+    pub path: PathBuf,
+    pub is_default: bool,
+}
+
+/// Enumerate the profiles under one `.config/keel` directory: the default
+/// `profile.yaml` (when present) first, then every named `profiles/*.{yaml,yml}`
+/// sorted by name. The seam the switcher tests use — [`list_available`] is the
+/// HOME-driven wrapper.
+pub fn list_available_in(keel_dir: &Path) -> Vec<ProfileEntry> {
+    let mut out: Vec<ProfileEntry> = Vec::new();
+    let dflt = keel_dir.join("profile.yaml");
+    if dflt.is_file() {
+        out.push(ProfileEntry {
+            name: "default".into(),
+            path: dflt,
+            is_default: true,
+        });
+    }
+    let dir = keel_dir.join("profiles");
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        let mut named: Vec<ProfileEntry> = entries
+            .flatten()
+            .filter_map(|e| {
+                let p = e.path();
+                let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
+                if (ext == "yaml" || ext == "yml") && p.is_file() {
+                    let name = p.file_stem()?.to_string_lossy().into_owned();
+                    Some(ProfileEntry {
+                        name,
+                        path: p,
+                        is_default: false,
+                    })
+                } else {
+                    None
+                }
+            })
+            .collect();
+        named.sort_by(|a, b| a.name.cmp(&b.name));
+        out.extend(named);
+    }
+    out
+}
+
+/// Every profile available to switch between for this user: the default
+/// `profile.yaml` plus the named `profiles/*.yaml`, across [`profile_homes`]
+/// (deduplicated by path). Used by the TUI profile switcher (#18).
+pub fn list_available() -> Vec<ProfileEntry> {
+    let mut out: Vec<ProfileEntry> = Vec::new();
+    for home in profile_homes() {
+        for e in list_available_in(&home.join(".config/keel")) {
+            if !out.iter().any(|x| x.path == e.path) {
+                out.push(e);
+            }
+        }
+    }
+    out
+}
+
 /// The default profile path for this user: `$HOME/.config/keel/profile.yaml`
 /// (first home from [`profile_homes`]). Where a seeded onboarding profile
 /// (keel #14) saves when no profile file existed yet — and where
