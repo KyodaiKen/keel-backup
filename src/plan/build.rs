@@ -1,0 +1,487 @@
+//! Plan building: parse `methods:` lists, validate destination and
+//! binaries, assemble the Plan. No side effects (reads profile + /proc only).
+
+use std::path::Path;
+
+use anyhow::{bail, Result};
+
+use crate::detect::{hostname, which};
+use crate::engine;
+use crate::profile::{Destination, DestinationCandidate, Profile, SourceSpec};
+
+use super::types::{Method, MethodKind, Plan, PlanItem};
+
+/// Build the plan. No side effects (reads profile + /proc only).
+/// Parse a source's `methods:` name list into method kinds.
+/// Valid names are the four packagers — every source kind (trees included)
+/// can use any of them: the capture runs once, each method packages it.
+fn parse_methods(i: usize, methods: Option<&Vec<String>>, default: &[MethodKind]) -> Result<Vec<MethodKind>> {
+    match methods {
+        None => Ok(default.to_vec()),
+        Some(names) => {
+            if names.is_empty() {
+                bail!("sources[{}]: `methods: []` would back this up with nothing", i);
+            }
+            names
+                .iter()
+                .map(|n| match n.trim() {
+                    "btrfs" | "btrfs-send" => Ok(MethodKind::Btrfs),
+                    "borg" => Ok(MethodKind::Borg),
+                    "tar" | "tar-zstd" => Ok(MethodKind::Tar),
+                    "squashfs" | "squash" => Ok(MethodKind::Squashfs),
+                    "plain" => Ok(MethodKind::Plain),
+                    other => bail!(
+                        "sources[{}]: unknown method {other:?} (valid: btrfs, borg, tar, squashfs, plain)",
+                        i
+                    ),
+                })
+                .collect()
+        }
+    }
+}
+
+/// Display-only plan entry for an INACTIVE source (`active: false`): no
+/// validation (the source may be broken while inactive — that is allowed),
+/// no methods. The TUI plan tab shows it as an unchecked checkbox row; the
+/// run never sees it (`items` carries only active sources).
+fn inactive_item(i: usize, spec: &SourceSpec, category: String) -> PlanItem {
+    let source = match spec {
+        SourceSpec::Tree { path, .. } => path.display().to_string(),
+        SourceSpec::PgDump { database, .. } => format!("pg_dump database {database}"),
+        SourceSpec::PodmanSave { images, .. } => {
+            if images.is_empty() {
+                "podman commit".to_string()
+            } else {
+                format!("podman: {}", images.join(", "))
+            }
+        }
+        SourceSpec::SystemdState { .. } => "systemd unit files (list-unit-files)".into(),
+        SourceSpec::Gpt { device, .. } => match device {
+            Some(d) => format!("GPT layout of {}", d.display()),
+            None => "GPT layout (auto disk)".into(),
+        },
+        SourceSpec::Efi { .. } => "UEFI NVRAM boot variables (efibootmgr -v)".into(),
+        SourceSpec::Creds { .. } => "credentials snapshot".into(),
+    };
+    let name = match spec.name() {
+        Some(n) => n,
+        None => match spec {
+            SourceSpec::Tree { path, .. } => engine::name_for(path),
+            SourceSpec::PgDump { database, .. } => format!("pg-{database}"),
+            SourceSpec::Gpt { .. } => "gpt".into(),
+            SourceSpec::Efi { .. } => "efi-nvram".into(),
+            SourceSpec::Creds { .. } => "creds".into(),
+            SourceSpec::SystemdState { .. } => "systemd-state".into(),
+            SourceSpec::PodmanSave { .. } => "podman".into(),
+        },
+    };
+    PlanItem {
+        idx: i,
+        name,
+        source,
+        tree: None,
+        excludes: Vec::new(),
+        spec: spec.clone(),
+        category,
+        methods: Vec::new(),
+    }
+}
+
+/// Artifact path (relative to the day dir) for one packaging method. Identical
+/// scheme for tree and non-tree sources so the day dir stays predictable.
+fn method_artifact(kind: MethodKind, category: &str, name: &str) -> String {
+    match kind {
+        MethodKind::Btrfs => format!("{category}/{name}.zst"),
+        MethodKind::Borg => crate::borg::archive_name(name),
+        MethodKind::Tar => format!("{category}/{name}.tar.zst"),
+        MethodKind::Squashfs => format!("{category}/{name}.squashfs"),
+        // No artifact — the capture dir is the backup.
+        MethodKind::Plain => String::new(),
+    }
+}
+
+/// Binary/config preconditions for the resolved methods (tar needs tar+zstd,
+/// squashfs needs mksquashfs, borg needs the config block + binary).
+fn check_method_bins(i: usize, kind_list: &[MethodKind], borg_cfg: Option<&crate::profile::BorgMethod>) -> Result<()> {
+    if kind_list.contains(&MethodKind::Tar) {
+        if which("tar").is_none() {
+            bail!("sources[{}]: method `tar` but no `tar` binary on PATH", i);
+        }
+        if which("zstd").is_none() {
+            bail!("sources[{}]: method `tar` but no `zstd` binary on PATH", i);
+        }
+    }
+    if kind_list.contains(&MethodKind::Squashfs) {
+        if which("mksquashfs").is_none() {
+            bail!(
+                "sources[{}]: method `squashfs` but no `mksquashfs` binary on PATH (squashfs-tools)",
+                i
+            );
+        }
+    }
+    if kind_list.contains(&MethodKind::Borg) {
+        let bc = match borg_cfg {
+            Some(bc) => bc,
+            None => bail!(
+                "sources[{}]: method `borg` but the profile has no `methods.borg` block \n(repo + passphrase_file are required)",
+                i
+            ),
+        };
+        if which("borg").is_none() {
+            bail!("sources[{}]: method `borg` but no `borg` binary on PATH", i);
+        }
+        let _ = bc; // settings validated at run time
+    }
+    Ok(())
+}
+
+pub fn build_plan(profile_path: &Path, profile: &Profile) -> Result<Plan> {
+    if profile.sources.is_empty() {
+        bail!(
+            "profile '{}' lists no sources — nothing to back up (add entries under `sources:`)",
+            profile.name
+        );
+    }
+    let host = hostname();
+    let date = engine::date_local();
+    let backups_dir = if profile.destination.backups_dir.is_empty() {
+        "backups"
+    } else {
+        &profile.destination.backups_dir
+    };
+    let day_dir = profile
+        .destination
+        .mount_point
+        .join(backups_dir)
+        .join(&date)
+        .join(&host);
+
+    let borg_cfg = profile.methods.borg.as_ref();
+
+    let mut items = Vec::new();
+    let mut skipped = Vec::new();
+    for (i, spec) in profile.sources.iter().enumerate() {
+        let category = if spec.category().is_empty() {
+            "extra".into()
+        } else {
+            spec.category()
+        };
+        // Inactive source (Kyo, 2026-12-14): display-only for the TUI's
+        // checkbox — not validated, not planned, never run.
+        if !spec.active() {
+            skipped.push(inactive_item(i, spec, category));
+            continue;
+        }
+        match spec {
+            SourceSpec::Tree { path, methods, excludes, name, .. } => {
+                if !path.is_absolute() {
+                    bail!("sources[{}].path must be absolute (got {})", i, path.display());
+                }
+                if !path.exists() {
+                    bail!("sources[{}].path does not exist: {}", i, path.display());
+                }
+                let fs = crate::detect::fs_type(path).unwrap_or_default();
+
+                // Resolve this source's methods: any subset of the four
+                // packagers. Defaults: subvolumes get the fast stream, other
+                // trees a whole-tree archive.
+                let kind_list = parse_methods(i, methods.as_ref(), if fs == "btrfs" {
+                    &[MethodKind::Btrfs]
+                } else {
+                    &[MethodKind::Tar]
+                })?;
+
+                if kind_list.contains(&MethodKind::Plain) {
+                    bail!(
+                        "sources[{}]: method `plain` only makes sense for kind sources (gpt/efi/creds/…) \n\na tree's backup must be packaged: methods: [btrfs], [tar], [squashfs] and/or [borg]",
+                        i
+                    );
+                }
+
+                if kind_list.contains(&MethodKind::Btrfs) && fs != "btrfs" {
+                    bail!(
+                        "sources[{}]: {} is on '{fs}' — method `btrfs` needs a btrfs subvolume \n\nfor non-btrfs trees use methods: [tar], [borg] and/or [squashfs]",
+                        i, path.display()
+                    );
+                }
+                check_method_bins(i, &kind_list, borg_cfg)?;
+
+                let name = name.clone().unwrap_or_else(|| engine::name_for(path));
+                let methods_art: Vec<Method> = kind_list
+                    .iter()
+                    .map(|k| Method {
+                        kind: *k,
+                        artifact: method_artifact(*k, &category, &name),
+                    })
+                    .collect();
+
+                items.push(PlanItem {
+                    idx: i,
+                    name,
+                    source: path.display().to_string(),
+                    tree: Some(path.clone()),
+                    excludes: excludes.clone(),
+                    spec: spec.clone(),
+                    category,
+                    methods: methods_art,
+                });
+            }
+            SourceSpec::PgDump { database, host, methods, .. } => {
+                if database.trim().is_empty() {
+                    bail!("sources[{}]: pg_dump source needs a non-empty `database`", i);
+                }
+                if which("pg_dump").is_none() {
+                    bail!(
+                        "sources[{}]: pg_dump source but no `pg_dump` binary on PATH (postgresql client tools)",
+                        i
+                    );
+                }
+                let name = spec.name().unwrap_or_else(|| format!("pg-{database}"));
+                items.push(PlanItem {
+                    idx: i,
+                    name: name.clone(),
+                    source: format!(
+                        "pg_dump database {}{}",
+                        database,
+                        host.as_ref().map(|h| format!(" (host {h})")).unwrap_or_default()
+                    ),
+                    tree: None,
+                    excludes: Vec::new(),
+                    spec: spec.clone(),
+                    category: category.clone(),
+                    methods: {
+                        let kl = parse_methods(i, methods.as_ref(), &[MethodKind::Tar])?;
+                        check_method_bins(i, &kl, borg_cfg)?;
+                        kl.into_iter()
+                            .map(|k| Method {
+                                kind: k,
+                                artifact: method_artifact(k, &category, &name),
+                            })
+                            .collect()
+                    },
+                });
+            }
+            SourceSpec::PodmanSave { images, commit, methods, .. } => {
+                if images.is_empty() && commit.is_none() {
+                    bail!(
+                        "sources[{}]: podman_save source needs at least one `images:` entry or a `commit:`",
+                        i
+                    );
+                }
+                if which("podman").is_none() {
+                    bail!("sources[{}]: podman_save source but no `podman` binary on PATH", i);
+                }
+                let name = spec.name().unwrap_or_else(|| "podman".into());
+                items.push(PlanItem {
+                    idx: i,
+                    name: name.clone(),
+                    source: format!(
+                        "podman: {}{}",
+                        images.join(", "),
+                        commit
+                            .as_ref()
+                            .map(|c| format!(" (+ commit {} → {})", c.container, c.tag))
+                            .unwrap_or_default()
+                    ),
+                    tree: None,
+                    excludes: Vec::new(),
+                    spec: spec.clone(),
+                    category: category.clone(),
+                    methods: {
+                        let kl = parse_methods(i, methods.as_ref(), &[MethodKind::Tar])?;
+                        check_method_bins(i, &kl, borg_cfg)?;
+                        kl.into_iter()
+                            .map(|k| Method {
+                                kind: k,
+                                artifact: method_artifact(k, &category, &name),
+                            })
+                            .collect()
+                    },
+                });
+            }
+            SourceSpec::SystemdState { methods, .. } => {
+                if which("systemctl").is_none() {
+                    bail!("sources[{}]: systemd_state source but no `systemctl` binary on PATH", i);
+                }
+                let name = spec.name().unwrap_or_else(|| "systemd-state".into());
+                items.push(PlanItem {
+                    idx: i,
+                    name: name.clone(),
+                    source: "systemd unit files (list-unit-files)".into(),
+                    tree: None,
+                    excludes: Vec::new(),
+                    spec: spec.clone(),
+                    category: category.clone(),
+                    methods: {
+                        let kl = parse_methods(i, methods.as_ref(), &[MethodKind::Tar])?;
+                        check_method_bins(i, &kl, borg_cfg)?;
+                        kl.into_iter()
+                            .map(|k| Method {
+                                kind: k,
+                                artifact: method_artifact(k, &category, &name),
+                            })
+                            .collect()
+                    },
+                });
+            }
+            SourceSpec::Gpt { device, methods, .. } => {
+                if which("sfdisk").is_none() {
+                    bail!("sources[{}]: gpt source but no `sfdisk` binary on PATH (util-linux)", i);
+                }
+                // Resolve the disk: explicit device, else the one holding `/`.
+                let disk = resolve_gpt_disk(i, device.as_deref())?;
+                let name = spec.name().unwrap_or_else(|| format!("gpt-{disk}"));
+                items.push(PlanItem {
+                    idx: i,
+                    name: name.clone(),
+                    source: format!("GPT layout of /dev/{disk}"),
+                    tree: None,
+                    excludes: Vec::new(),
+                    spec: spec.clone(),
+                    category: category.clone(),
+                    methods: {
+                        let kl = parse_methods(i, methods.as_ref(), &[MethodKind::Plain])?;
+                        check_method_bins(i, &kl, borg_cfg)?;
+                        kl.into_iter()
+                            .map(|k| Method {
+                                kind: k,
+                                artifact: method_artifact(k, &category, &name),
+                            })
+                            .collect()
+                    },
+                });
+            }            SourceSpec::Efi { methods, .. } => {
+                if which("efibootmgr").is_none() {
+                    bail!("sources[{}]: efi source but no `efibootmgr` binary on PATH (efibootmgr package; on bare BIOS systems there is no NVRAM to capture)", i);
+                }
+                let name = spec.name().unwrap_or_else(|| "efi-nvram".into());
+                items.push(PlanItem {
+                    idx: i,
+                    name: name.clone(),
+                    source: "UEFI NVRAM boot variables (efibootmgr -v)".into(),
+                    tree: None,
+                    excludes: Vec::new(),
+                    spec: spec.clone(),
+                    category: category.clone(),
+                    methods: {
+                        let kl = parse_methods(i, methods.as_ref(), &[MethodKind::Plain])?;
+                        check_method_bins(i, &kl, borg_cfg)?;
+                        kl.into_iter()
+                            .map(|k| Method {
+                                kind: k,
+                                artifact: method_artifact(k, &category, &name),
+                            })
+                            .collect()
+                    },
+                });
+            }
+            SourceSpec::Creds { include, methods, .. } => {
+                let name = spec.name().unwrap_or_else(|| "creds".into());
+                items.push(PlanItem {
+                    idx: i,
+                    name: name.clone(),
+                    source: format!("credentials snapshot ({} include extra{})", include.len(), if include.len() == 1 { "" } else { "s" }),
+                    tree: None,
+                    excludes: Vec::new(),
+                    spec: spec.clone(),
+                    category: category.clone(),
+                    methods: {
+                        let kl = parse_methods(i, methods.as_ref(), &[MethodKind::Plain])?;
+                        check_method_bins(i, &kl, borg_cfg)?;
+                        kl.into_iter()
+                            .map(|k| Method {
+                                kind: k,
+                                artifact: method_artifact(k, &category, &name),
+                            })
+                            .collect()
+                    },
+                });
+            }
+        }
+    }
+
+    Ok(Plan {
+        profile_path: profile_path.to_path_buf(),
+        profile_name: profile.name.clone(),
+        destination: describe_destination(&profile.destination),
+        day_dir,
+        items,
+        skipped,
+    })
+}
+
+fn describe_destination(d: &Destination) -> String {
+    let cands: Vec<String> = d
+        .candidates
+        .iter()
+        .map(|c| match c {
+            DestinationCandidate::Uuid { uuid } => format!("uuid {uuid}"),
+            DestinationCandidate::Path { path } => format!("path {}", path.display()),
+            DestinationCandidate::Device { device } => format!("device {}", device.display()),
+            DestinationCandidate::Label { label } => format!("label {label}"),
+        })
+        .collect();
+    format!(
+        "{} → {}{}",
+        if cands.is_empty() {
+            "no candidates (using mount point as-is)".to_string()
+        } else {
+            cands.join(" | ")
+        },
+        d.mount_point.display(),
+        d.min_free
+            .as_deref()
+            .map(|m| format!(" (min free {m})"))
+            .unwrap_or_default()
+    )
+}
+
+/// Resolve the GPT source's disk: explicit `device` from the profile, else
+/// auto-detect the disk holding `/`. Shared by plan build and run dispatch.
+pub(crate) fn resolve_gpt_disk(idx: usize, device: Option<&std::path::Path>) -> Result<String> {
+    let disk = match device {
+        Some(d) => crate::engine::disk_name(d.to_str().unwrap_or("")),
+        None => crate::detect::disk_for_mountpoint("/").ok_or_else(|| {
+            anyhow::anyhow!(
+                "sources[{}]: could not auto-detect the disk holding / (mountinfo → /sys/dev/block failed) — set `device: /dev/…` explicitly",
+                idx
+            )
+        })?,
+    };
+    if disk.is_empty() || !Path::new(&format!("/sys/block/{disk}")).is_dir() {
+        bail!("sources[{}]: disk {disk:?} not found in /sys/block (wrong device name?)", idx);
+    }
+    Ok(disk)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Inactive sources (Kyo, 2026-12-14) are skipped in build_plan: they
+    /// land in `plan.skipped` display-only and are never validated — an
+    /// inactive source with a nonexistent path must NOT bail the whole plan.
+    #[test]
+    fn build_plan_skips_inactive_sources_without_validation() {
+        let dir = std::env::temp_dir().join(format!("keel-plan-skip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let prof_yaml = format!(
+            "name: skiptest\ndestination:\n  mount_point: {}\nsources:\n  - path: /\n    name: root\n  - path: /definitely/not/here\n    name: ghost\n    active: false\n",
+            dir.display()
+        );
+        let pp = dir.join("profile.yaml");
+        std::fs::write(&pp, &prof_yaml).unwrap();
+        let prof: Profile = serde_yaml::from_str(&prof_yaml).unwrap();
+
+        let plan = build_plan(&pp, &prof).expect("inactive source must not bail the plan");
+        assert_eq!(plan.items.len(), 1, "only the active source is planned");
+        assert_eq!(plan.items[0].idx, 0);
+        assert_eq!(plan.skipped.len(), 1, "the inactive one is skipped");
+        assert_eq!(plan.skipped[0].idx, 1);
+        assert_eq!(plan.skipped[0].name, "ghost");
+        assert!(plan.skipped[0].methods.is_empty(), "skipped items carry no methods");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
