@@ -112,10 +112,14 @@ struct State {
     // new-profile name prompt (#18)
     name_prompt: Option<NamePrompt>,
     profile_dirty: bool,
-    // Source selection (#14): set when a source was removed, so `s` rewrites
-    // the `sources:` node. Left false when sources are untouched, so a save
-    // preserves the file's (e.g. suggested YAML's) comments verbatim.
-    sources_touched: bool,
+    // Targeted-save tracking (#18 Inc 4a): the top-level YAML nodes edited
+    // in memory this session. `s` replaces exactly these nodes in the file
+    // as written — every other byte (comments, key order, untouched nodes)
+    // survives. Seeding marks `destination` (onboarding stamps it next),
+    // source removal marks `sources`; Inc 4b's settings editor marks its
+    // own nodes. Empty + dirty → nothing to rewrite targeted → the
+    // whole-document re-serialize fallback.
+    touched: BTreeSet<&'static str>,
     // Onboarding (#14): the verbatim `keel suggest` YAML this session seeded
     // from, when no profile file existed yet. `s` saves it to disk as-written
     // (comments intact); targeted node replacement takes over once the file
@@ -166,7 +170,7 @@ impl State {
             switcher: None,
             name_prompt: None,
             profile_dirty: false,
-            sources_touched: false,
+            touched: BTreeSet::new(),
             seeded: None,
             active_ref: profile_ref,
             is_root: detect::euid() == 0,
@@ -182,7 +186,7 @@ impl State {
             self.msg = "reload discarded unsaved profile changes".into();
         }
         self.profile_dirty = false;
-        self.sources_touched = false;
+        self.touched.clear();
         self.profile = None;
         self.plan = None;
         self.profile_err = None;
@@ -563,6 +567,7 @@ fn picker_stamp(st: &mut State) {
     };
     prof.destination.candidates = vec![cand.clone()];
     st.profile_dirty = true;
+    st.touched.insert("destination");
     match plan::build_plan(pp, prof) {
         Ok(p) => st.plan = Some(p),
         Err(e) => {
@@ -614,6 +619,10 @@ fn load_suggested_into(st: &mut State, pp: PathBuf) -> Result<(), String> {
     st.seeded = Some(sug.yaml);
     st.profile_dirty = true; // seeded — not on disk until saved
     st.active_ref = Some(pp.to_string_lossy().into_owned());
+    // Onboarding stamps a destination next, so the seeded profile's save is
+    // targeted from the start (the destination node is replaced, everything
+    // else — comments included — survives byte-for-byte).
+    st.touched.insert("destination");
     Ok(())
 }
 
@@ -633,15 +642,16 @@ fn seed_suggested_into(st: &mut State, pp: PathBuf) {
     }
 }
 
-/// Write the in-memory profile back to its file. Targeted edit: only the
-/// `destination` node is replaced in the file as written, so the `keel
-/// suggest` comments and every other field survive byte-for-byte (Kyo,
-/// 2026-12-13). For a freshly seeded onboarding profile (#14) that isn't on
+/// Write the in-memory profile back to its file. Targeted edit: exactly the
+/// top-level nodes in `st.touched` are replaced in the file as written, so
+/// the `keel suggest` comments and every untouched field survive byte-for-byte
+/// (Kyo, 2026-12-13). Node values come from the in-memory profile as YAML
+/// values, so future editing phases need no save-side code — they just mark
+/// their nodes. For a freshly seeded onboarding profile (#14) that isn't on
 /// disk yet, the verbatim suggested YAML is the base — same comment
-/// preservation. Whole-document re-serialization is the fallback for files
-/// without a top-level `destination:` key — there the header says comments
-/// are lost. Future TUI editing phases extend the same mechanism to their
-/// own nodes. Called by `s` only (a picker stamp never auto-saves — Kyo,
+/// preservation. Whole-document re-serialization is the fallback when no
+/// touched node was found in the original — there the header says comments
+/// are lost. Called by `s` only (a picker stamp never auto-saves — Kyo,
 /// 2026-12-13); no-ops when nothing is dirty.
 fn save_profile(st: &mut State) {
     let Some((pp, prof)) = st.profile.clone() else {
@@ -655,24 +665,25 @@ fn save_profile(st: &mut State) {
     // Base text for the targeted edit: the file on disk, else the seeded
     // suggestion (onboarding — not on disk yet).
     let original = std::fs::read_to_string(&pp).ok().or_else(|| st.seeded.clone());
-    // Targeted node edits preserve the original file's comments. Always try
-    // `destination` (the picker edits it); rewrite `sources` only when a
-    // source was actually removed (#14), so an untouched save keeps the
-    // file's sources comments verbatim.
+    // Targeted node edits preserve the original file's comments: replace
+    // every touched node, in sorted order (deterministic). A touched node
+    // missing from the original is skipped; if NOTHING could be replaced,
+    // `targeted` stays None and the whole-document fallback kicks in.
     let mut targeted = None;
     if let Some(orig) = original.as_deref() {
-        if let Some(after_dest) =
-            profile::replace_top_level_node(orig, "destination", &prof.destination)
-        {
-            let mut cur = after_dest;
-            if st.sources_touched {
-                if let Some(after_src) =
-                    profile::replace_top_level_node(&cur, "sources", &prof.sources)
-                {
-                    cur = after_src;
+        if let Ok(prof_val) = serde_yaml::to_value(&prof) {
+            let mut cur = orig.to_string();
+            let mut replaced_any = false;
+            for node in &st.touched {
+                let Some(v) = prof_val.get(*node) else { continue };
+                if let Some(after) = profile::replace_top_level_node(&cur, node, v) {
+                    cur = after;
+                    replaced_any = true;
                 }
             }
-            targeted = Some(cur);
+            if replaced_any {
+                targeted = Some(cur);
+            }
         }
     }
     let text = match targeted {
@@ -683,8 +694,8 @@ fn save_profile(st: &mut State) {
                 return;
             };
             format!(
-                "# keel profile — re-serialized from the TUI (no top-level `destination:` node in\n\
-                 # the original file, so comments could not be preserved)\n{yaml}"
+                "# keel profile — re-serialized from the TUI (none of the edited top-level nodes\n\
+                 # were found in the original file, so comments could not be preserved)\n{yaml}"
             )
         }
     };
@@ -698,7 +709,7 @@ fn save_profile(st: &mut State) {
     match std::fs::write(&pp, text) {
         Ok(()) => {
             st.profile_dirty = false;
-            st.sources_touched = false;
+            st.touched.clear();
             st.msg = format!("profile saved → {}", pp.display());
         }
         Err(e) => st.msg = format!("save failed: {e}"),
@@ -1173,7 +1184,7 @@ fn remove_selected_source(st: &mut State) {
                 st.plan_sel = n.saturating_sub(1);
             }
             st.profile_dirty = true;
-            st.sources_touched = true;
+            st.touched.insert("sources");
             st.msg =
                 format!("removed source '{label}' — [s] saves the reduced list, [r] reloads to bring it back");
         }
@@ -2740,6 +2751,74 @@ sources:
         assert!(st.name_prompt.is_some(), "dirty refusal must keep the prompt open");
         assert!(st.msg.contains("save (s) or discard"), "got: {}", st.msg);
         assert!(!other.exists(), "a refused create must not write");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Inc 4a: targeted saves rewrite EXACTLY the touched nodes. A
+    /// sources-only edit (source removal) must leave the destination node —
+    /// including its inner comments and formatting — byte-identical; the old
+    /// always-replace-destination behavior normalized (and ate) it on every
+    /// save. The rewritten node loses its own inner comments by design.
+    #[test]
+    fn save_rewrites_only_touched_nodes() {
+        let dir = std::env::temp_dir().join(format!("keel-tui-touched-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pp = dir.join("profile.yaml");
+        let orig = r#"# keel profile — generated by `keel suggest` on TEST.
+
+name: TEST
+destination:
+  # destination inner note — must survive a sources-only save
+  candidates:
+  - kind: uuid
+    uuid: DEST-UUID
+  mount_point: /mnt/backup
+sources:
+  # sources inner note — goes with the rewritten node
+  - path: /
+    name: rootfs
+  - path: /etc
+    name: etc
+retention:
+  keep: 4
+"#;
+        std::fs::write(&pp, orig).unwrap();
+
+        let mut st = State::new(Some(pp.display().to_string()));
+        assert!(st.profile.is_some(), "profile must load: {:?}", st.profile_err);
+        assert_eq!(st.plan.as_ref().unwrap().items.len(), 2);
+
+        // Remove the second source (/etc) → only `sources` is touched.
+        st.plan_sel = 1;
+        remove_selected_source(&mut st);
+        assert!(st.touched.contains("sources"), "removal must mark sources");
+        assert!(!st.touched.contains("destination"), "a source removal must not mark destination");
+
+        save_profile(&mut st);
+        assert!(st.touched.is_empty(), "a successful save clears the touched set");
+
+        let text = std::fs::read_to_string(&pp).unwrap();
+        // The rewritten node loses its own inner comment…
+        assert!(
+            !text.contains("sources inner note"),
+            "the rewritten node's comment goes with it, got:\n{text}"
+        );
+        // …but the UNTOUCHED destination keeps its comment + exact formatting…
+        assert!(
+            text.contains("destination inner note"),
+            "untouched node's comment must survive, got:\n{text}"
+        );
+        assert!(text.contains("uuid: DEST-UUID"));
+        assert!(text.contains("mount_point: /mnt/backup"));
+        // …and so does everything else around the nodes.
+        assert!(text.contains("# keel profile — generated by `keel suggest` on TEST."));
+        assert!(text.contains("keep: 4"));
+        // The reduced list is on disk; the removed source is gone.
+        assert!(!text.contains("/etc"), "the removed source must be gone, got:\n{text}");
+        let re: profile::Profile = serde_yaml::from_str(&text).unwrap();
+        assert_eq!(re.sources.len(), 1, "one source left on disk");
 
         std::fs::remove_dir_all(&dir).ok();
     }
