@@ -2796,15 +2796,19 @@ fn render_plan(f: &mut Frame, st: &State, area: ratatui::layout::Rect) {
                 .unwrap_or(4);
             for (ri, (it, active)) in rows.iter().enumerate() {
                 let sel = ri == st.plan_sel;
-                let (cat_style, src_style) = if !*active {
+                // Selected rows get the editor-style blue background (Kyo,
+                // 2026-12-14) — without it, selecting a disabled (darkgray)
+                // entry was nearly invisible. Selected text is always white,
+                // active or not; the [x]/[ ] glyph carries the state.
+                let (cat_style, src_style) = if sel {
                     (
-                        Style::default().fg(Color::DarkGray),
-                        Style::default().fg(Color::DarkGray),
+                        Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
+                        Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
                     )
-                } else if sel {
+                } else if !*active {
                     (
-                        Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
-                        Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
+                        Style::default().fg(Color::DarkGray),
+                        Style::default().fg(Color::DarkGray),
                     )
                 } else {
                     (
@@ -2812,7 +2816,7 @@ fn render_plan(f: &mut Frame, st: &State, area: ratatui::layout::Rect) {
                         Style::default().add_modifier(Modifier::BOLD),
                     )
                 };
-                lines.push(Line::from(vec![
+                let mut row = Line::from(vec![
                     // Editor-style highlight: equal-width `▸  ` / `   ` prefix.
                     Span::styled(
                         if sel { "▸  " } else { "   " },
@@ -2820,11 +2824,21 @@ fn render_plan(f: &mut Frame, st: &State, area: ratatui::layout::Rect) {
                     ),
                     Span::styled(
                         if *active { "[x] " } else { "[ ] " },
-                        Style::default().fg(if *active { Color::Green } else { Color::DarkGray }),
+                        Style::default().fg(if sel {
+                            Color::White
+                        } else if *active {
+                            Color::Green
+                        } else {
+                            Color::DarkGray
+                        }),
                     ),
                     Span::styled(format!("{:<cat_w$}  ", it.category), cat_style),
                     Span::styled(it.source.clone(), src_style),
-                ]));
+                ]);
+                if sel {
+                    row = row.style(Style::default().bg(Color::Blue));
+                }
+                lines.push(row);
                 if *active {
                     for m in &it.methods {
                         let artifact = match m.kind {
