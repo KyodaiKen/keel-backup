@@ -78,6 +78,10 @@ pub(crate) struct FieldEditor {
     /// the category dropdown. Mutually exclusive with the two text-edit
     /// fields above (None = no picker open).
     pub(crate) list_edit: Option<ListEdit>,
+    /// Excludes builder (Inc 4e): CRUD list for the tree `excludes` field,
+    /// normalizing typed input to the portable `**/name` form. Mutually
+    /// exclusive with the modes above (None = no builder open).
+    pub(crate) excl_edit: Option<ExclEdit>,
     /// Half-configured borg block (Inc 4d-fix): while `methods.borg` is
     /// absent, edits to the borg fields land here; the block materialises
     /// in the profile once repo + passphrase_file are both set. Transient
@@ -109,6 +113,26 @@ pub(crate) struct ListEdit {
     pub(crate) options: Vec<ListOption>,
     pub(crate) sel: usize,
     pub(crate) hint: String,
+}
+
+/// Excludes builder state (Inc 4e): a working copy of the source's exclude
+/// list — nothing touches the profile until Enter applies. `prompt` is the
+/// add/edit input with its OWN buffer, so the list stays visible while
+/// typing (None = row mode).
+#[derive(Debug, Clone)]
+pub(crate) struct ExclEdit {
+    pub(crate) items: Vec<String>,
+    pub(crate) sel: usize,
+    pub(crate) prompt: Option<ExclPrompt>,
+}
+
+/// The excludes builder's add/edit prompt. `editing` is None when adding
+/// new rows, Some(i) when re-editing row i.
+#[derive(Debug, Clone)]
+pub(crate) struct ExclPrompt {
+    pub(crate) editing: Option<usize>,
+    pub(crate) chars: Vec<char>,
+    pub(crate) cursor: usize,
 }
 
 #[derive(Debug, Clone)]

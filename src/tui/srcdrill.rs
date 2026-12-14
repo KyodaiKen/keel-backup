@@ -30,6 +30,7 @@ pub(crate) fn commit_src_edit(st: &mut State, label: &str, shown: &str) {
     if let Some(fe) = st.field_editor.as_mut() {
         fe.src_editing = None;
         fe.list_edit = None;
+        fe.excl_edit = None;
         fe.chars.clear();
         fe.cursor = 0;
     }
@@ -209,10 +210,13 @@ pub(crate) fn begin_src_edit(st: &mut State) {
     match prefill {
         Some((id, val)) => {
             // List-mode fields (Inc 4d) open the picker instead of the text
-            // box; everything else edits as text.
+            // box; excludes (Inc 4e) opens the CRUD builder with live
+            // normalization; everything else edits as text.
             if matches!(id, SrcFieldId::Methods | SrcFieldId::Subvolumes | SrcFieldId::Category)
             {
                 open_list_picker(st, idx, id);
+            } else if id == SrcFieldId::Excludes {
+                crate::tui::excl::open_excl_builder(st, idx);
             } else if let Some(fe) = st.field_editor.as_mut() {
                 fe.src_editing = Some(id);
                 fe.chars = val.chars().collect();

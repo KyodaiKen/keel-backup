@@ -8,6 +8,7 @@ use ratatui::Frame;
 use crate::detect;
 use crate::engine::human;
 use crate::profile::DestinationCandidate;
+use crate::tui::excl::normalize_excludes;
 use crate::tui::fields::{FIELDS, field_value, visible_fields};
 use crate::tui::profiles::cand_desc;
 use crate::tui::srcfields::{source_kind, source_label, src_def, src_field_value, src_fields};
@@ -347,6 +348,12 @@ pub(crate) fn render_field_editor(f: &mut Frame, st: &State, area: ratatui::layo
         return;
     }
 
+    // ---- excludes builder (Inc 4e) ----------------------------------------
+    if fe.excl_edit.is_some() {
+        render_excl_builder(f, fe, area);
+        return;
+    }
+
     // ---- list mode ------------------------------------------------------
     // Either the drilled source's fields (Inc 4c) or the main list: static
     // fields grouped by section + a sources section (one row per source).
@@ -575,6 +582,124 @@ pub(crate) fn render_list_picker(f: &mut Frame, fe: &FieldEditor, area: ratatui:
             Block::default()
                 .borders(ratatui::widgets::Borders::ALL)
                 .title(format!(" pick {label} "))
+                .border_style(Style::default().fg(Color::Cyan)),
+        ),
+        parea,
+    );
+}
+
+/// Excludes builder (Inc 4e): the CRUD list of portable `**/name` patterns
+/// for a drilled tree source. Row mode lists the working copy with the key
+/// footer; the add/edit prompt opens inside the same box, typing into its
+/// own buffer, with a live normalization preview (what Enter will store).
+pub(crate) fn render_excl_builder(f: &mut Frame, fe: &FieldEditor, area: ratatui::layout::Rect) {
+    let Some(ee) = &fe.excl_edit else { return };
+    const MAXROWS: usize = 10;
+    const MAXW: usize = 56;
+    let w = area.width.saturating_sub(4).clamp(48, 80);
+    // Placeholder counts as one row so the empty list keeps the box height.
+    let rows_shown = ee.items.len().min(MAXROWS).max(1);
+    let prompt_open = ee.prompt.is_some();
+    // title + blank + rows + blank + borders + (footer hints: 2 row-mode /
+    // 4 prompt-mode incl. input line, preview line, blank)
+    let h = (rows_shown + if prompt_open { 10 } else { 7 }) as u16;
+    let h = h.clamp(8, 28);
+    let parea = ratatui::layout::Rect {
+        x: area.x + area.width.saturating_sub(w) / 2,
+        y: area.y + area.height.saturating_sub(h) / 2,
+        width: w,
+        height: h,
+    };
+    let mut lines: Vec<Line> = Vec::new();
+    lines.push(Line::styled(
+        " excludes builder — portable **/name form ".to_string(),
+        Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+    ));
+    lines.push(Line::from(Span::raw("")));
+    // Window the rows so the cursor stays visible (same idiom as the other
+    // pickers).
+    let start = ee.sel.saturating_sub(MAXROWS.saturating_sub(1));
+    if ee.items.is_empty() {
+        lines.push(Line::styled(
+            "   (no excludes — everything gets backed up)".to_string(),
+            Style::default().fg(Color::DarkGray),
+        ));
+    }
+    for (ii, item) in ee.items.iter().enumerate().skip(start).take(rows_shown) {
+        let sel = ii == ee.sel && !prompt_open;
+        let mut spans: Vec<Span> = Vec::new();
+        spans.push(Span::styled(
+            if sel { "▸  " } else { "   " },
+            Style::default().fg(Color::Yellow),
+        ));
+        spans.push(Span::styled(
+            format!("{:>2}. ", ii + 1),
+            Style::default().fg(Color::DarkGray),
+        ));
+        spans.push(Span::styled(
+            item.clone(),
+            Style::default().fg(if sel { Color::White } else { Color::Gray }),
+        ));
+        let mut line = Line::from(spans);
+        if sel {
+            line = line.style(Style::default().bg(Color::Blue));
+        }
+        lines.push(line);
+    }
+    lines.push(Line::from(Span::raw("")));
+    if let Some(p) = &ee.prompt {
+        // Input line: inverted block at the cursor (same idiom as the
+        // edit-value box), long buffers windowed.
+        let verb = if p.editing.is_some() { "edit" } else { "add" };
+        let cut = p.cursor.min(p.chars.len());
+        let istart = cut.saturating_sub(MAXW.saturating_sub(1));
+        let iend = (istart + MAXW).min(p.chars.len());
+        let before: String = p.chars[istart..cut].iter().collect();
+        let block = p.chars.get(cut).copied().unwrap_or(' ');
+        let after: String = p.chars[cut..iend].iter().skip(1).collect();
+        let mut spans: Vec<Span> = Vec::new();
+        spans.push(Span::styled(
+            format!("  {verb}: {before}"),
+            Style::default().fg(Color::White),
+        ));
+        spans.push(Span::styled(
+            block.to_string(),
+            Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD),
+        ));
+        spans.push(Span::styled(after, Style::default().fg(Color::White)));
+        lines.push(Line::from(spans));
+        // Live normalization preview — the promotion is never silent.
+        let typed: String = p.chars.iter().collect();
+        let norm = normalize_excludes(&typed);
+        let preview = if norm.is_empty() {
+            "(nothing — Enter keeps the list as is)".to_string()
+        } else {
+            norm.join(", ")
+        };
+        lines.push(Line::styled(
+            format!("  → normalized: {preview}"),
+            Style::default().fg(Color::Green),
+        ));
+        lines.push(Line::from(Span::raw("")));
+        lines.push(Line::styled(
+            "  Enter keeps · Esc discards the input".to_string(),
+            Style::default().fg(Color::DarkGray),
+        ));
+    } else {
+        lines.push(Line::styled(
+            "  a add · e edit · d delete · Enter applies · Esc cancels".to_string(),
+            Style::default().fg(Color::DarkGray),
+        ));
+        lines.push(Line::styled(
+            "  bare names are promoted to **/name — any depth, all engines".to_string(),
+            Style::default().fg(Color::DarkGray),
+        ));
+    }
+    f.render_widget(
+        Paragraph::new(lines).block(
+            Block::default()
+                .borders(ratatui::widgets::Borders::ALL)
+                .title(" excludes ")
                 .border_style(Style::default().fg(Color::Cyan)),
         ),
         parea,

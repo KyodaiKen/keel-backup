@@ -282,6 +282,17 @@ pub(crate) fn run_loop(
         // `q` closes the editor instead of quitting, and Esc steps back
         // instead of quitting.
         if st.field_editor.is_some() {
+            // Excludes builder (Inc 4e): CRUD list + add/edit prompt with
+            // live normalization. Swallows every key while open.
+            let in_excl = st
+                .field_editor
+                .as_ref()
+                .map(|fe| fe.excl_edit.is_some())
+                .unwrap_or(false);
+            if in_excl {
+                crate::tui::excl::excl_key(&mut st, ev.code);
+                continue;
+            }
             // List-mode picker (Inc 4d): ↑↓ move, space toggles (multi) /
             // picks (single), Enter applies, Esc cancels. Swallows every
             // key while open — `q` must not close the editor mid-pick.

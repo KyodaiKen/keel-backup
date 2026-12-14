@@ -19,6 +19,7 @@ mod field_editor;
 mod srcfields;
 mod srcpickers;
 mod srcdrill;
+mod excl;
 mod render;
 mod modals;
 mod run;

@@ -19,6 +19,7 @@ pub(crate) fn open_field_editor(st: &mut State) {
         drill: None,
         src_editing: None,
         list_edit: None,
+        excl_edit: None,
         borg_stage: None,
         chars: Vec::new(),
         cursor: 0,
