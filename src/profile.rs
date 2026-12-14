@@ -1023,13 +1023,22 @@ pub fn replace_top_level_node(text: &str, key: &str, value: &(impl Serialize + ?
                 .strip_prefix(prefix.as_str())
                 .map_or(false, |rest| rest.starts_with(' ') || rest.starts_with('\t'))
     })?;
-    // The block: the key line plus everything indented (or blank) below it.
-    // A column-0 line — the next top-level key or a section comment — ends
-    // it; indented comments belong to the node and go with it.
+    // The block: the key line plus everything belonging to its value below.
+    // Indented lines (or blanks) are always part of the node. A column-0
+    // line normally ends it — the next top-level key or a section comment —
+    // EXCEPT a block-sequence item (`- ...`): YAML allows a sequence at the
+    // key's own indentation, and serde_yaml (thus every TUI save) writes it
+    // that way. Missing that case corrupted a profile on 2026-12-14: the
+    // scan stopped at the old column-0 `- kind:` line, the replacement
+    // landed above it, and the file grew a duplicate `sources:` list. Only
+    // a bare `key:` (no inline value) can own a column-0 sequence.
+    let bare_key = lines[i].trim_end() == prefix.as_str();
     let mut j = i + 1;
     while j < lines.len() {
         let l = lines[j];
         if l.trim().is_empty() || l.starts_with([' ', '\t']) {
+            j += 1;
+        } else if bare_key && (l.starts_with("- ") || l.trim_end() == "-") {
             j += 1;
         } else {
             break;
@@ -1084,10 +1093,15 @@ pub fn remove_top_level_node(text: &str, key: &str) -> Option<String> {
                 .strip_prefix(prefix.as_str())
                 .map_or(false, |rest| rest.starts_with(' ') || rest.starts_with('\t'))
     })?;
+    // Same column-0-sequence rule as replace_top_level_node: a bare `key:`
+    // owns unindented `- ` items (serde_yaml writes sequences that way).
+    let bare_key = lines[i].trim_end() == prefix.as_str();
     let mut j = i + 1;
     while j < lines.len() {
         let l = lines[j];
         if l.trim().is_empty() || l.starts_with([' ', '\t']) {
+            j += 1;
+        } else if bare_key && (l.starts_with("- ") || l.trim_end() == "-") {
             j += 1;
         } else {
             break;
@@ -1255,6 +1269,47 @@ retention:
         let out3 = replace_top_level_node(orig3, "destination", &dest).unwrap();
         assert!(out3.contains("destination:\n  mount_point: /mnt/b"), "map must stay block: {out3}");
         assert!(!out3.contains("/old"), "old destination must be gone: {out3}");
+    }
+
+    /// The 2026-12-14 corruption: serde_yaml writes block sequences at
+    /// column 0 (the key's own indentation), so every file the TUI
+    /// re-serialized carries `sources:` followed by UNINDENTED `- ` items.
+    /// The block scan used to stop at the first column-0 line — the
+    /// replacement landed above the old copy instead of replacing it, and
+    /// the document grew a duplicate `sources:` list (unparseable).
+    #[test]
+    fn replace_top_level_node_owns_column0_sequences() {
+        let orig = "name: T\ndestination:\n  mount_point: /mnt/backup\nsources:\n- kind: tree\n  path: /\n  name: a\n- kind: tree\n  path: /etc\n  name: b\nengines:\n  zstd_level: 6\n";
+        let new_prof: Profile = serde_yaml::from_str(
+            "name: T\ndestination:\n  mount_point: /mnt/backup\nsources:\n  - path: /\n    name: a\n  - path: /etc\n    name: b\n    active: false\nengines:\n  zstd_level: 6\n",
+        )
+        .unwrap();
+        let out = replace_top_level_node(orig, "sources", &new_prof.sources).unwrap();
+        // No duplicate: the old column-0 copy is gone, exactly the new list.
+        assert!(
+            !out.lines().any(|l| l.starts_with("- ")), 
+            "no column-0 sequence items may remain:\n{out}"
+        );
+        assert_eq!(out.matches("- kind: tree").count(), 2, "exactly one list:\n{out}");
+        let re: Profile = serde_yaml::from_str(&out)
+            .unwrap_or_else(|e| panic!("must parse, got:\n{out}\n{e}"));
+        assert_eq!(re.sources.len(), 2);
+        assert!(re.sources[0].active());
+        assert!(!re.sources[1].active(), "the flag must survive the replace");
+        // Neighbors untouched.
+        assert!(out.contains("name: T"));
+        assert!(out.contains("zstd_level: 6"));
+    }
+
+    /// Same scan bug on the removal side: a column-0 sequence used to
+    /// survive `remove_top_level_node` as stale content.
+    #[test]
+    fn remove_top_level_node_drops_column0_sequences() {
+        let text = "name: T\nsources:\n- kind: tree\n  path: /\n  name: a\n- kind: tree\n  path: /etc\n  name: b\nengines:\n  zstd_level: 6\n";
+        let out = remove_top_level_node(text, "sources").unwrap();
+        assert!(!out.contains("path:"), "the stale sequence must not survive:\n{out}");
+        assert!(!out.contains("name: a") && !out.contains("name: b"));
+        assert!(out.contains("name: T") && out.contains("zstd_level: 6"));
     }
 
     /// A cleared Option / emptied list means the node must go

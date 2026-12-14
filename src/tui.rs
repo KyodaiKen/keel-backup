@@ -297,6 +297,17 @@ impl State {
                 self.profile_err = Some(format!(
                     "{e:#}\n\nHint: `keel suggest > ~/.config/keel/profile.yaml`"
                 ));
+                // Surface the failure on EVERY tab, not just the profile
+                // tab: a broken profile used to show a silent "no plan"
+                // wherever the user happened to be (Kyo, 2026-12-14 —
+                // the duplicated-sources corruption gave no reason at all).
+                let reason = e
+                    .chain()
+                    .last()
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "unknown error".into());
+                self.msg =
+                    format!("profile failed to load: {reason} — full error on the profile tab (3)");
             }
         }
         self.caps = detect::registry();
@@ -2740,7 +2751,14 @@ fn render_plan(f: &mut Frame, st: &State, area: ratatui::layout::Rect) {
     let title = "backup plan";
     match &st.plan {
         None => {
-            let msg = st.plan_err.clone().unwrap_or_else(|| "no plan".into());
+            // A failed profile load lands here too — show ITS reason, not a
+            // bare "no plan" (Kyo, 2026-12-14: a corrupted profile gave no
+            // clue where the user actually was).
+            let msg = st
+                .plan_err
+                .clone()
+                .or_else(|| st.profile_err.clone())
+                .unwrap_or_else(|| "no plan".into());
             f.render_widget(
                 Paragraph::new(format!("   {msg}\n\n   Fix the profile, then press [r] to reload."))
                     .block(Block::default().borders(ratatui::widgets::Borders::ALL).title(title)),
@@ -5184,6 +5202,51 @@ retention:
         let re: profile::Profile = serde_yaml::from_str(&text).unwrap();
         assert_eq!(re.sources.len(), 2, "both sources on disk");
         assert!(!re.sources[1].active(), "the second source is inactive on disk");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The full 2026-12-14 repro: a profile the TUI saved earlier carries
+    /// serde_yaml-style COLUMN-0 sequences (what a whole-document
+    /// re-serialization writes). Toggling a checkbox and saving used to
+    /// DUPLICATE the whole `sources:` list — the old copy survived the
+    /// targeted replace because the block scan stopped at its first
+    /// column-0 line — and the file stopped parsing.
+    #[test]
+    fn save_over_column0_sources_does_not_duplicate() {
+        let dir = std::env::temp_dir().join(format!("keel-tui-col0-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pp = dir.join("profile.yaml");
+        // Column-0 style, exactly like a previous fallback save wrote it.
+        std::fs::write(
+            &pp,
+            "name: col0\n# kept note\ndestination:\n  mount_point: /mnt/backup\nsources:\n- kind: tree\n  path: /\n  name: root\n- kind: tree\n  path: /etc\n  name: etc\nretention:\n  keep: 4\n",
+        )
+        .unwrap();
+
+        let mut st = State::new(Some(pp.display().to_string()));
+        assert!(st.profile.is_some(), "profile must load: {:?}", st.profile_err);
+        assert_eq!(st.plan.as_ref().unwrap().items.len(), 2);
+
+        // Toggle the second source off, then save.
+        st.plan_sel = 1;
+        toggle_active_source(&mut st);
+        save_profile(&mut st);
+
+        let text = std::fs::read_to_string(&pp).unwrap();
+        let re: profile::Profile = serde_yaml::from_str(&text)
+            .unwrap_or_else(|e| panic!("saved file must parse, got:\n{text}\n{e}"));
+        assert_eq!(re.sources.len(), 2, "the sources list must not duplicate, got:\n{text}");
+        assert!(re.sources[0].active());
+        assert!(!re.sources[1].active(), "the toggle must be persisted");
+        // Neighbors survive byte-for-byte; no column-0 sequence items remain.
+        assert!(text.contains("# kept note"));
+        assert!(text.contains("keep: 4"));
+        assert!(
+            !text.lines().any(|l| l.starts_with("- ")), 
+            "no column-0 sequence items may remain, got:\n{text}"
+        );
 
         std::fs::remove_dir_all(&dir).ok();
     }
