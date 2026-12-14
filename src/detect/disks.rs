@@ -167,7 +167,7 @@ pub fn mounts_from_mountinfo(
     m
 }
 
-/// Enumerate block-device candidates for the destination picker (TODO #5b).
+/// Enumerate block-device candidates for the destination picker (#5b).
 ///
 /// Root-free: `/sys/block` (disks + partition dirs), `/dev/disk/by-uuid`
 /// and `by-label` (fs identities), `/proc/self/mountinfo` (what is where).
@@ -303,7 +303,7 @@ fn part_suffix_num(name: &str, disk: &str) -> u64 {
     digits.parse().unwrap_or(0)
 }
 
-/// The destination candidate a picker selection should stamp (TODO #5b):
+/// The destination candidate a picker selection should stamp (#5b):
 ///
 /// - partition carrying a fs UUID → `kind: uuid` (the stable reference);
 /// - whole disk with its own fs UUID (partitionless backup drive) →

@@ -6,7 +6,7 @@
 //!                                           via sudo when unprivileged, #11)
 //!                                           / pick device
 //!   d           destination device picker (stamps a candidate into the
-//!               profile — TODO #5b); s saves the profile to disk
+//!               profile — #5b); s saves the profile to disk
 //!   y / n       confirm / cancel  r        reload profile
 //!   q or Esc    quit (press twice while a run is going)
 

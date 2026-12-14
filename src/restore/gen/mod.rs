@@ -620,7 +620,7 @@ entries:
       capture_rel: boot/gpt-test
 "#;
 
-/// Packaged-only day (TODO #19): root as tar, same-fs `home` as tar and
+/// Packaged-only day (#19): root as tar, same-fs `home` as tar and
 /// `srv` as squashfs — no btrfs streams anywhere. Every source must still
 /// land fully automatically.
 #[cfg(test)]

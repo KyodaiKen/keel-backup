@@ -18,7 +18,7 @@ pub enum AuxPlan {
         subvol: String,
     },
     /// Same filesystem as the OS root, but the day has no btrfs stream —
-    /// only a packaged artifact (TODO #19). The script creates the
+    /// only a packaged artifact (#19). The script creates the
     /// subvolume on the OS disk and unpacks the archive into it, so a
     /// squashfs/tar-only capture is still placed fully automatically.
     IntoRootPackaged {
@@ -46,7 +46,7 @@ pub enum AuxPlan {
         meta_raid: Option<String>,
         /// Captured subvolume name (None = top-level capture → flatten).
         subvol: Option<String>,
-        /// TODO #19: when the day has no btrfs stream, this carries the
+        /// #19: when the day has no btrfs stream, this carries the
         /// packaged engine (`tar`/`squashfs`) of `artifact` — the script
         /// creates the subvolume (or unpacks straight in, top-level) and
         /// unpacks the archive instead of receiving a stream.
@@ -135,7 +135,7 @@ pub fn plan_aux(entries: &[MSource], root_uuid: Option<&str>) -> Vec<AuxPlan> {
 
         if fs.fstype == "btrfs" {
             // The btrfs planner places btrfs streams; a packaged-only day
-            // (squashfs/tar, TODO #19) is still auto-placeable — the
+            // (squashfs/tar, #19) is still auto-placeable — the
             // subvolume gets created and the archive unpacked into it.
             // Borg-only (and other non-packaged) sources get a manual hint.
             let packaged = pick_artifact(s, &["squashfs", "tar"]);
@@ -172,7 +172,7 @@ pub fn plan_aux(entries: &[MSource], root_uuid: Option<&str>) -> Vec<AuxPlan> {
             if fs.uuid == root_uuid {
                 // Same filesystem as the OS root: a named single-level subvolume
                 // can be renamed into place after receiving (or, for a
-                // packaged-only day, created + unpacked into — TODO #19).
+                // packaged-only day, created + unpacked into — #19).
                 match subvol {
                     Some(sv) if !sv.contains('/') => {
                         if let Some(eng) = pack_engine {
@@ -353,7 +353,7 @@ mod tests {
 
     #[test]
     fn plan_aux_same_fs_squashfs_only_is_packaged_into_root() {
-        // TODO #19: no btrfs stream, but an ok squashfs artifact on the OS
+        // #19: no btrfs stream, but an ok squashfs artifact on the OS
         // filesystem → create the subvolume + unsquashfs into it.
         let fs = btrfs_fs(ROOT_UUID, vec![fs_member("/dev/nvme1n1p3")], Some("single"), Some("single"));
         let entries = vec![tree_src("mnt_data", "/mnt/data", Some(fs), Some("data"), "squashfs", true)];
@@ -389,7 +389,7 @@ mod tests {
 
     #[test]
     fn plan_aux_separate_fs_squashfs_only_is_packaged_fresh() {
-        // TODO #19: separate btrfs device, squashfs-only day → FreshFs with
+        // #19: separate btrfs device, squashfs-only day → FreshFs with
         // the packaged engine carried along (create subvol + unpack).
         let fs = btrfs_fs("4e9169ee-0de2-4cb8-bab9-a1b109ea26cc",
             vec![fs_member("/dev/nvme1n1p4")], None, None);

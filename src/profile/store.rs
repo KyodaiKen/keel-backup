@@ -197,7 +197,7 @@ pub fn load(explicit: Option<&str>) -> Result<(PathBuf, Profile)> {
 }
 
 /// True when the profile backs up `/` (a tree source at the root) but has no
-/// `kind: gpt` companion source (TODO #6). A root backup without the GPT dump
+/// `kind: gpt` companion source (#6). A root backup without the GPT dump
 /// cannot recreate the partition table on a fresh disk — doctor warns on this.
 pub fn root_source_without_gpt(prof: &Profile) -> bool {
     let has_root = prof

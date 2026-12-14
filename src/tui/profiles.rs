@@ -20,7 +20,7 @@ pub(crate) fn cand_desc(c: &DestinationCandidate) -> String {
     }
 }
 
-/// Stamp the picker selection into the loaded profile (TODO #5b): the
+/// Stamp the picker selection into the loaded profile (#5b): the
 /// chosen candidate REPLACES the candidate list (the picker is "this is my
 /// backup destination") and the plan is rebuilt so the plan tab + run see
 /// it. The change is **not** written to disk — Kyo (2026-12-13): picking a

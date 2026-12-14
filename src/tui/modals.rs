@@ -13,7 +13,7 @@ use crate::tui::profiles::cand_desc;
 use crate::tui::srcfields::{source_kind, source_label, src_def, src_field_value, src_fields};
 use crate::tui::state::{FieldEditor, NamePurpose, State};
 
-/// The destination picker overlay (TODO #5b): every physical disk with its
+/// The destination picker overlay (#5b): every physical disk with its
 /// partitions indented, fs UUID/label, mount point, removable/dm flags —
 /// and a live preview of what Enter would stamp.
 pub(crate) fn render_picker(f: &mut Frame, st: &State, area: ratatui::layout::Rect) {

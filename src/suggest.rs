@@ -30,7 +30,7 @@ pub fn generate(dest: Option<&str>) -> Result<Suggestion> {
     let date = engine::date_local();
     let root_fs = detect::fs_type(std::path::Path::new("/"));
     let subs_all = detect::find_nested_subvolumes(&["/"]);
-    // Swap awareness (TODO #4): never offer swap partitions/files/dirs as
+    // Swap awareness (#4): never offer swap partitions/files/dirs as
     // sources — active swap, conventional root-level swap* paths, and fstab
     // swap entries with path specs.
     let swap_paths = crate::swap::all_known();
@@ -48,7 +48,7 @@ pub fn generate(dest: Option<&str>) -> Result<Suggestion> {
         srcs.push_str("  # No btrfs subvolumes detected — non-btrfs trees are backed up with\n  # methods: [tar] (whole-tree tar+zstd) and/or [borg].\n  # e.g.  - path: /boot\n  #        category: boot\n  #        methods: [tar]\n");
     }
 
-    // Bare-metal sources (TODO #6): the generated RESTORE.sh hard-requires
+    // Bare-metal sources (#6): the generated RESTORE.sh hard-requires
     // the GPT dump (partition table + GUIDs) to recreate the layout on a
     // fresh disk, and a bootable clone needs the ESP / separate /boot trees.
     // Suggest them here instead of leaving them to be discovered by hand.
@@ -88,7 +88,7 @@ pub fn generate(dest: Option<&str>) -> Result<Suggestion> {
     srcs.push('\n');
     srcs.push_str(&baremetal);
 
-    // Destination candidate (TODO #5): --dest stamps the backup drive's fs
+    // Destination candidate (#5): --dest stamps the backup drive's fs
     // UUID as a `kind: uuid` candidate instead of leaving `candidates: []`
     // for the user to fill in by hand.
     let candidates = match dest {

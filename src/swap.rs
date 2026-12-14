@@ -1,7 +1,7 @@
 //! Swap awareness — root-free detection of what is (or claims to be) swap,
 //! so neither `suggest` nor the run engine offers or snapshots it.
 //!
-//! Background (bedroom-PC, TODO #8b): `/swap` was a real btrfs subvolume
+//! Background (bedroom-PC, #8b): `/swap` was a real btrfs subvolume
 //! holding an active swapfile. Snapshotting it failed with EBUSY
 //! ("Text file busy") and killed the whole run. btrfs refuses CoW snapshots
 //! of subvolumes whose own tree holds an active swapfile — there is no flag
@@ -13,7 +13,7 @@
 //!   reads the same kernel state, so `/proc/swaps` is used directly (no
 //!   subprocess, no failure mode).
 //! - [`fstab_declared`] — `/etc/fstab` entries with fstype `swap`: declared
-//!   but maybe inactive; for the suggest-side filter (TODO #4).
+//!   but maybe inactive; for the suggest-side filter (#4).
 //! - [`conventional`] — root-level `swap*` paths: a heuristic for the
 //!   suggest side (swap partitions/files that are neither active nor in
 //!   fstab). Never used to justify skipping a run-side capture on its own.
@@ -79,7 +79,7 @@ pub fn fstab_declared_from(fstab: &Path) -> Vec<String> {
 
 /// Heuristic: conventional swap paths at the filesystem root — any entry
 /// named `swap*` (files and directories: `/swap`, `/swapfile`, `/swap.img`).
-/// Used only by the suggest side (TODO #4), never to skip a run capture.
+/// Used only by the suggest side (#4), never to skip a run capture.
 pub fn conventional() -> Vec<String> {
     let Ok(rd) = std::fs::read_dir("/") else {
         return Vec::new();
@@ -109,7 +109,7 @@ fn norm(p: &str) -> String {
 /// under `path` also matches (string-prefix), which would skip `path` even
 /// though its own tree might be snapshottable. That direction is safe (a
 /// skipped backup with a loud note, never a corrupted one); the precise
-/// per-subvolume refinement rides along with TODO #13.
+/// per-subvolume refinement rides along with #13.
 ///
 /// Device entries (`/dev/…`) are block devices, not paths inside a
 /// subvolume tree — they never block a snapshot (partition swap is simply
@@ -144,7 +144,7 @@ pub fn under_swap(path: &str, swap_paths: &[String]) -> bool {
 }
 
 /// Split candidate source paths into (kept, excluded-by-swap). Used by
-/// `suggest` so swap partitions/files/dirs are never offered (TODO #4).
+/// `suggest` so swap partitions/files/dirs are never offered (#4).
 pub fn split_swap(subs: &[String], swap_paths: &[String]) -> (Vec<String>, Vec<String>) {
     let mut kept = Vec::new();
     let mut excluded = Vec::new();
@@ -162,7 +162,7 @@ pub fn split_swap(subs: &[String], swap_paths: &[String]) -> (Vec<String>, Vec<S
 /// files (`/proc/swaps`) + conventional root-level `swap*` paths + fstab
 /// swap entries whose spec is a plain path. `UUID=`/`LABEL=`/device specs
 /// can't be matched against paths without device resolution — they land
-/// with the destination device picker (TODO #5).
+/// with the destination device picker (#5).
 pub fn all_known() -> Vec<String> {
     let mut v = active();
     v.extend(conventional());
@@ -255,7 +255,7 @@ mod tests {
         let active2 = vec!["/data/sub/swapfile".to_string()];
         assert!(blocks_snapshot("/data/sub", &active2));
         // …and conservatively its parent as well (string-prefix match; the
-        // precise per-subvolume refinement rides with TODO #13).
+        // precise per-subvolume refinement rides with #13).
         assert!(blocks_snapshot("/data", &active2));
         // A sibling subtree does NOT contain the swapfile → not blocked.
         assert!(!blocks_snapshot("/swap/sub", &active));

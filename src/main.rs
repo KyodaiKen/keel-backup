@@ -161,7 +161,7 @@ fn cmd_doctor() -> Result<()> {
             println!("    · {e}");
         }
     }
-    // Swap awareness (TODO #4): show what suggest/run will exclude.
+    // Swap awareness (#4): show what suggest/run will exclude.
     let swap = crate::swap::all_known();
     if swap.is_empty() {
         println!("\nSwap awareness: no swap sources detected.");
@@ -172,7 +172,7 @@ fn cmd_doctor() -> Result<()> {
             println!("    · {s}");
         }
     }
-    // Bare-metal companion check (TODO #6): a root backup without a GPT dump
+    // Bare-metal companion check (#6): a root backup without a GPT dump
     // can't recreate the partition table on a fresh disk.
     if let Ok((_pp, prof)) = crate::profile::load(None) {
         if crate::profile::root_source_without_gpt(&prof) {

@@ -14,7 +14,7 @@ use crate::tui::srcfields::SrcFieldId;
 
 pub(crate) const TABS: [&str; 4] = [" capabilities ", " plan ", " profile ", " log "];
 
-/// Open destination device picker (TODO #5b): the candidate block devices
+/// Open destination device picker (#5b): the candidate block devices
 /// plus the current selection/scroll.
 #[derive(Debug, Clone)]
 pub(crate) struct Pick {

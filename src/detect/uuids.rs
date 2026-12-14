@@ -57,7 +57,7 @@ fn is_fs_uuid_shape(s: &str) -> bool {
 ///   - an existing mounted path (the block device backing it via findmnt).
 ///
 /// Returns `None` when nothing resolvable is found. Used by `keel suggest
-/// --dest` to stamp a stable `kind: uuid` destination candidate (TODO #5).
+/// --dest` to stamp a stable `kind: uuid` destination candidate (#5).
 pub fn fs_uuid_for(dest: &str) -> Option<String> {
     let dest = dest.trim();
     if dest.is_empty() {
@@ -100,7 +100,7 @@ pub fn fs_uuid_for(dest: &str) -> Option<String> {
         .map(|(_, u)| u.clone())
 }
 
-// --- block-device candidates for the TUI destination picker (TODO #5b) ---
+// --- block-device candidates for the TUI destination picker (#5b) ---
 
 /// Root-free map of filesystem labels from udev's `/dev/disk/by-label`
 /// symlinks (canonical device path → label). World-readable, no blkid.

@@ -433,7 +433,7 @@ fn source_preflight(
                 }
                 _ => Vec::new(),
             };
-        // Swap-aware exclusion (TODO #8b): btrfs refuses CoW snapshots
+        // Swap-aware exclusion (#8b): btrfs refuses CoW snapshots
         // of subvolumes whose own tree holds an active swapfile (EBUSY
         // "Text file busy" — bedroom-PC `/swap`). Such targets are
         // skipped with a loud note instead of killing the run; they are

@@ -21,7 +21,7 @@ pub(crate) fn bash_aux(ctx: &GenCtx) -> String {
                         art = artifact, name = name, src = source, sv = subvol, rootnum = ctx.root_num
                     ));
                 }
-                // TODO #19: packaged-only day on the OS filesystem — create the
+                // #19: packaged-only day on the OS filesystem — create the
                 // subvolume on the OS disk and unpack the archive into it, so
                 // fstab's `subvol=<name>` resolves without any manual step.
                 AuxPlan::IntoRootPackaged { name, source, artifact, engine, subvol } => {
@@ -45,7 +45,7 @@ pub(crate) fn bash_aux(ctx: &GenCtx) -> String {
                     let devvar = format!("{safe}_DEV");
                     let mountpt = format!("/mnt/keel-{safe}");
                     // Named subvolume → receive + rename; top-level → receive +
-                    // flatten. A packaged artifact (TODO #19) skips the receive:
+                    // flatten. A packaged artifact (#19) skips the receive:
                     // create the subvolume (or unpack straight in, top-level) and
                     // unpack the archive into it.
                     let (place, miss) = if let Some(eng) = packaged {
@@ -256,7 +256,7 @@ mod tests {
 
     #[test]
     fn generated_script_freshfs_packaged_unpacks_into_resolved_mount() {
-        // TODO #19 + the $mountpt bug: a separate-device btrfs source captured
+        // #19 + the $mountpt bug: a separate-device btrfs source captured
         // only as squashfs must unpack into the RESOLVED mount point. The
         // template carries the mount point as a literal token — there is no
         // $mountpt bash variable, and a bare `$mountpt` expands to empty at
