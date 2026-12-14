@@ -55,6 +55,18 @@ struct Switch {
     scroll: usize,
 }
 
+/// What a name prompt's submit does (#18): the prompt primitive is shared —
+/// `n` seeds a brand-new profile, and saving a profile that has never been
+/// on disk asks for a name first (Kyo, 2026-12-14).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NamePurpose {
+    /// `n` flow: validate the name and seed a profile under `profiles/<name>.yaml`.
+    NewProfile,
+    /// Save flow: name the current never-on-disk profile, retarget it under
+    /// `profiles/<name>.yaml`, and save it there.
+    SaveAs,
+}
+
 /// New-profile name prompt (#18): a hand-rolled single-line text input —
 /// ratatui 0.29 has no input widget and keel adds no deps. Opened with `n`;
 /// Enter validates the name and seeds a profile under it, Esc cancels.
@@ -64,6 +76,7 @@ struct NamePrompt {
     title: String,
     chars: Vec<char>,
     cursor: usize,
+    purpose: NamePurpose,
 }
 
 #[derive(Debug, Clone)]
@@ -111,6 +124,11 @@ struct State {
     switcher: Option<Switch>,
     // new-profile name prompt (#18)
     name_prompt: Option<NamePrompt>,
+    // The loaded profile has never been on disk (seeded from detection):
+    // `s` asks for a name under profiles/ before writing instead of silently
+    // creating whatever path the session started with (Kyo, 2026-12-14).
+    // The `n` flow already named its profile up front → false.
+    needs_name: bool,
     profile_dirty: bool,
     // Targeted-save tracking (#18 Inc 4a): the top-level YAML nodes edited
     // in memory this session. `s` replaces exactly these nodes in the file
@@ -169,6 +187,7 @@ impl State {
             picker: None,
             switcher: None,
             name_prompt: None,
+            needs_name: false,
             profile_dirty: false,
             touched: BTreeSet::new(),
             seeded: None,
@@ -193,6 +212,7 @@ impl State {
         self.plan_err = None;
         self.profile_yaml = String::new();
         self.seeded = None;
+        self.needs_name = false;
         let ref_owned = self.active_ref.clone();
         match profile::load(ref_owned.as_deref()) {
             Ok((pp, prof)) => {
@@ -635,10 +655,13 @@ fn seed_suggested_into(st: &mut State, pp: PathBuf) {
     }
     match load_suggested_into(st, pp.clone()) {
         Err(e) => st.msg = e,
-        Ok(()) => st.msg = format!(
-            "seeded a starting profile from detection (unsaved) — [d] pick a destination, [s] save to {}",
-            pp.display()
-        ),
+        Ok(()) => {
+            // Never on disk yet — `s` will ask for a name under profiles/
+            // instead of silently creating the default profile.yaml (Kyo,
+            // 2026-12-14).
+            st.needs_name = true;
+            st.msg = "seeded a starting profile from detection (unsaved) — [d] pick a destination, [s] asks for a name and saves".into();
+        }
     }
 }
 
@@ -653,7 +676,41 @@ fn seed_suggested_into(st: &mut State, pp: PathBuf) {
 /// touched node was found in the original — there the header says comments
 /// are lost. Called by `s` only (a picker stamp never auto-saves — Kyo,
 /// 2026-12-13); no-ops when nothing is dirty.
+///
+/// Save-ask (Kyo, 2026-12-14): a profile that has never been on disk
+/// (`needs_name`, set by seeding from detection) is named before it is
+/// written — the prompt opens and [`save_profile_named`] retargets it under
+/// `profiles/<name>.yaml`. The default `profile.yaml` is only ever created
+/// by the CLI (`keel suggest > ~/.config/keel/profile.yaml`).
 fn save_profile(st: &mut State) {
+    let Some((pp, _)) = st.profile.clone() else {
+        st.msg = "no profile loaded".into();
+        return;
+    };
+    if !st.profile_dirty {
+        st.msg = "nothing to save — profile unchanged".into();
+        return;
+    }
+    // A profile that has never been on disk (seeded from detection) needs a
+    // name first — `s` opens the prompt instead of silently creating whatever
+    // path the session started with (Kyo, 2026-12-14). The `n` flow named
+    // its profile up front (needs_name=false) and saves straight through.
+    if !pp.exists() && st.needs_name {
+        st.name_prompt = Some(NamePrompt {
+            title: "name this new profile".into(),
+            chars: Vec::new(),
+            cursor: 0,
+            purpose: NamePurpose::SaveAs,
+        });
+        st.msg = "completely new profile — type a name, Enter saves it under profiles/, Esc cancels".into();
+        return;
+    }
+    write_profile_to_disk(st);
+}
+
+/// The write half of [`save_profile`]: guards re-checked, then the targeted
+/// node replacement over the file as written (or the seeded suggestion).
+fn write_profile_to_disk(st: &mut State) {
     let Some((pp, prof)) = st.profile.clone() else {
         st.msg = "no profile loaded".into();
         return;
@@ -714,6 +771,27 @@ fn save_profile(st: &mut State) {
         }
         Err(e) => st.msg = format!("save failed: {e}"),
     }
+}
+
+/// Save the current never-on-disk profile under a typed name (the save-ask
+/// flow, Kyo 2026-12-14): retarget it to `profiles/<name>.yaml`, point
+/// `active_ref` at the new file, clear the ask, and write. A taken target is
+/// refused — the prompt stays open so the user can pick another name; the
+/// profile is not retargeted and nothing is written.
+fn save_profile_named(st: &mut State, target: PathBuf) {
+    if st.profile.is_none() {
+        st.msg = "no profile loaded".into();
+        return;
+    }
+    if target.exists() {
+        st.msg = format!("`{}` already exists — pick another name", target.display());
+        return;
+    }
+    st.profile.as_mut().unwrap().0 = target.clone();
+    st.active_ref = Some(target.to_string_lossy().into_owned());
+    st.needs_name = false;
+    st.name_prompt = None;
+    write_profile_to_disk(st);
 }
 
 /// Open the destination picker: enumerate block devices root-free.
@@ -833,6 +911,9 @@ fn create_profile_named(st: &mut State, name: &str, target: PathBuf) {
         Err(e) => st.msg = e,
         Ok(()) => {
             st.name_prompt = None;
+            // The name was given up front — `s` saves straight through,
+            // no second ask (Kyo, 2026-12-14).
+            st.needs_name = false;
             st.msg = format!(
                 "new profile `{name}` seeded from detection (unsaved) — [s] saves to {}",
                 target.display()
@@ -1587,8 +1668,9 @@ fn render_name_prompt(f: &mut Frame, st: &State, area: ratatui::layout::Rect) {
     };
 
     let mut lines: Vec<Line> = Vec::new();
+    let verb = if np.purpose == NamePurpose::SaveAs { "saves" } else { "creates" };
     lines.push(Line::styled(
-        " new profile  —  Enter creates · Esc cancels ",
+        format!(" {}  —  Enter {verb} · Esc cancels ", np.title),
         Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
     ));
     lines.push(Line::from(Span::raw("")));
@@ -1622,10 +1704,15 @@ fn render_name_prompt(f: &mut Frame, st: &State, area: ratatui::layout::Rect) {
         "  name: ASCII letters, digits, - _ .  (one path component, no ..)",
         Style::default().fg(Color::DarkGray),
     ));
-    lines.push(Line::styled(
-        "  seeds from this host's detection — s saves it, r reloads discards",
-        Style::default().fg(Color::Cyan),
-    ));
+    let hint = match np.purpose {
+        NamePurpose::NewProfile => {
+            "  seeds from this host's detection — s saves it, r reloads discards"
+        }
+        NamePurpose::SaveAs => {
+            "  writes the unsaved profile under profiles/<name>.yaml — Esc keeps it unsaved"
+        }
+    };
+    lines.push(Line::styled(hint, Style::default().fg(Color::Cyan)));
 
     f.render_widget(
         Paragraph::new(lines).block(
@@ -1824,6 +1911,9 @@ fn run_loop(
         if st.name_prompt.is_some() {
             match ev.code {
                 KeyCode::Enter | KeyCode::Char('\r') | KeyCode::Char('\n') => {
+                    // Read purpose + buffer first — the match arms below take
+                    // `&mut st`.
+                    let purpose = st.name_prompt.as_ref().unwrap().purpose;
                     let raw: String = st.name_prompt.as_ref().unwrap().chars.iter().collect();
                     match valid_profile_name(&raw) {
                         // Invalid name: the prompt stays open with the buffer
@@ -1831,13 +1921,24 @@ fn run_loop(
                         Err(e) => st.msg = e,
                         Ok(clean) => {
                             let target = profile::named_path(&clean);
-                            create_profile_named(&mut st, &clean, target);
+                            match purpose {
+                                NamePurpose::NewProfile => {
+                                    create_profile_named(&mut st, &clean, target);
+                                }
+                                NamePurpose::SaveAs => save_profile_named(&mut st, target),
+                            }
                         }
                     }
                 }
                 KeyCode::Esc => {
+                    let purpose = st.name_prompt.as_ref().map(|np| np.purpose);
                     st.name_prompt = None;
-                    st.msg = "new profile cancelled".into();
+                    st.msg = match purpose {
+                        Some(NamePurpose::SaveAs) => {
+                            "save cancelled — the profile is still unsaved (s to retry)".into()
+                        }
+                        _ => "new profile cancelled".into(),
+                    };
                 }
                 KeyCode::Backspace => {
                     if let Some(np) = st.name_prompt.as_mut() {
@@ -1998,6 +2099,7 @@ fn run_loop(
                         title: "new profile".into(),
                         chars: Vec::new(),
                         cursor: 0,
+                        purpose: NamePurpose::NewProfile,
                     });
                 }
             }
@@ -2481,10 +2583,12 @@ retention:
     }
 
     /// Onboarding (#14) end-to-end: no profile → seed from detection →
-    /// stamp a destination → `s` writes it. The saved file must carry the
-    /// suggested YAML's comments (targeted edit on the seeded text, not a
-    /// lossy re-serialize) and the new destination. Seeds into a nested temp
-    /// dir that does NOT exist yet, so the parent-dir creation is exercised.
+    /// stamp a destination → `s` asks for a name (save-ask, Kyo 2026-12-14)
+    /// → the named save writes it. The saved file must carry the suggested
+    /// YAML's comments (targeted edit on the seeded text, not a lossy
+    /// re-serialize) and the new destination. The named target lives in a
+    /// nested temp dir that does NOT exist yet, so the parent-dir creation
+    /// is exercised; the original seed target is never written.
     #[test]
     fn onboarding_seed_stamp_save_preserves_suggest_comments() {
         let dir = std::env::temp_dir().join(format!("keel-tui-onboard-{}", std::process::id()));
@@ -2514,11 +2618,24 @@ retention:
             .candidates = vec![DestinationCandidate::Uuid { uuid: "ONBOARD-UUID".into() }];
         assert!(!pp.exists(), "stamping must NOT write to disk");
 
-        // `s` commits.
+        // `s` on a never-on-disk profile asks for a name first (Kyo,
+        // 2026-12-14) — nothing is written until the name is given.
+        assert!(st.needs_name, "a seeded profile has never been on disk");
         save_profile(&mut st);
+        assert!(st.name_prompt.is_some(), "saving a brand-new profile must ask for a name");
+        assert_eq!(st.name_prompt.as_ref().unwrap().purpose, NamePurpose::SaveAs);
+        assert!(!pp.exists(), "the ask must NOT write to the original target");
+        assert!(st.profile_dirty, "the ask must not clear dirty");
+
+        // Name it — the nested target keeps the mkdir -p coverage.
+        let named = dir.join("profiles").join("nested").join("onboard.yaml");
+        save_profile_named(&mut st, named.clone());
+        assert!(st.name_prompt.is_none(), "a successful save closes the prompt");
+        assert!(!st.needs_name, "a named save clears the ask");
         assert!(!st.profile_dirty, "save clears dirty");
-        assert!(pp.is_file(), "save must create the file (and parent dirs)");
-        let text = std::fs::read_to_string(&pp).unwrap();
+        assert!(!pp.exists(), "the unnamed original target must never be written");
+        assert!(named.is_file(), "save must create the file (and parent dirs)");
+        let text = std::fs::read_to_string(&named).unwrap();
         let reloaded: profile::Profile = serde_yaml::from_str(&text).unwrap();
         assert_eq!(
             reloaded.destination.candidates,
@@ -2718,6 +2835,7 @@ sources:
             title: "new profile".into(),
             chars: "work".chars().collect(),
             cursor: 4,
+            purpose: NamePurpose::NewProfile,
         });
         create_profile_named(&mut st, "work", target.clone());
 
@@ -2732,6 +2850,7 @@ sources:
         assert!(!target.exists(), "creation must NOT write to disk");
         assert!(st.msg.contains("seeded"), "msg must say seeded, got: {}", st.msg);
         assert!(st.seeded.is_some(), "the seeded YAML must be remembered for the save");
+        assert!(!st.needs_name, "the n flow named it up front — `s` must not re-ask");
 
         // `s` commits it (save_profile mkdir -p's the profiles/ dir).
         save_profile(&mut st);
@@ -2739,7 +2858,12 @@ sources:
         assert!(!st.profile_dirty, "save clears dirty");
 
         // Refusal 1: the name is taken — prompt stays open.
-        st.name_prompt = Some(NamePrompt { title: "new profile".into(), chars: vec![], cursor: 0 });
+        st.name_prompt = Some(NamePrompt {
+            title: "new profile".into(),
+            chars: vec![],
+            cursor: 0,
+            purpose: NamePurpose::NewProfile,
+        });
         create_profile_named(&mut st, "work", target.clone());
         assert!(st.name_prompt.is_some(), "refusal must keep the prompt open");
         assert!(st.msg.contains("already exists"), "got: {}", st.msg);
@@ -2751,6 +2875,61 @@ sources:
         assert!(st.name_prompt.is_some(), "dirty refusal must keep the prompt open");
         assert!(st.msg.contains("save (s) or discard"), "got: {}", st.msg);
         assert!(!other.exists(), "a refused create must not write");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Save-ask (#18, Kyo 2026-12-14): a profile that has never been on disk
+    /// (seeded from detection) must be named before `s` writes it — the ask
+    /// opens, nothing is written, a taken name is refused (prompt stays
+    /// open, no retarget), and the chosen name retargets + writes under
+    /// profiles/. A later `s` on the now-clean profile never re-asks.
+    #[test]
+    fn save_new_profile_asks_name_and_refuses_taken() {
+        let dir = std::env::temp_dir().join(format!("keel-tui-saveas-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pp = dir.join("missing.yaml");
+
+        let mut st = State::new(Some(pp.display().to_string()));
+        assert!(st.profile.is_none(), "must start with no profile");
+        seed_suggested_into(&mut st, pp.clone());
+        assert!(st.needs_name, "a seeded profile has never been on disk — it needs a name");
+
+        // `s` opens the ask instead of writing.
+        save_profile(&mut st);
+        assert!(st.name_prompt.is_some(), "s must ask for a name");
+        assert_eq!(st.name_prompt.as_ref().unwrap().purpose, NamePurpose::SaveAs);
+        assert!(!pp.exists(), "the ask must not write the original target");
+        assert!(st.profile_dirty, "the ask must not clear dirty");
+
+        // A taken name is refused — the prompt stays open for a retry.
+        let taken = dir.join("profiles").join("taken.yaml");
+        std::fs::create_dir_all(taken.parent().unwrap()).unwrap();
+        std::fs::write(&taken, "name: taken\n").unwrap();
+        save_profile_named(&mut st, taken.clone());
+        assert!(st.name_prompt.is_some(), "a refused save keeps the prompt open");
+        assert!(st.msg.contains("already exists"), "got: {}", st.msg);
+        assert_eq!(st.profile.as_ref().unwrap().0, pp, "a refused save must not retarget");
+
+        // A free name retargets, writes, and clears the ask.
+        let free = dir.join("profiles").join("fresh").join("ok.yaml");
+        save_profile_named(&mut st, free.clone());
+        assert!(st.name_prompt.is_none(), "success closes the prompt");
+        assert!(!st.needs_name, "a named save clears needs_name");
+        assert!(!st.profile_dirty, "save clears dirty");
+        assert!(free.is_file(), "the named target must be written");
+        assert!(!pp.exists(), "the original target must never be written");
+        assert_eq!(st.profile.as_ref().unwrap().0, free, "the profile must follow the new target");
+        assert_eq!(
+            st.active_ref,
+            Some(free.to_string_lossy().into_owned()),
+            "active_ref must follow the new target"
+        );
+
+        // A later `s` on the now-clean profile is a no-op, not a re-ask.
+        save_profile(&mut st);
+        assert!(st.name_prompt.is_none(), "a clean profile must never re-ask");
 
         std::fs::remove_dir_all(&dir).ok();
     }
