@@ -2448,7 +2448,7 @@ fn prune_old(plan: &Plan, keep: u32) -> Option<String> {
 }
 
 #[cfg(test)]
-mod skip_tests {
+mod tests {
     use super::*;
 
     /// Inactive sources (Kyo, 2026-12-14) are skipped in build_plan: they
@@ -2477,11 +2477,7 @@ mod skip_tests {
 
         std::fs::remove_dir_all(&dir).ok();
     }
-}
 
-#[cfg(test)]
-mod seal_tests {
-    use super::*;
 
     fn entry(engine: &str, rel: &str, ok: bool) -> crate::manifest::MethodEntry {
         crate::manifest::MethodEntry {
