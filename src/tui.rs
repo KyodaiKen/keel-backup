@@ -2439,7 +2439,7 @@ fn render_picker(f: &mut Frame, st: &State, area: ratatui::layout::Rect) {
         let dim = if sel { Color::White } else { Color::DarkGray };
         let mut spans: Vec<Span> = Vec::new();
         spans.push(Span::styled(
-            if sel { "▸ " } else { "   " },
+            if sel { "▸  " } else { "   " },
             Style::default().fg(Color::Yellow),
         ));
         if d.is_disk {
@@ -2546,7 +2546,7 @@ fn render_switcher(f: &mut Frame, st: &State, area: ratatui::layout::Rect) {
         let is_active = active_path.as_ref() == Some(&e.path);
         let mut spans: Vec<Span> = Vec::new();
         spans.push(Span::styled(
-            if sel { "▸ " } else { "   " },
+            if sel { "▸  " } else { "   " },
             Style::default().fg(Color::Yellow),
         ));
         spans.push(Span::styled(
@@ -2758,7 +2758,7 @@ fn render_field_editor(f: &mut Frame, st: &State, area: ratatui::layout::Rect) {
             let val_shown = if unset { "(unset)".to_string() } else { val };
             let mut spans: Vec<Span> = Vec::new();
             spans.push(Span::styled(
-                if sel { "▸ " } else { "   " },
+                if sel { "▸  " } else { "   " },
                 Style::default().fg(Color::Yellow),
             ));
             spans.push(Span::styled(
@@ -2804,7 +2804,7 @@ fn render_field_editor(f: &mut Frame, st: &State, area: ratatui::layout::Rect) {
             let val_shown = if unset { "(unset)".to_string() } else { val };
             let mut spans: Vec<Span> = Vec::new();
             spans.push(Span::styled(
-                if sel { "▸ " } else { "   " },
+                if sel { "▸  " } else { "   " },
                 Style::default().fg(Color::Yellow),
             ));
             spans.push(Span::styled(
@@ -2842,7 +2842,7 @@ fn render_field_editor(f: &mut Frame, st: &State, area: ratatui::layout::Rect) {
                 let sel = fields.len() + si == fe.sel;
                 let mut spans: Vec<Span> = Vec::new();
                 spans.push(Span::styled(
-                    if sel { "▸ " } else { "   " },
+                    if sel { "▸  " } else { "   " },
                     Style::default().fg(Color::Yellow),
                 ));
                 spans.push(Span::styled(
