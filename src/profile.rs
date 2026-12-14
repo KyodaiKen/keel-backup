@@ -920,7 +920,7 @@ pub fn load_env_file(path: &Path) -> Result<Vec<String>> {
 ///
 /// Returns `None` when `key:` is not found at top level (the caller then
 /// falls back to whole-document serialization).
-pub fn replace_top_level_node(text: &str, key: &str, value: &impl Serialize) -> Option<String> {
+pub fn replace_top_level_node(text: &str, key: &str, value: &(impl Serialize + ?Sized)) -> Option<String> {
     let prefix = format!("{key}:");
     let lines: Vec<&str> = text.split('\n').collect();
     // The key line: column 0, exactly `key:` or `key: <inline value>`.
@@ -950,9 +950,20 @@ pub fn replace_top_level_node(text: &str, key: &str, value: &impl Serialize) -> 
         j -= 1;
     }
     let body = serde_yaml::to_string(value).ok()?;
-    let mut out = vec![prefix];
-    for l in body.lines() {
-        out.push(if l.is_empty() { String::new() } else { format!("  {l}") });
+    let body_lines: Vec<&str> = body.lines().collect();
+    let mut out = Vec::new();
+    if body_lines.len() == 1 && !body_lines[0].trim().is_empty() {
+        // Scalar values stay inline (`key: value`) — block style
+        // (`key:\n  value`) parses identically but reads worse, and the
+        // name sync (Kyo, 2026-12-14) puts a scalar replacement in front
+        // of every first-time user. Multi-line renderings (maps/seqs and
+        // block scalars) keep the indented block form.
+        out.push(format!("{prefix} {}", body_lines[0].trim_end()));
+    } else {
+        out.push(prefix);
+        for l in body.lines() {
+            out.push(if l.is_empty() { String::new() } else { format!("  {l}") });
+        }
     }
     let mut result: Vec<&str> = lines[..i].to_vec();
     result.extend(out.iter().map(|s| s.as_str()));
@@ -1085,6 +1096,39 @@ retention:
         // Indented look-alikes deeper in the doc are not top-level keys.
         let orig = "name: x\nsources:\n  - path: /\n    destination: wrong\n";
         assert!(replace_top_level_node(orig, "destination", &dest).is_none());
+    }
+
+    /// Scalar replacements stay inline (`key: value`) while maps keep the
+    /// indented block form — the name sync (Kyo, 2026-12-14) makes the
+    /// scalar case the first thing a new user sees.
+    #[test]
+    fn replace_top_level_node_keeps_scalars_inline() {
+        let orig = "name: OLD\ndescription: x\n";
+        let out = replace_top_level_node(orig, "name", "NEW").unwrap();
+        assert!(out.starts_with("name: NEW\n"), "scalar must stay inline: {out}");
+        // A value needing quotes stays a valid single-line scalar
+        // (quote style is serde_yaml's business — assert shape, not style).
+        let out2 = replace_top_level_node(orig, "name", "a: b").unwrap();
+        let name_line = out2.lines().next().unwrap();
+        assert!(
+            name_line.starts_with("name: ") && name_line.len() > "name: ".len(),
+            "quoted scalar must stay inline: {out2}"
+        );
+        // Parse as a generic doc (Profile requires `destination`; this test
+        // only concerns the scalar line shape).
+        let re: serde_yaml::Value = serde_yaml::from_str(&out2).unwrap();
+        assert_eq!(re["name"].as_str(), Some("a: b"), "round-trip lost the value: {out2}");
+        // Maps keep the indented block form.
+        let dest = Destination {
+            candidates: vec![],
+            mount_point: "/mnt/b".into(),
+            backups_dir: "backups".into(),
+            min_free: None,
+        };
+        let orig3 = "name: x\ndestination:\n  mount_point: /old\n  backups_dir: old\n";
+        let out3 = replace_top_level_node(orig3, "destination", &dest).unwrap();
+        assert!(out3.contains("destination:\n  mount_point: /mnt/b"), "map must stay block: {out3}");
+        assert!(!out3.contains("/old"), "old destination must be gone: {out3}");
     }
 
     /// A cleared Option / emptied list means the node must go

@@ -147,6 +147,10 @@ struct State {
     // creating whatever path the session started with (Kyo, 2026-12-14).
     // The `n` flow already named its profile up front → false.
     needs_name: bool,
+    // Set once the settings editor applied the `name` field: a brand-new
+    // profile's internal name then stays as typed instead of following the
+    // file name (Kyo, 2026-12-14). Reset by reload() and by seeding.
+    name_set_in_editor: bool,
     profile_dirty: bool,
     // Targeted-save tracking (#18 Inc 4a): the top-level YAML nodes edited
     // in memory this session. `s` replaces exactly these nodes in the file
@@ -207,6 +211,7 @@ impl State {
             name_prompt: None,
             field_editor: None,
             needs_name: false,
+            name_set_in_editor: false,
             profile_dirty: false,
             touched: BTreeSet::new(),
             seeded: None,
@@ -232,7 +237,9 @@ impl State {
         self.profile_yaml = String::new();
         self.seeded = None;
         self.needs_name = false;
-        // The editor's fields/values belong to the profile being replaced.
+        // The editor's fields/values belong to the profile being replaced —
+        // including an explicitly typed name (name-sync, Kyo 2026-12-14).
+        self.name_set_in_editor = false;
         self.field_editor = None;
         let ref_owned = self.active_ref.clone();
         match profile::load(ref_owned.as_deref()) {
@@ -658,6 +665,9 @@ fn load_suggested_into(st: &mut State, pp: PathBuf) -> Result<(), String> {
     st.profile = Some((pp.clone(), prof));
     st.profile_err = None;
     st.seeded = Some(sug.yaml);
+    // Fresh profile: any name set in the editor belonged to the profile
+    // being replaced (name-sync, Kyo 2026-12-14).
+    st.name_set_in_editor = false;
     st.profile_dirty = true; // seeded — not on disk until saved
     st.active_ref = Some(pp.to_string_lossy().into_owned());
     // Onboarding stamps a destination next, so the seeded profile's save is
@@ -825,7 +835,27 @@ fn save_profile_named(st: &mut State, target: PathBuf) {
     st.active_ref = Some(target.to_string_lossy().into_owned());
     st.needs_name = false;
     st.name_prompt = None;
+    // A brand-new profile's internal name follows the file name — unless the
+    // settings editor set one explicitly (Kyo, 2026-12-14).
+    if let Some(stem) = target.file_stem().map(|s| s.to_string_lossy().into_owned()) {
+        sync_new_profile_name(st, &stem);
+    }
     write_profile_to_disk(st);
+}
+
+/// Give a brand-new profile the name `name` — unless the user set the name
+/// explicitly in the settings editor (Kyo, 2026-12-14: sync only when no
+/// name was set in the editor). The `name` node is marked touched so the
+/// targeted save actually writes the synced name into the file (the seeded
+/// suggestion carries the detection hostname otherwise).
+fn sync_new_profile_name(st: &mut State, name: &str) {
+    if st.name_set_in_editor {
+        return;
+    }
+    if let Some((_, prof)) = st.profile.as_mut() {
+        prof.name = name.to_string();
+    }
+    st.touched.insert("name");
 }
 
 /// Open the destination picker: enumerate block devices root-free.
@@ -948,6 +978,10 @@ fn create_profile_named(st: &mut State, name: &str, target: PathBuf) {
             // The name was given up front — `s` saves straight through,
             // no second ask (Kyo, 2026-12-14).
             st.needs_name = false;
+            // The typed name IS the profile's name (sync rule of Kyo
+            // 2026-12-14; the dirty-guard above makes an editor-set name
+            // impossible here, the helper checks anyway).
+            sync_new_profile_name(st, &name);
             st.msg = format!(
                 "new profile `{name}` seeded from detection (unsaved) — [s] saves to {}",
                 target.display()
@@ -1226,6 +1260,11 @@ fn apply_field_edit(st: &mut State) {
     }
     st.profile_dirty = true;
     st.touched.insert(node);
+    if id == FieldId::Name {
+        // An explicitly typed name outranks the file-name sync (Kyo,
+        // 2026-12-14).
+        st.name_set_in_editor = true;
+    }
     let shown = if raw.trim().is_empty() { "(unset)".to_string() } else { raw.trim().to_string() };
     st.msg = format!("{label} = {shown} — [s] saves it, [r] reloads discards");
     if let Some(fe) = st.field_editor.as_mut() {
@@ -3522,9 +3561,82 @@ sources:
             "active_ref must follow the new target"
         );
 
+        // Name sync (Kyo, 2026-12-14): the file name (without extension)
+        // becomes the profile's internal name — the seeded detection name
+        // is replaced on the save-ask path.
+        let saved: profile::Profile =
+            serde_yaml::from_str(&std::fs::read_to_string(&free).unwrap()).unwrap();
+        assert_eq!(saved.name, "ok", "the save-ask name must sync into the profile");
+
         // A later `s` on the now-clean profile is a no-op, not a re-ask.
         save_profile(&mut st);
         assert!(st.name_prompt.is_none(), "a clean profile must never re-ask");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Name sync (Kyo, 2026-12-14): a brand-new profile's internal `name`
+    /// follows the file name (without extension) — unless the settings editor
+    /// set a name explicitly. The `n` flow syncs up front; the save-ask path
+    /// syncs at save time (covered in the ask test); an editor-set name
+    /// outranks both; reload() clears the flag.
+    #[test]
+    fn new_profile_name_syncs_to_file_unless_set_in_editor() {
+        let dir = std::env::temp_dir().join(format!("keel-tui-namesync-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // --- The `n` flow: the typed name becomes the profile's name -------
+        let mut st = State::new(Some(dir.join("missing.yaml").display().to_string()));
+        assert!(st.profile.is_none());
+        let target = dir.join("profiles").join("syncme.yaml");
+        st.name_prompt = Some(NamePrompt {
+            title: "new profile".into(),
+            chars: "syncme".chars().collect(),
+            cursor: 6,
+            purpose: NamePurpose::NewProfile,
+        });
+        create_profile_named(&mut st, "syncme", target.clone());
+        assert_eq!(
+            st.profile.as_ref().unwrap().1.name,
+            "syncme",
+            "the typed name must sync immediately"
+        );
+        assert!(
+            st.touched.contains("name"),
+            "the sync must mark the name node for the targeted save"
+        );
+        save_profile(&mut st);
+        let text = std::fs::read_to_string(&target).unwrap();
+        let re: profile::Profile = serde_yaml::from_str(&text).unwrap();
+        assert_eq!(re.name, "syncme", "the file must carry the synced name, got:\n{text}");
+
+        // --- The editor outranks the sync ----------------------------------
+        let pp2 = dir.join("missing2.yaml");
+        let mut st2 = State::new(Some(pp2.display().to_string()));
+        seed_suggested_into(&mut st2, pp2.clone());
+        assert!(st2.needs_name);
+        open_field_editor(&mut st2);
+        let fields = visible_fields(&st2.profile.as_ref().unwrap().1);
+        let nidx = fields.iter().position(|f| f.id == FieldId::Name).unwrap();
+        st2.field_editor.as_mut().unwrap().sel = nidx;
+        st2.field_editor.as_mut().unwrap().editing = Some(FieldId::Name);
+        st2.field_editor.as_mut().unwrap().chars = "My Custom Name".chars().collect();
+        st2.field_editor.as_mut().unwrap().cursor = "My Custom Name".chars().count();
+        apply_field_edit(&mut st2);
+        assert!(st2.name_set_in_editor, "applying the name field must set the flag");
+        let target2 = dir.join("profiles").join("other.yaml");
+        save_profile_named(&mut st2, target2.clone());
+        let text2 = std::fs::read_to_string(&target2).unwrap();
+        let re2: profile::Profile = serde_yaml::from_str(&text2).unwrap();
+        assert_eq!(
+            re2.name, "My Custom Name",
+            "an editor-set name must survive the save-ask sync, got:\n{text2}"
+        );
+
+        // --- reload() clears the flag (the name belonged to the old profile)
+        st2.reload();
+        assert!(!st2.name_set_in_editor, "reload must clear the editor-set name flag");
 
         std::fs::remove_dir_all(&dir).ok();
     }
