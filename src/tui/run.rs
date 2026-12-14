@@ -1,0 +1,728 @@
+//! Terminal lifecycle: `run_app` sets up raw mode / alt screen and
+//! drives `run_loop` (input -> events -> redraw) until quit.
+
+use std::io::{self, Stdout};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use anyhow::{Context, Result};
+use crossterm::event::{self, Event, KeyCode, KeyEventKind};
+use crossterm::execute;
+use crossterm::terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen};
+use ratatui::backend::CrosstermBackend;
+use ratatui::Terminal;
+use crate::profile;
+use crate::tui::events::{elevate_auth, finish_run, spawn_elevated_run, spawn_run};
+use crate::tui::field_editor::{apply_field_edit, open_field_editor};
+use crate::tui::fields::{FieldId, field_value, visible_fields};
+use crate::tui::profile_save::{save_profile, save_profile_named};
+use crate::tui::profiles::{create_profile_named, open_picker, open_switcher, picker_stamp, seed_suggested, switch_to_profile, valid_profile_name};
+use crate::tui::render::{render, toggle_active_source};
+use crate::tui::srcdrill::{apply_src_field_edit, apply_src_list_edit, back_from_source, begin_src_edit, drill_into_source};
+use crate::tui::srcfields::src_fields;
+use crate::tui::srcpickers::list_toggle;
+use crate::tui::state::{NamePrompt, NamePurpose, State};
+
+/// What ended the event loop: the user quit, or they confirmed a run while
+/// unprivileged and the terminal needs to be free for `sudo -v` (#11).
+pub(crate) enum LoopAction {
+    Quit,
+    Elevate,
+}
+
+pub fn run_app(profile_ref: Option<String>) -> Result<()> {
+    let shared = Arc::new(Mutex::new(State::new(profile_ref.clone())));
+
+    // Onboarding (#14): a truly fresh machine — no default profile AND no
+    // named profiles — gets a starting profile seeded from detection
+    // automatically: in memory only, never written (the quit guard + `s`
+    // protect it). A machine that already has profiles (even named ones the
+    // default lookup doesn't load, or a broken profile) is left alone: an
+    // explicit --profile that's missing is the user's to fix, and a profile
+    // that exists but fails to parse must surface its error.
+    if profile_ref.is_none() && !profile::has_any() {
+        let mut guard = shared.lock().expect("state lock");
+        seed_suggested(&mut guard);
+    }
+
+    loop {
+        enable_raw_mode().context("enabling raw mode (is this a terminal?)")?;
+        let mut stdout: Stdout = io::stdout();
+        execute!(stdout, EnterAlternateScreen)?;
+        let backend = CrosstermBackend::new(stdout);
+        let mut term = Terminal::new(backend)?;
+
+        let result = run_loop(&mut term, &shared);
+
+        let _ = term.show_cursor();
+        execute!(term.backend_mut(), LeaveAlternateScreen)?;
+        disable_raw_mode()?;
+        let action = result?;
+
+        match action {
+            LoopAction::Quit => return Ok(()),
+            LoopAction::Elevate => {
+                // #11: the terminal is free — `sudo -v` gets a clean password
+                // prompt (no raw mode, no alt screen). On success, re-enter
+                // the loop and auto-start the elevated run (no second
+                // confirmation). The State survives the teardown, so nothing
+                // is lost. On failure, elevate_auth already logged the
+                // reason — the loop just re-enters with the note visible.
+                if elevate_auth(&shared) {
+                    shared.lock().expect("state lock").pending_elevated = true;
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn run_loop(
+    term: &mut Terminal<CrosstermBackend<Stdout>>,
+    shared: &Arc<Mutex<State>>,
+) -> Result<LoopAction> {
+    loop {
+        // #11: `sudo -v` succeeded and run_app re-entered the loop — start
+        // the elevated run now (no second confirmation).
+        let want_elevated = {
+            let mut st = shared.lock().expect("state lock");
+            let w = st.pending_elevated;
+            st.pending_elevated = false;
+            w
+        };
+        if want_elevated {
+            if let Err(e) = spawn_elevated_run(shared.clone()) {
+                let r: anyhow::Result<()> = Err(e);
+                let mut st = shared.lock().expect("state lock");
+                finish_run(&mut st, &r);
+            }
+            continue;
+        }
+
+        term.draw(|f| render(f, &shared.lock().expect("state lock")))?;
+
+        if !event::poll(Duration::from_millis(60))? {
+            continue;
+        }
+        let ev = match event::read()? {
+            Event::Key(k) if k.kind == KeyEventKind::Press => k,
+            _ => continue,
+        };
+
+        let mut st = shared.lock().expect("state lock");
+
+        // destination picker layer (#5b) — swallows its own keys first, so
+        // q/Esc close the picker instead of quitting.
+        if st.picker.is_some() {
+            match ev.code {
+                KeyCode::Up => {
+                    if let Some(p) = st.picker.as_mut() {
+                        if p.sel > 0 {
+                            p.sel -= 1;
+                        }
+                        if p.sel < p.scroll {
+                            p.scroll = p.sel;
+                        }
+                    }
+                }
+                KeyCode::Down => {
+                    if let Some(p) = st.picker.as_mut() {
+                        if p.sel + 1 < p.devices.len() {
+                            p.sel += 1;
+                        }
+                        // heuristic window (clamped at render), mirrors caps
+                        if p.sel >= p.scroll + 12 {
+                            p.scroll = p.sel;
+                        }
+                    }
+                }
+                // Some terminals/SSH stacks report Enter as CR/LF — accept all.
+                KeyCode::Enter | KeyCode::Char('\r') | KeyCode::Char('\n') => {
+                    picker_stamp(&mut st)
+                }
+                KeyCode::Char('q') | KeyCode::Char('Q') | KeyCode::Esc => {
+                    st.picker = None;
+                    st.msg = "destination picker closed".into();
+                }
+                _ => {
+                    // Never swallow keys silently — the picker used to eat
+                    // everything, which made `s` look broken while it was open.
+                    st.msg = "picker open — ↑↓ move · Enter stamps (unsaved, s to save) · Esc/q close".into();
+                }
+            }
+            continue;
+        }
+
+        // profile switcher layer (#18) — same swallow-first pattern.
+        if st.switcher.is_some() {
+            match ev.code {
+                KeyCode::Up => {
+                    if let Some(sw) = st.switcher.as_mut() {
+                        if sw.sel > 0 {
+                            sw.sel -= 1;
+                        }
+                        if sw.sel < sw.scroll {
+                            sw.scroll = sw.sel;
+                        }
+                    }
+                }
+                KeyCode::Down => {
+                    if let Some(sw) = st.switcher.as_mut() {
+                        if let Some(last) = sw.entries.len().checked_sub(1) {
+                            if sw.sel < last {
+                                sw.sel += 1;
+                            }
+                        }
+                        if sw.sel >= sw.scroll + 10 {
+                            sw.scroll = sw.sel;
+                        }
+                    }
+                }
+                // Some terminals/SSH stacks report Enter as CR/LF — accept all.
+                KeyCode::Enter | KeyCode::Char('\r') | KeyCode::Char('\n') => {
+                    switch_to_profile(&mut st);
+                }
+                KeyCode::Char('q') | KeyCode::Char('Q') | KeyCode::Esc => {
+                    st.switcher = None;
+                    st.msg = "profile switcher closed".into();
+                }
+                _ => {
+                    st.msg = "switcher open — ↑↓ move · Enter switches · Esc/q close".into();
+                }
+            }
+            continue;
+        }
+
+        // new-profile name prompt (#18) — hand-rolled text input, BEFORE the
+        // quit handler so Esc cancels the prompt instead of quitting, and `q`
+        // types as a letter. Enter/CR/LF are matched before the generic Char
+        // arm, so they submit instead of typing.
+        if st.name_prompt.is_some() {
+            match ev.code {
+                KeyCode::Enter | KeyCode::Char('\r') | KeyCode::Char('\n') => {
+                    // Read purpose + buffer first — the match arms below take
+                    // `&mut st`.
+                    let purpose = st.name_prompt.as_ref().unwrap().purpose;
+                    let raw: String = st.name_prompt.as_ref().unwrap().chars.iter().collect();
+                    match valid_profile_name(&raw) {
+                        // Invalid name: the prompt stays open with the buffer
+                        // intact — the message explains why.
+                        Err(e) => st.msg = e,
+                        Ok(clean) => {
+                            let target = profile::named_path(&clean);
+                            match purpose {
+                                NamePurpose::NewProfile => {
+                                    create_profile_named(&mut st, &clean, target);
+                                }
+                                NamePurpose::SaveAs => save_profile_named(&mut st, target),
+                            }
+                        }
+                    }
+                }
+                KeyCode::Esc => {
+                    let purpose = st.name_prompt.as_ref().map(|np| np.purpose);
+                    st.name_prompt = None;
+                    st.msg = match purpose {
+                        Some(NamePurpose::SaveAs) => {
+                            "save cancelled — the profile is still unsaved (s to retry)".into()
+                        }
+                        _ => "new profile cancelled".into(),
+                    };
+                }
+                KeyCode::Backspace => {
+                    if let Some(np) = st.name_prompt.as_mut() {
+                        if np.cursor > 0 {
+                            np.chars.remove(np.cursor - 1);
+                            np.cursor -= 1;
+                        }
+                    }
+                }
+                KeyCode::Delete => {
+                    if let Some(np) = st.name_prompt.as_mut() {
+                        if np.cursor < np.chars.len() {
+                            np.chars.remove(np.cursor);
+                        }
+                    }
+                }
+                KeyCode::Left => {
+                    if let Some(np) = st.name_prompt.as_mut() {
+                        np.cursor = np.cursor.saturating_sub(1);
+                    }
+                }
+                KeyCode::Right => {
+                    if let Some(np) = st.name_prompt.as_mut() {
+                        if np.cursor < np.chars.len() {
+                            np.cursor += 1;
+                        }
+                    }
+                }
+                KeyCode::Home => {
+                    if let Some(np) = st.name_prompt.as_mut() {
+                        np.cursor = 0;
+                    }
+                }
+                KeyCode::End => {
+                    if let Some(np) = st.name_prompt.as_mut() {
+                        np.cursor = np.chars.len();
+                    }
+                }
+                // Generic character LAST: Enter/CR/LF above matched first,
+                // so everything else types.
+                KeyCode::Char(c) => {
+                    if let Some(np) = st.name_prompt.as_mut() {
+                        np.chars.insert(np.cursor.min(np.chars.len()), c);
+                        np.cursor += 1;
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+
+        // settings field editor (#18 Inc 4b + 4c) — swallows its own keys:
+        // list mode navigates, edit mode types. Before the quit handler so
+        // `q` closes the editor instead of quitting, and Esc steps back
+        // instead of quitting.
+        if st.field_editor.is_some() {
+            // List-mode picker (Inc 4d): ↑↓ move, space toggles (multi) /
+            // picks (single), Enter applies, Esc cancels. Swallows every
+            // key while open — `q` must not close the editor mid-pick.
+            let in_list = st
+                .field_editor
+                .as_ref()
+                .map(|fe| fe.list_edit.is_some())
+                .unwrap_or(false);
+            if in_list {
+                match ev.code {
+                    KeyCode::Up => {
+                        if let Some(fe) = st.field_editor.as_mut() {
+                            if let Some(le) = &mut fe.list_edit {
+                                le.sel = le.sel.saturating_sub(1);
+                            }
+                        }
+                    }
+                    KeyCode::Down => {
+                        if let Some(fe) = st.field_editor.as_mut() {
+                            if let Some(le) = &mut fe.list_edit {
+                                if le.sel + 1 < le.options.len() {
+                                    le.sel += 1;
+                                }
+                            }
+                        }
+                    }
+                    KeyCode::Char(' ') => {
+                        let multi = st
+                            .field_editor
+                            .as_ref()
+                            .and_then(|fe| fe.list_edit.as_ref())
+                            .map(|le| le.multi)
+                            .unwrap_or(false);
+                        if multi {
+                            if let Some(fe) = st.field_editor.as_mut() {
+                                if let Some(le) = &mut fe.list_edit {
+                                    list_toggle(le, le.sel);
+                                }
+                            }
+                        } else {
+                            // single mode: space = pick the highlighted row.
+                            apply_src_list_edit(&mut st);
+                        }
+                    }
+                    KeyCode::Enter | KeyCode::Char('\r') | KeyCode::Char('\n') => {
+                        apply_src_list_edit(&mut st);
+                    }
+                    KeyCode::Esc => {
+                        if let Some(fe) = st.field_editor.as_mut() {
+                            fe.list_edit = None;
+                        }
+                        st.msg = "pick cancelled".into();
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            // Input mode covers BOTH editors: static field (4b) and source
+            // field (4c) share the same chars buffer.
+            let editing = st
+                .field_editor
+                .as_ref()
+                .map(|fe| fe.editing.is_some() || fe.src_editing.is_some())
+                .unwrap_or(false);
+            if editing {
+                match ev.code {
+                    KeyCode::Enter | KeyCode::Char('\r') | KeyCode::Char('\n') => {
+                        // Static field vs source field — each applies its own way.
+                        let is_src = st
+                            .field_editor
+                            .as_ref()
+                            .map(|fe| fe.src_editing.is_some())
+                            .unwrap_or(false);
+                        if is_src {
+                            apply_src_field_edit(&mut st);
+                        } else {
+                            apply_field_edit(&mut st);
+                        }
+                    }
+                    KeyCode::Esc => {
+                        if let Some(fe) = st.field_editor.as_mut() {
+                            fe.editing = None;
+                            fe.src_editing = None;
+                            fe.chars.clear();
+                            fe.cursor = 0;
+                        }
+                        st.msg = "edit cancelled".into();
+                    }
+                    KeyCode::Backspace => {
+                        if let Some(fe) = st.field_editor.as_mut() {
+                            if fe.cursor > 0 {
+                                fe.chars.remove(fe.cursor - 1);
+                                fe.cursor -= 1;
+                            }
+                        }
+                    }
+                    KeyCode::Delete => {
+                        if let Some(fe) = st.field_editor.as_mut() {
+                            if fe.cursor < fe.chars.len() {
+                                fe.chars.remove(fe.cursor);
+                            }
+                        }
+                    }
+                    KeyCode::Left => {
+                        if let Some(fe) = st.field_editor.as_mut() {
+                            fe.cursor = fe.cursor.saturating_sub(1);
+                        }
+                    }
+                    KeyCode::Right => {
+                        if let Some(fe) = st.field_editor.as_mut() {
+                            if fe.cursor < fe.chars.len() {
+                                fe.cursor += 1;
+                            }
+                        }
+                    }
+                    KeyCode::Home => {
+                        if let Some(fe) = st.field_editor.as_mut() {
+                            fe.cursor = 0;
+                        }
+                    }
+                    KeyCode::End => {
+                        if let Some(fe) = st.field_editor.as_mut() {
+                            fe.cursor = fe.chars.len();
+                        }
+                    }
+                    // Generic character LAST: Enter/CR/LF above matched first,
+                    // so everything else types.
+                    KeyCode::Char(c) => {
+                        if let Some(fe) = st.field_editor.as_mut() {
+                            fe.chars.insert(fe.cursor.min(fe.chars.len()), c);
+                            fe.cursor += 1;
+                        }
+                    }
+                    _ => {}
+                }
+            } else {
+                match ev.code {
+                    KeyCode::Up => {
+                        if let Some(fe) = st.field_editor.as_mut() {
+                            if fe.sel > 0 {
+                                fe.sel -= 1;
+                            }
+                            if fe.sel < fe.scroll {
+                                fe.scroll = fe.sel;
+                            }
+                        }
+                    }
+                    KeyCode::Down => {
+                        // Clamp to the last selectable row: the drilled
+                        // source's fields, or the main list's fields +
+                        // source rows (the borg fields are hidden without a
+                        // borg method).
+                        let last = match (
+                            st.profile.as_ref(),
+                            st.field_editor.as_ref().and_then(|fe| fe.drill),
+                        ) {
+                            (Some((_, p)), Some(idx)) => p
+                                .sources
+                                .get(idx)
+                                .map(|s| src_fields(s).len())
+                                .unwrap_or(0),
+                            (Some((_, p)), None) => visible_fields(p).len() + p.sources.len(),
+                            (None, _) => 0,
+                        };
+                        if let Some(fe) = st.field_editor.as_mut() {
+                            if last > 0 && fe.sel + 1 < last {
+                                fe.sel += 1;
+                            }
+                            if fe.sel >= fe.scroll + 10 {
+                                fe.scroll = fe.sel;
+                            }
+                        }
+                    }
+                    KeyCode::Enter | KeyCode::Char('\r') | KeyCode::Char('\n') => {
+                        let drilling = st
+                            .field_editor
+                            .as_ref()
+                            .map(|fe| fe.drill.is_some())
+                            .unwrap_or(false);
+                        if drilling {
+                            // Drill-down list: Enter edits the source field.
+                            begin_src_edit(&mut st);
+                        } else {
+                            // Main list: sel < nfields edits a static
+                            // field; past that, drill into the source row.
+                            let nfields = st
+                                .profile
+                                .as_ref()
+                                .map(|(_, p)| visible_fields(p).len())
+                                .unwrap_or(0);
+                            let sel = st.field_editor.as_ref().map(|fe| fe.sel).unwrap_or(0);
+                            if sel < nfields {
+                                // Start editing: prefill with the current
+                                // value (owned snapshot first — the
+                                // plan-borrow pattern).
+                                let stage_val = st
+                                    .field_editor
+                                    .as_ref()
+                                    .and_then(|fe| fe.borg_stage.clone());
+                                let prefill: Option<(FieldId, String)> = st
+                                    .profile
+                                    .as_ref()
+                                    .and_then(|(_, p)| {
+                                        let fields = visible_fields(p);
+                                        let f = fields.get(sel.min(fields.len().saturating_sub(1)))?;
+                                        Some((f.id, field_value(f.id, p, stage_val.as_ref())))
+                                    });
+                                match prefill {
+                                    Some((id, val)) => {
+                                        if let Some(fe) = st.field_editor.as_mut() {
+                                            fe.editing = Some(id);
+                                            fe.chars = val.chars().collect();
+                                            fe.cursor = fe.chars.len();
+                                        }
+                                    }
+                                    None => {
+                                        st.msg = "no profile loaded — nothing to edit".into();
+                                        st.field_editor = None;
+                                    }
+                                }
+                            } else {
+                                drill_into_source(&mut st, sel - nfields);
+                            }
+                        }
+                    }
+                    KeyCode::Esc => {
+                        let drilling = st
+                            .field_editor
+                            .as_ref()
+                            .map(|fe| fe.drill.is_some())
+                            .unwrap_or(false);
+                        if drilling {
+                            back_from_source(&mut st);
+                        } else {
+                            st.field_editor = None;
+                            st.msg = "settings editor closed".into();
+                        }
+                    }
+                    KeyCode::Char('q') | KeyCode::Char('Q') => {
+                        st.field_editor = None;
+                        st.msg = "settings editor closed".into();
+                    }
+                    _ => {}
+                }
+            }
+            continue;
+        }
+
+        // quit handling (double-press guard while running)
+        if ev.code == KeyCode::Char('q') || ev.code == KeyCode::Esc {
+            if st.running && !st.quit_confirm {
+                st.quit_confirm = true;
+                st.msg = "abort the running backup? press q again to confirm, any key to cancel".into();
+                continue;
+            }
+            // Unsaved-profile guard: reachable whenever the user stamped a
+            // destination (or otherwise edited) without pressing `s`. Never
+            // lose a change silently.
+            if !st.running && st.profile_dirty && !st.quit_confirm {
+                st.quit_confirm = true;
+                st.msg = "unsaved profile changes — press s to save, or q again to discard and quit".into();
+                continue;
+            }
+            if !st.running || st.quit_confirm {
+                if st.running {
+                    // Thread keeps running in the background; we just leave the UI.
+                }
+                drop(st);
+                return Ok(LoopAction::Quit);
+            }
+            st.quit_confirm = false;
+            continue;
+        }
+        st.quit_confirm = false;
+
+        // confirmation layer
+        if st.confirm_start {
+            match ev.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    if !st.is_root {
+                        // #11: the run needs root — don't spawn one that would
+                        // just fail the root check; hand the terminal to
+                        // `sudo -v` instead. The child re-reads the profile
+                        // from disk, so unsaved edits would be silently
+                        // ignored — guard, same philosophy as the quit guard.
+                        if st.profile_dirty {
+                            // Close the confirm layer too — while it's open it
+                            // swallows `s`, so the user couldn't save from here.
+                            st.confirm_start = false;
+                            st.msg = "save (s) or discard profile changes before elevating — the elevated run reads the saved profile".into();
+                            continue;
+                        }
+                        return Ok(LoopAction::Elevate);
+                    }
+                    let shared_c = shared.clone();
+                    drop(st);
+                    spawn_run(shared_c)?;
+                    continue;
+                }
+                KeyCode::Char('n') | KeyCode::Esc => {
+                    st.confirm_start = false;
+                    st.msg = "start cancelled".into();
+                    continue;
+                }
+                _ => continue,
+            }
+        }
+
+        match ev.code {
+            KeyCode::Char('1') => st.tab = 0,
+            KeyCode::Char('2') => st.tab = 1,
+            KeyCode::Char('3') => st.tab = 2,
+            KeyCode::Char('4') => st.tab = 3,
+            KeyCode::Left => st.tab = (st.tab + 3) % 4,
+            KeyCode::Right => st.tab = (st.tab + 1) % 4,
+            KeyCode::Tab => st.tab = (st.tab + 1) % 4,
+            KeyCode::BackTab => st.tab = (st.tab + 3) % 4,
+
+            KeyCode::Char('i') | KeyCode::Char('I') => {
+                st.cap_show_hidden = !st.cap_show_hidden;
+                st.cap_sel = 0;
+                st.cap_scroll = 0;
+            }
+            KeyCode::Char('r') | KeyCode::Char('R') => {
+                if !st.running {
+                    let dirty = st.profile_dirty;
+                    st.reload();
+                    st.msg = if dirty {
+                        "profile reloaded — unsaved changes discarded".into()
+                    } else {
+                        "profile reloaded".into()
+                    };
+                }
+            }
+            KeyCode::Char('d') | KeyCode::Char('D') => {
+                if !st.running {
+                    open_picker(&mut st);
+                }
+            }
+            KeyCode::Char('o') | KeyCode::Char('O') => {
+                if !st.running {
+                    seed_suggested(&mut st);
+                }
+            }
+            // Profile switcher (#18): list + load another profile.
+            KeyCode::Char('p') | KeyCode::Char('P') => {
+                if !st.running {
+                    open_switcher(&mut st);
+                }
+            }
+            // New named profile (#18): type a name, seed from detection.
+            KeyCode::Char('n') | KeyCode::Char('N') => {
+                if !st.running && st.name_prompt.is_none() {
+                    st.name_prompt = Some(NamePrompt {
+                        title: "new profile".into(),
+                        chars: Vec::new(),
+                        cursor: 0,
+                        purpose: NamePurpose::NewProfile,
+                    });
+                }
+            }
+            // Settings field editor (#18 Inc 4b): edit profile fields in place.
+            KeyCode::Char('e') | KeyCode::Char('E') => {
+                if !st.running && st.field_editor.is_none() {
+                    open_field_editor(&mut st);
+                }
+            }
+            // Plan-tab checkbox (Kyo, 2026-12-14): space/x toggles the
+            // `active` flag of the source under the cursor — inactive sources
+            // stay in the profile but are skipped by the plan + run
+            // (s saves the flag, r reloads discards).
+            KeyCode::Char(' ') | KeyCode::Char('x') | KeyCode::Char('X') => {
+                if st.tab == 1 && !st.running {
+                    toggle_active_source(&mut st);
+                }
+            }
+            KeyCode::Char('s') | KeyCode::Char('S') => {
+                if !st.running {
+                    save_profile(&mut st);
+                }
+            }
+            KeyCode::Up => {
+                if st.tab == 0 {
+                    if st.cap_sel > 0 {
+                        st.cap_sel -= 1;
+                    }
+                    if st.cap_sel < st.cap_scroll {
+                        st.cap_scroll = st.cap_sel;
+                    }
+                } else if st.tab == 1 {
+                    if st.plan_sel > 0 {
+                        st.plan_sel -= 1;
+                    }
+                } else if st.tab == 2 {
+                    st.profile_scroll = st.profile_scroll.saturating_sub(1);
+                } else if st.tab == 3 {
+                    if st.log_scroll == usize::MAX {
+                        // was following the bottom → jump there, then step up one
+                        st.log_scroll = st.events.len().saturating_sub(1);
+                    } else {
+                        st.log_scroll = st.log_scroll.saturating_sub(1);
+                    }
+                }
+            }
+            KeyCode::Down => {
+                if st.tab == 0 {
+                    let vis = st.visible_cap_idx();
+                    if st.cap_sel + 1 < vis.len() {
+                        st.cap_sel += 1;
+                    }
+                    let inner_h = 30; // good enough heuristic; clamped at render
+                    if st.cap_sel >= st.cap_scroll + inner_h {
+                        st.cap_scroll = st.cap_sel;
+                    }
+                } else if st.tab == 1 {
+                    if let Some(p) = &st.plan {
+                        if st.plan_sel + 1 < p.items.len() + p.skipped.len() {
+                            st.plan_sel += 1;
+                        }
+                    }
+                } else if st.tab == 2 {
+                    st.profile_scroll += 1;
+                } else if st.tab == 3 {
+                    st.log_scroll = usize::MAX; // follow to bottom
+                }
+            }
+            KeyCode::Enter => {
+                if st.tab == 3 && !st.running {
+                    st.confirm_start = true;
+                }
+            }
+            KeyCode::Char('c') if ev.modifiers.contains(crossterm::event::KeyModifiers::CONTROL) => {
+                if st.running && !st.quit_confirm {
+                    st.quit_confirm = true;
+                    st.msg = "abort the running backup? press Ctrl+C again to confirm".into();
+                    continue;
+                }
+                drop(st);
+                return Ok(LoopAction::Quit);
+            }
+            _ => {}
+        }
+    }
+}

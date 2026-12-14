@@ -1,0 +1,312 @@
+//! TUI state: the tab list, picker/switcher/name-prompt state, the
+//! field-editor + list-edit overlays, and the central `State` that
+//! ties profile, plan, run and log together.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::time::Instant;
+use ratatui::text::Line;
+use crate::detect::{self, Capability};
+use crate::plan::{self, Plan};
+use crate::profile;
+use crate::tui::fields::FieldId;
+use crate::tui::srcfields::SrcFieldId;
+
+pub(crate) const TABS: [&str; 4] = [" capabilities ", " plan ", " profile ", " log "];
+
+/// Open destination device picker (TODO #5b): the candidate block devices
+/// plus the current selection/scroll.
+#[derive(Debug, Clone)]
+pub(crate) struct Pick {
+    pub(crate) devices: Vec<detect::BlockDev>,
+    pub(crate) sel: usize,
+    pub(crate) scroll: usize,
+}
+
+/// Profile switcher overlay (#18): the profiles available to switch between,
+/// plus the cursor/scroll. Opened with `p`; Enter loads the selected profile.
+#[derive(Debug, Clone)]
+pub(crate) struct Switch {
+    pub(crate) entries: Vec<profile::ProfileEntry>,
+    pub(crate) sel: usize,
+    pub(crate) scroll: usize,
+}
+
+/// What a name prompt's submit does (#18): the prompt primitive is shared —
+/// `n` seeds a brand-new profile, and saving a profile that has never been
+/// on disk asks for a name first (Kyo, 2026-12-14).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NamePurpose {
+    /// `n` flow: validate the name and seed a profile under `profiles/<name>.yaml`.
+    NewProfile,
+    /// Save flow: name the current never-on-disk profile, retarget it under
+    /// `profiles/<name>.yaml`, and save it there.
+    SaveAs,
+}
+
+/// New-profile name prompt (#18): a hand-rolled single-line text input —
+/// ratatui 0.29 has no input widget and keel adds no deps. Opened with `n`;
+/// Enter validates the name and seeds a profile under it, Esc cancels.
+/// The same primitive the Inc 4b settings editor reuses.
+#[derive(Debug, Clone)]
+pub(crate) struct NamePrompt {
+    pub(crate) title: String,
+    pub(crate) chars: Vec<char>,
+    pub(crate) cursor: usize,
+    pub(crate) purpose: NamePurpose,
+}
+
+/// Settings field editor overlay (#18 Inc 4b): opened with `e`. List mode —
+/// ↑↓ move, Enter edits the value under the cursor, Esc/q close. Edit mode —
+/// a hand-rolled single-line input (same primitive as the name prompt):
+/// Enter validates + applies (errors keep the input open), Esc returns to
+/// the list. Applies mark the field's top-level node `touched` + dirty — `s`
+/// saves targeted (Inc 4a), `r` reloads discards. Since Inc 4c the list can
+/// drill into a single source (`drill`): the rows become that source's
+/// fields and their edits mark the `sources` node.
+#[derive(Debug, Clone)]
+pub(crate) struct FieldEditor {
+    pub(crate) sel: usize,
+    pub(crate) scroll: usize,
+    /// Field being edited (None = list mode).
+    pub(crate) editing: Option<FieldId>,
+    /// Source being drilled into (None = main field list).
+    pub(crate) drill: Option<usize>,
+    /// Source field being edited (None = list mode).
+    pub(crate) src_editing: Option<SrcFieldId>,
+    /// List-mode picker (Inc 4d): the methods/subvolumes checkbox lists and
+    /// the category dropdown. Mutually exclusive with the two text-edit
+    /// fields above (None = no picker open).
+    pub(crate) list_edit: Option<ListEdit>,
+    /// Half-configured borg block (Inc 4d-fix): while `methods.borg` is
+    /// absent, edits to the borg fields land here; the block materialises
+    /// in the profile once repo + passphrase_file are both set. Transient
+    /// UI state — discarded when the editor closes.
+    pub(crate) borg_stage: Option<profile::BorgMethod>,
+    pub(crate) chars: Vec<char>,
+    pub(crate) cursor: usize,
+}
+
+/// One option of a list-mode picker (Inc 4d). `value` is what gets written
+/// on apply; the category dropdown uses the empty string as its `custom…`
+/// sentinel (a real category is never empty).
+#[derive(Debug, Clone)]
+pub(crate) struct ListOption {
+    pub(crate) label: String,
+    pub(crate) value: String,
+    /// Checked when the picker opens — the field's current state.
+    pub(crate) checked: bool,
+}
+
+/// List-mode edit state (Inc 4d, Kyo's picker specs): methods/subvolumes
+/// are checkbox lists (`multi` — space toggles, Enter applies the checked
+/// set), the category is a dropdown (Enter/space applies the highlighted
+/// row). `hint` explains the picker inside its box.
+#[derive(Debug, Clone)]
+pub(crate) struct ListEdit {
+    pub(crate) field: SrcFieldId,
+    pub(crate) multi: bool,
+    pub(crate) options: Vec<ListOption>,
+    pub(crate) sel: usize,
+    pub(crate) hint: String,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct State {
+    pub(crate) tab: usize,
+    // capabilities
+    pub(crate) caps: Vec<Capability>,
+    pub(crate) cap_sel: usize,
+    pub(crate) cap_show_hidden: bool,
+    pub(crate) cap_scroll: usize,
+    // profile + plan
+    pub(crate) profile: Option<(PathBuf, profile::Profile)>,
+    pub(crate) profile_yaml: String,
+    pub(crate) profile_err: Option<String>,
+    pub(crate) plan: Option<Plan>,
+    pub(crate) plan_err: Option<String>,
+    pub(crate) profile_scroll: usize,
+    // Source-selection cursor on the plan tab (#14; checkbox rework Kyo
+    // 2026-12-14): ROW index over ALL sources in profile order
+    // (plan.items + plan.skipped interleaved by idx).
+    pub(crate) plan_sel: usize,
+    // run
+    pub(crate) events: Vec<Line<'static>>,
+    pub(crate) bars: BTreeMap<usize, (u64, u64)>,
+    // per-source finite total estimate (preflight) + start instant (ETA base)
+    pub(crate) totals: BTreeMap<usize, u64>,
+    pub(crate) starts: BTreeMap<usize, Instant>,
+    // sources that have emitted at least one Progress event (keel #9): a
+    // source WITH a total but without live signal (borg, or squashfs on a
+    // host without stdbuf) renders indeterminate instead of a dead 0% bar.
+    pub(crate) live: BTreeSet<usize>,
+    // run-total bar (keel #9): Σ SourceTotal (finite estimates only — borg /
+    // plain contribute 0 and stay honestly unfilled) vs Σ actual raw bytes
+    // moved (SourceDone payload + live streams' current raw).
+    pub(crate) run_total: u64,
+    pub(crate) run_done_raw: u64,
+    pub(crate) run_start: Option<Instant>,
+    pub(crate) running: bool,
+    pub(crate) run_done: Option<bool>,
+    pub(crate) confirm_start: bool,
+    pub(crate) quit_confirm: bool,
+    pub(crate) log_scroll: usize,
+    pub(crate) msg: String,
+    // destination picker (#5b) + unsaved-profile flag
+    pub(crate) picker: Option<Pick>,
+    // profile switcher overlay (#18)
+    pub(crate) switcher: Option<Switch>,
+    // new-profile name prompt (#18)
+    pub(crate) name_prompt: Option<NamePrompt>,
+    // settings field editor overlay (#18 Inc 4b)
+    pub(crate) field_editor: Option<FieldEditor>,
+    // The loaded profile has never been on disk (seeded from detection):
+    // `s` asks for a name under profiles/ before writing instead of silently
+    // creating whatever path the session started with (Kyo, 2026-12-14).
+    // The `n` flow already named its profile up front → false.
+    pub(crate) needs_name: bool,
+    // Set once the settings editor applied the `name` field: a brand-new
+    // profile's internal name then stays as typed instead of following the
+    // file name (Kyo, 2026-12-14). Reset by reload() and by seeding.
+    pub(crate) name_set_in_editor: bool,
+    pub(crate) profile_dirty: bool,
+    // Targeted-save tracking (#18 Inc 4a): the top-level YAML nodes edited
+    // in memory this session. `s` replaces exactly these nodes in the file
+    // as written — every other byte (comments, key order, untouched nodes)
+    // survives. Seeding marks `destination` (onboarding stamps it next),
+    // source removal marks `sources`; Inc 4b's settings editor marks its
+    // own nodes. Empty + dirty → nothing to rewrite targeted → the
+    // whole-document re-serialize fallback.
+    pub(crate) touched: BTreeSet<&'static str>,
+    // Onboarding (#14): the verbatim `keel suggest` YAML this session seeded
+    // from, when no profile file existed yet. `s` saves it to disk as-written
+    // (comments intact); targeted node replacement takes over once the file
+    // exists. None whenever a real profile was loaded from disk.
+    pub(crate) seeded: Option<String>,
+    // The profile this session works on: a path, or a name under profiles/
+    // (None = default lookup). Owned by State so reload, save and the
+    // elevated run all key off the SAME profile — switching (#18) is just
+    // "set active_ref + reload".
+    pub(crate) active_ref: Option<String>,
+    // #11 root elevation: is_root cached at startup; pending_elevated is set
+    // by run_app after `sudo -v` succeeds — run_loop then auto-starts the
+    // elevated run (no second confirmation).
+    pub(crate) is_root: bool,
+    pub(crate) pending_elevated: bool,
+}
+
+impl State {
+    pub(crate) fn new(profile_ref: Option<String>) -> Self {
+        let mut st = State {
+            tab: 0,
+            caps: detect::registry(),
+            cap_sel: 0,
+            cap_show_hidden: false,
+            cap_scroll: 0,
+            profile: None,
+            profile_yaml: String::new(),
+            profile_err: None,
+            plan: None,
+            plan_err: None,
+            profile_scroll: 0,
+            plan_sel: 0,
+            events: Vec::new(),
+            bars: BTreeMap::new(),
+            totals: BTreeMap::new(),
+            starts: BTreeMap::new(),
+            live: BTreeSet::new(),
+            run_total: 0,
+            run_done_raw: 0,
+            run_start: None,
+            running: false,
+            run_done: None,
+            confirm_start: false,
+            quit_confirm: false,
+            log_scroll: 0,
+            msg: String::new(),
+            picker: None,
+            switcher: None,
+            name_prompt: None,
+            field_editor: None,
+            needs_name: false,
+            name_set_in_editor: false,
+            profile_dirty: false,
+            touched: BTreeSet::new(),
+            seeded: None,
+            active_ref: profile_ref,
+            is_root: detect::euid() == 0,
+            pending_elevated: false,
+        };
+        st.reload();
+        st
+    }
+
+    /// (Re)load the profile + rebuild the plan (from `self.active_ref`).
+    pub(crate) fn reload(&mut self) {
+        if self.profile_dirty {
+            self.msg = "reload discarded unsaved profile changes".into();
+        }
+        self.profile_dirty = false;
+        self.touched.clear();
+        self.profile = None;
+        self.plan = None;
+        self.profile_err = None;
+        self.plan_err = None;
+        self.profile_yaml = String::new();
+        self.seeded = None;
+        self.needs_name = false;
+        // The editor's fields/values belong to the profile being replaced —
+        // including an explicitly typed name (name-sync, Kyo 2026-12-14).
+        self.name_set_in_editor = false;
+        self.field_editor = None;
+        let ref_owned = self.active_ref.clone();
+        match profile::load(ref_owned.as_deref()) {
+            Ok((pp, prof)) => {
+                self.profile_yaml =
+                    serde_yaml::to_string(&prof).unwrap_or_else(|_| "<profile>".into());
+                match plan::build_plan(&pp, &prof) {
+                    Ok(p) => self.plan = Some(p),
+                    Err(e) => self.plan_err = Some(format!("{e:#}")),
+                }
+                self.profile = Some((pp, prof));
+            }
+            Err(e) => {
+                self.profile_err = Some(format!(
+                    "{e:#}\n\nHint: `keel suggest > ~/.config/keel/profile.yaml`"
+                ));
+                // Surface the failure on EVERY tab, not just the profile
+                // tab: a broken profile used to show a silent "no plan"
+                // wherever the user happened to be (Kyo, 2026-12-14 —
+                // the duplicated-sources corruption gave no reason at all).
+                let reason = e
+                    .chain()
+                    .last()
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "unknown error".into());
+                self.msg =
+                    format!("profile failed to load: {reason} — full error on the profile tab (3)");
+            }
+        }
+        self.caps = detect::registry();
+        if self.cap_sel >= self.visible_cap_idx().len() {
+            self.cap_sel = 0;
+        }
+        // Keep the source-selection cursor inside the (possibly shorter)
+        // plan after a reload / active-toggle.
+        let n_items = self
+            .plan
+            .as_ref()
+            .map(|p| p.items.len() + p.skipped.len())
+            .unwrap_or(0);
+        if self.plan_sel >= n_items {
+            self.plan_sel = n_items.saturating_sub(1);
+        }
+    }
+
+    /// Indices (into `caps`) that are currently visible in the dropdown.
+    pub(crate) fn visible_cap_idx(&self) -> Vec<usize> {
+        (0..self.caps.len())
+            .filter(|&i| self.cap_show_hidden || self.caps[i].applicable)
+            .collect()
+    }
+}
