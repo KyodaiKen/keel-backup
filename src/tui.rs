@@ -84,13 +84,19 @@ struct NamePrompt {
 /// a hand-rolled single-line input (same primitive as the name prompt):
 /// Enter validates + applies (errors keep the input open), Esc returns to
 /// the list. Applies mark the field's top-level node `touched` + dirty — `s`
-/// saves targeted (Inc 4a), `r` reloads discards.
+/// saves targeted (Inc 4a), `r` reloads discards. Since Inc 4c the list can
+/// drill into a single source (`drill`): the rows become that source's
+/// fields and their edits mark the `sources` node.
 #[derive(Debug, Clone)]
 struct FieldEditor {
     sel: usize,
     scroll: usize,
     /// Field being edited (None = list mode).
     editing: Option<FieldId>,
+    /// Source being drilled into (None = main field list).
+    drill: Option<usize>,
+    /// Source field being edited (None = list mode).
+    src_editing: Option<SrcFieldId>,
     chars: Vec<char>,
     cursor: usize,
 }
@@ -1217,13 +1223,593 @@ fn field_label(id: FieldId) -> &'static str {
     FIELDS.iter().find(|f| f.id == id).map(|f| f.label).unwrap_or("field")
 }
 
+// ---- #18 Inc 4c: structured per-source editing ---------------------------
+
+/// One editable field of a source. The leading fields are kind-specific
+/// (see [`src_fields`]); Name/Category/Methods exist for every kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SrcFieldId {
+    // tree
+    Path,
+    Excludes,
+    Subvolumes,
+    // pg_dump
+    Database,
+    User,
+    Host,
+    Port,
+    RunAs,
+    // podman_save
+    Images,
+    Commit,
+    // gpt
+    Device,
+    // creds
+    Include,
+    // shared by every kind
+    Name,
+    Category,
+    Methods,
+}
+
+struct SrcFieldDef {
+    id: SrcFieldId,
+    label: &'static str,
+    optional: bool,
+    hint: &'static str,
+}
+
+/// Every source field def (a `static` so the drill-down can hand out
+/// stable references); [`src_def`] looks one up by id.
+static SRC_ALL: [SrcFieldDef; 15] = [
+    SrcFieldDef { id: SrcFieldId::Path,       label: "path",       optional: false, hint: "absolute path (starts with /) — the tree to back up" },
+    SrcFieldDef { id: SrcFieldId::Excludes,   label: "excludes",   optional: true,  hint: "comma-separated patterns — empty clears (applies to tar/borg/squashfs)" },
+    SrcFieldDef { id: SrcFieldId::Subvolumes, label: "subvolumes", optional: true,  hint: "`all`, or comma-separated names relative to the device top-level" },
+    SrcFieldDef { id: SrcFieldId::Database,   label: "database",   optional: false, hint: "non-empty — the database to dump" },
+    SrcFieldDef { id: SrcFieldId::User,       label: "user",       optional: true,  hint: "DB user (pg_dump -U) — empty unsets" },
+    SrcFieldDef { id: SrcFieldId::Host,       label: "host",       optional: true,  hint: "server host (pg_dump -h) — empty = local socket" },
+    SrcFieldDef { id: SrcFieldId::Port,       label: "port",       optional: true,  hint: "number 1..=65535 (pg_dump -p) — empty unsets" },
+    SrcFieldDef { id: SrcFieldId::RunAs,      label: "run_as",     optional: true,  hint: "OS user to run the tool as — empty unsets" },
+    SrcFieldDef { id: SrcFieldId::Images,     label: "images",     optional: true,  hint: "comma-separated image refs — empty clears" },
+    SrcFieldDef { id: SrcFieldId::Commit,     label: "commit",     optional: true,  hint: "container:tag committed before the save — empty unsets" },
+    SrcFieldDef { id: SrcFieldId::Device,     label: "device",     optional: true,  hint: "whole disk — `nvme0n1` is saved as `/dev/nvme0n1`; empty = auto (disk of /)" },
+    SrcFieldDef { id: SrcFieldId::Include,    label: "include",    optional: true,  hint: "comma-separated absolute paths — empty clears (baseline stays)" },
+    SrcFieldDef { id: SrcFieldId::Name,       label: "name",       optional: true,  hint: "free label for logs and the manifest — empty unsets" },
+    SrcFieldDef { id: SrcFieldId::Category,   label: "category",   optional: false, hint: "non-empty — day-dir subdirectory (os, home, extra, boot, …)" },
+    SrcFieldDef { id: SrcFieldId::Methods,    label: "methods",    optional: true,  hint: "comma-separated subset of btrfs, borg, tar, squashfs — empty = kind default" },
+];
+
+fn src_def(id: SrcFieldId) -> &'static SrcFieldDef {
+    SRC_ALL.iter().find(|f| f.id == id).expect("every SrcFieldId has a def")
+}
+
+/// The valid method names for `methods` lists (same set the engines use).
+const SRC_METHODS: [&str; 4] = ["btrfs", "borg", "tar", "squashfs"];
+
+/// The editable fields of one source: the kind-specific ones first, then
+/// the shared tail (name, category, methods).
+fn src_fields(spec: &profile::SourceSpec) -> Vec<&'static SrcFieldDef> {
+    let mut ids: Vec<SrcFieldId> = Vec::new();
+    match spec {
+        profile::SourceSpec::Tree { .. } => {
+            ids.extend([SrcFieldId::Path, SrcFieldId::Excludes, SrcFieldId::Subvolumes]);
+        }
+        profile::SourceSpec::PgDump { .. } => {
+            ids.extend([
+                SrcFieldId::Database,
+                SrcFieldId::User,
+                SrcFieldId::Host,
+                SrcFieldId::Port,
+                SrcFieldId::RunAs,
+            ]);
+        }
+        profile::SourceSpec::PodmanSave { .. } => {
+            ids.extend([SrcFieldId::Images, SrcFieldId::Commit, SrcFieldId::RunAs]);
+        }
+        profile::SourceSpec::Gpt { .. } => ids.push(SrcFieldId::Device),
+        profile::SourceSpec::Creds { .. } => ids.push(SrcFieldId::Include),
+        profile::SourceSpec::SystemdState { .. } | profile::SourceSpec::Efi { .. } => {}
+    }
+    ids.extend([SrcFieldId::Name, SrcFieldId::Category, SrcFieldId::Methods]);
+    ids.iter().map(|id| src_def(*id)).collect()
+}
+
+/// `kind:` name of a source (for labels and the drill-down title).
+fn source_kind(spec: &profile::SourceSpec) -> &'static str {
+    match spec {
+        profile::SourceSpec::Tree { .. } => "tree",
+        profile::SourceSpec::PgDump { .. } => "pg_dump",
+        profile::SourceSpec::PodmanSave { .. } => "podman_save",
+        profile::SourceSpec::SystemdState { .. } => "systemd_state",
+        profile::SourceSpec::Gpt { .. } => "gpt",
+        profile::SourceSpec::Efi { .. } => "efi",
+        profile::SourceSpec::Creds { .. } => "creds",
+    }
+}
+
+/// Ellipsize to at most `max` chars (the last one being `…`).
+fn ellipsize(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+/// One-line identity for the sources section: `[kind] ident · category
+/// (name)` — `ident` is the thing that makes this source recognisable
+/// (path, database, images, …), ellipsized to 48 chars.
+fn source_label(spec: &profile::SourceSpec) -> String {
+    let ident = match spec {
+        profile::SourceSpec::Tree { path, .. } => path.display().to_string(),
+        profile::SourceSpec::PgDump { database, .. } => database.clone(),
+        profile::SourceSpec::PodmanSave { images, commit, .. } => {
+            let mut parts: Vec<String> = Vec::new();
+            if !images.is_empty() {
+                parts.push(images.join(", "));
+            }
+            if let Some(c) = commit {
+                parts.push(format!("{}:{}", c.container, c.tag));
+            }
+            if parts.is_empty() {
+                "—".to_string()
+            } else {
+                parts.join(" + ")
+            }
+        }
+        profile::SourceSpec::SystemdState { .. } | profile::SourceSpec::Efi { .. } => "—".to_string(),
+        profile::SourceSpec::Gpt { device, .. } => device
+            .as_ref()
+            .map(|d| d.display().to_string())
+            .unwrap_or_else(|| "(auto disk)".to_string()),
+        profile::SourceSpec::Creds { include, .. } => {
+            if include.is_empty() {
+                "baseline".to_string()
+            } else {
+                format!("{} extra", include.len())
+            }
+        }
+    };
+    let ident = ellipsize(&ident, 48);
+    let mut out = format!("[{}] {ident}", source_kind(spec));
+    let cat = spec.category();
+    if !cat.is_empty() {
+        out.push_str(&format!(" · {cat}"));
+    }
+    if let Some(n) = spec.name() {
+        out.push_str(&format!(" ({n})"));
+    }
+    out
+}
+
+/// The current value of a source field as editable text (empty = unset).
+fn src_field_value(id: SrcFieldId, spec: &profile::SourceSpec) -> String {
+    match id {
+        SrcFieldId::Path => match spec {
+            profile::SourceSpec::Tree { path, .. } => path.display().to_string(),
+            _ => String::new(),
+        },
+        SrcFieldId::Excludes => match spec {
+            profile::SourceSpec::Tree { excludes, .. } => excludes.join(", "),
+            _ => String::new(),
+        },
+        SrcFieldId::Subvolumes => match spec {
+            profile::SourceSpec::Tree { subvolumes, .. } => match subvolumes {
+                profile::SubvolumeSelection::All => "all".to_string(),
+                profile::SubvolumeSelection::List(v) => v.join(", "),
+            },
+            _ => String::new(),
+        },
+        SrcFieldId::Database => match spec {
+            profile::SourceSpec::PgDump { database, .. } => database.clone(),
+            _ => String::new(),
+        },
+        SrcFieldId::User => match spec {
+            profile::SourceSpec::PgDump { user, .. } => user.clone().unwrap_or_default(),
+            _ => String::new(),
+        },
+        SrcFieldId::Host => match spec {
+            profile::SourceSpec::PgDump { host, .. } => host.clone().unwrap_or_default(),
+            _ => String::new(),
+        },
+        SrcFieldId::Port => match spec {
+            profile::SourceSpec::PgDump { port, .. } => port.map(|p| p.to_string()).unwrap_or_default(),
+            _ => String::new(),
+        },
+        SrcFieldId::RunAs => match spec {
+            profile::SourceSpec::PgDump { run_as, .. } => run_as.clone().unwrap_or_default(),
+            profile::SourceSpec::PodmanSave { run_as, .. } => run_as.clone().unwrap_or_default(),
+            _ => String::new(),
+        },
+        SrcFieldId::Images => match spec {
+            profile::SourceSpec::PodmanSave { images, .. } => images.join(", "),
+            _ => String::new(),
+        },
+        SrcFieldId::Commit => match spec {
+            profile::SourceSpec::PodmanSave { commit, .. } => commit
+                .as_ref()
+                .map(|c| format!("{}:{}", c.container, c.tag))
+                .unwrap_or_default(),
+            _ => String::new(),
+        },
+        SrcFieldId::Device => match spec {
+            profile::SourceSpec::Gpt { device, .. } => device
+                .as_ref()
+                .map(|d| d.display().to_string())
+                .unwrap_or_default(),
+            _ => String::new(),
+        },
+        SrcFieldId::Include => match spec {
+            profile::SourceSpec::Creds { include, .. } => include
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", "),
+            _ => String::new(),
+        },
+        SrcFieldId::Name => spec.name().unwrap_or_default(),
+        SrcFieldId::Category => spec.category(),
+        SrcFieldId::Methods => methods_of(spec).map(|m| m.join(", ")).unwrap_or_default(),
+    }
+}
+
+/// The `methods` list of any kind (None = the kind default applies).
+fn methods_of(spec: &profile::SourceSpec) -> Option<&Vec<String>> {
+    match spec {
+        profile::SourceSpec::Tree { methods, .. } => methods.as_ref(),
+        profile::SourceSpec::PgDump { methods, .. } => methods.as_ref(),
+        profile::SourceSpec::PodmanSave { methods, .. } => methods.as_ref(),
+        profile::SourceSpec::SystemdState { methods, .. } => methods.as_ref(),
+        profile::SourceSpec::Gpt { methods, .. } => methods.as_ref(),
+        profile::SourceSpec::Efi { methods, .. } => methods.as_ref(),
+        profile::SourceSpec::Creds { methods, .. } => methods.as_ref(),
+    }
+}
+
+fn set_name(spec: &mut profile::SourceSpec, v: Option<String>) {
+    match spec {
+        profile::SourceSpec::Tree { name, .. } => *name = v,
+        profile::SourceSpec::PgDump { name, .. } => *name = v,
+        profile::SourceSpec::PodmanSave { name, .. } => *name = v,
+        profile::SourceSpec::SystemdState { name, .. } => *name = v,
+        profile::SourceSpec::Gpt { name, .. } => *name = v,
+        profile::SourceSpec::Efi { name, .. } => *name = v,
+        profile::SourceSpec::Creds { name, .. } => *name = v,
+    }
+}
+
+fn set_category(spec: &mut profile::SourceSpec, v: String) {
+    match spec {
+        profile::SourceSpec::Tree { category, .. } => *category = v,
+        profile::SourceSpec::PgDump { category, .. } => *category = v,
+        profile::SourceSpec::PodmanSave { category, .. } => *category = v,
+        profile::SourceSpec::SystemdState { category, .. } => *category = v,
+        profile::SourceSpec::Gpt { category, .. } => *category = v,
+        profile::SourceSpec::Efi { category, .. } => *category = v,
+        profile::SourceSpec::Creds { category, .. } => *category = v,
+    }
+}
+
+fn set_methods(spec: &mut profile::SourceSpec, v: Option<Vec<String>>) {
+    match spec {
+        profile::SourceSpec::Tree { methods, .. } => *methods = v,
+        profile::SourceSpec::PgDump { methods, .. } => *methods = v,
+        profile::SourceSpec::PodmanSave { methods, .. } => *methods = v,
+        profile::SourceSpec::SystemdState { methods, .. } => *methods = v,
+        profile::SourceSpec::Gpt { methods, .. } => *methods = v,
+        profile::SourceSpec::Efi { methods, .. } => *methods = v,
+        profile::SourceSpec::Creds { methods, .. } => *methods = v,
+    }
+}
+
+/// Comma-split a list field: trim every entry, reject empty ones (a stray
+/// comma is a typo, not a silent drop). Empty input = empty list.
+fn parse_items(raw: &str) -> Result<Vec<String>, String> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for part in t.split(',') {
+        let p = part.trim();
+        if p.is_empty() {
+            return Err("list entries must not be empty (stray comma?)".into());
+        }
+        out.push(p.to_string());
+    }
+    Ok(out)
+}
+
+/// Same as [`parse_items`] but every entry must be a known method name;
+/// empty input = None (the kind default applies).
+fn parse_method_list(raw: &str) -> Result<Option<Vec<String>>, String> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return Ok(None);
+    }
+    let items = parse_items(t)?;
+    for it in &items {
+        if !SRC_METHODS.contains(&it.as_str()) {
+            return Err(format!(
+                "unknown method {it:?} — valid: {}",
+                SRC_METHODS.join(", ")
+            ));
+        }
+    }
+    Ok(Some(items))
+}
+
+/// Validate + apply typed text to one source field. Err = user-facing
+/// message (the input stays open on refusal). Empty input unsets the
+/// optional fields; everything else is strict.
+fn src_field_apply(id: SrcFieldId, spec: &mut profile::SourceSpec, raw: &str) -> Result<(), String> {
+    let t = raw.trim();
+    match id {
+        SrcFieldId::Path => {
+            if t.is_empty() {
+                return Err("path must not be empty".into());
+            }
+            if !t.starts_with('/') {
+                return Err(format!("path must be absolute — start with / (got {t:?})"));
+            }
+            if let profile::SourceSpec::Tree { path, .. } = spec {
+                *path = PathBuf::from(t);
+            }
+        }
+        SrcFieldId::Excludes => {
+            let items = parse_items(t)?;
+            if let profile::SourceSpec::Tree { excludes, .. } = spec {
+                *excludes = items;
+            }
+        }
+        SrcFieldId::Subvolumes => {
+            let sel = if t.is_empty() || t == "all" {
+                profile::SubvolumeSelection::All
+            } else {
+                profile::SubvolumeSelection::List(parse_items(t)?)
+            };
+            if let profile::SourceSpec::Tree { subvolumes, .. } = spec {
+                *subvolumes = sel;
+            }
+        }
+        SrcFieldId::Database => {
+            if t.is_empty() {
+                return Err("database must not be empty".into());
+            }
+            if let profile::SourceSpec::PgDump { database, .. } = spec {
+                *database = t.to_string();
+            }
+        }
+        SrcFieldId::User => {
+            if let profile::SourceSpec::PgDump { user, .. } = spec {
+                *user = if t.is_empty() { None } else { Some(t.to_string()) };
+            }
+        }
+        SrcFieldId::Host => {
+            if let profile::SourceSpec::PgDump { host, .. } = spec {
+                *host = if t.is_empty() { None } else { Some(t.to_string()) };
+            }
+        }
+        SrcFieldId::Port => {
+            if let profile::SourceSpec::PgDump { port, .. } = spec {
+                if t.is_empty() {
+                    *port = None;
+                } else {
+                    let v: u16 = t.parse().map_err(|_| {
+                        format!("port must be a number 1..=65535 or empty to unset (got {t:?})")
+                    })?;
+                    if v == 0 {
+                        return Err(format!("port must be 1..=65535 or empty to unset (got {v})"));
+                    }
+                    *port = Some(v);
+                }
+            }
+        }
+        SrcFieldId::RunAs => match spec {
+            profile::SourceSpec::PgDump { run_as, .. } => {
+                *run_as = if t.is_empty() { None } else { Some(t.to_string()) };
+            }
+            profile::SourceSpec::PodmanSave { run_as, .. } => {
+                *run_as = if t.is_empty() { None } else { Some(t.to_string()) };
+            }
+            _ => {}
+        },
+        SrcFieldId::Images => {
+            let items = parse_items(t)?;
+            if let profile::SourceSpec::PodmanSave { images, .. } = spec {
+                *images = items;
+            }
+        }
+        SrcFieldId::Commit => {
+            if let profile::SourceSpec::PodmanSave { commit, .. } = spec {
+                if t.is_empty() {
+                    *commit = None;
+                } else {
+                    let (c, tag) = t
+                        .split_once(':')
+                        .ok_or_else(|| format!("commit must be container:tag (got {t:?})"))?;
+                    let (c, tag) = (c.trim(), tag.trim());
+                    if c.is_empty() || tag.is_empty() {
+                        return Err(format!(
+                            "commit must be container:tag with both sides non-empty (got {t:?})"
+                        ));
+                    }
+                    *commit = Some(profile::PodmanCommit {
+                        container: c.to_string(),
+                        tag: tag.to_string(),
+                    });
+                }
+            }
+        }
+        SrcFieldId::Device => {
+            if let profile::SourceSpec::Gpt { device, .. } = spec {
+                // The YAML form must be absolute — a bare disk name is
+                // saved as /dev/<name> so a reload still parses.
+                *device = if t.is_empty() {
+                    None
+                } else if t.starts_with('/') {
+                    Some(PathBuf::from(t))
+                } else {
+                    Some(PathBuf::from(format!("/dev/{t}")))
+                };
+            }
+        }
+        SrcFieldId::Include => {
+            let items = parse_items(t)?;
+            for it in &items {
+                if !it.starts_with('/') {
+                    return Err(format!("include entries must be absolute paths (got {it:?})"));
+                }
+            }
+            if let profile::SourceSpec::Creds { include, .. } = spec {
+                *include = items.into_iter().map(PathBuf::from).collect();
+            }
+        }
+        SrcFieldId::Name => set_name(spec, if t.is_empty() { None } else { Some(t.to_string()) }),
+        SrcFieldId::Category => {
+            if t.is_empty() {
+                return Err("category must not be empty".into());
+            }
+            set_category(spec, t.to_string());
+        }
+        SrcFieldId::Methods => set_methods(spec, parse_method_list(t)?),
+    }
+    Ok(())
+}
+
+/// Drill into a source (Enter on a sources row): the list switches to that
+/// source's fields. Bounds-checked — a stale index is refused.
+fn drill_into_source(st: &mut State, idx: usize) {
+    let Some((_, prof)) = &st.profile else {
+        st.msg = "no profile loaded".into();
+        st.field_editor = None;
+        return;
+    };
+    if idx >= prof.sources.len() {
+        st.msg = "no such source — back to the field list".into();
+        return;
+    }
+    if let Some(fe) = st.field_editor.as_mut() {
+        fe.drill = Some(idx);
+        fe.sel = 0;
+        fe.scroll = 0;
+    }
+}
+
+/// Esc in the drill-down list: back to the main list, re-selecting the
+/// source row we came from.
+fn back_from_source(st: &mut State) {
+    let Some(fe) = st.field_editor.as_mut() else { return };
+    let Some(idx) = fe.drill.take() else { return };
+    let base = st
+        .profile
+        .as_ref()
+        .map(|(_, p)| visible_fields(p).len())
+        .unwrap_or(0);
+    fe.sel = base + idx;
+    fe.scroll = fe.sel.saturating_sub(9);
+}
+
+/// Enter in the drill-down list: start editing the selected source field,
+/// prefilled at the cursor. A stale source index bails back to the list.
+fn begin_src_edit(st: &mut State) {
+    let (idx, sel) = match st.field_editor.as_ref() {
+        Some(fe) => match fe.drill {
+            Some(idx) => (idx, fe.sel),
+            None => return,
+        },
+        None => return,
+    };
+    let prefill: Option<(SrcFieldId, String)> = st.profile.as_ref().and_then(|(_, p)| {
+        let spec = p.sources.get(idx)?;
+        let fields = src_fields(spec);
+        let f = fields.get(sel.min(fields.len().saturating_sub(1)))?;
+        Some((f.id, src_field_value(f.id, spec)))
+    });
+    match prefill {
+        Some((id, val)) => {
+            if let Some(fe) = st.field_editor.as_mut() {
+                fe.src_editing = Some(id);
+                fe.chars = val.chars().collect();
+                fe.cursor = fe.chars.len();
+            }
+        }
+        None => {
+            st.msg = "source vanished — back to the field list".into();
+            back_from_source(st);
+        }
+    }
+}
+
+/// Enter in source-field edit mode: validate + apply, then rebuild the
+/// plan, mark `sources` touched + dirty, close the input — the drill-down
+/// list stays open (same contract as [`apply_field_edit`]).
+fn apply_src_field_edit(st: &mut State) {
+    // Owned snapshot first (the plan-borrow pattern): which source, which
+    // field, typed text — then the profile can be mutably borrowed.
+    let Some((idx, id, raw)) = st.field_editor.as_ref().and_then(|fe| {
+        let idx = fe.drill?;
+        let id = fe.src_editing?;
+        let raw: String = fe.chars.iter().collect();
+        Some((idx, id, raw))
+    }) else {
+        return;
+    };
+    let Some((pp, prof)) = st.profile.as_mut() else {
+        st.msg = "no profile loaded".into();
+        st.field_editor = None;
+        return;
+    };
+    // The field's label, resolved BEFORE the source is mutably borrowed.
+    let label = prof
+        .sources
+        .get(idx)
+        .and_then(|spec| src_fields(spec).iter().find(|f| f.id == id).map(|f| f.label))
+        .unwrap_or("?");
+    let Some(spec) = prof.sources.get_mut(idx) else {
+        st.msg = "source vanished — back to the field list".into();
+        st.field_editor = None;
+        return;
+    };
+    if let Err(e) = src_field_apply(id, spec, &raw) {
+        st.msg = e;
+        return;
+    }
+    let rebuilt = plan::build_plan(pp, prof);
+    match rebuilt {
+        Ok(p) => {
+            st.plan = Some(p);
+            st.plan_err = None;
+        }
+        Err(e) => st.plan_err = Some(format!("{e:#}")),
+    }
+    st.profile_dirty = true;
+    st.touched.insert("sources");
+    let shown = if raw.trim().is_empty() { "(unset)".to_string() } else { raw.trim().to_string() };
+    st.msg = format!("source {label} = {shown} — [s] saves it, [r] reloads discards");
+    if let Some(fe) = st.field_editor.as_mut() {
+        fe.src_editing = None;
+        fe.chars.clear();
+        fe.cursor = 0;
+    }
+}
+
 /// Open the settings field editor (`e`). Refuses without a loaded profile.
 fn open_field_editor(st: &mut State) {
     if st.profile.is_none() {
         st.msg = "no profile loaded — nothing to edit (o seeds, n creates)".into();
         return;
     }
-    st.field_editor = Some(FieldEditor { sel: 0, scroll: 0, editing: None, chars: Vec::new(), cursor: 0 });
+    st.field_editor = Some(FieldEditor {
+        sel: 0,
+        scroll: 0,
+        editing: None,
+        drill: None,
+        src_editing: None,
+        chars: Vec::new(),
+        cursor: 0,
+    });
 }
 
 /// Enter in edit mode: validate + apply the typed value. On success: rebuild
@@ -2086,11 +2672,29 @@ fn render_name_prompt(f: &mut Frame, st: &State, area: ratatui::layout::Rect) {
 fn render_field_editor(f: &mut Frame, st: &State, area: ratatui::layout::Rect) {
     let Some(fe) = &st.field_editor else { return };
     let Some((_, prof)) = &st.profile else { return };
-    let fields = visible_fields(prof);
 
-    // ---- edit mode: the value input -------------------------------------
-    if let Some(id) = fe.editing {
-        let def = FIELDS.iter().find(|f| f.id == id);
+    // ---- edit mode: the value input (static field OR source field) ------
+    // The same box renders both — only label/required/hint differ.
+    let edit_target: Option<(String, String, String)> = if let Some(fid) = fe.editing {
+        let def = FIELDS.iter().find(|f| f.id == fid);
+        Some((
+            def.map(|d| d.label).unwrap_or("?").to_string(),
+            def.map(|d| if d.optional { "optional" } else { "required" })
+                .unwrap_or("")
+                .to_string(),
+            def.map(|d| d.hint).unwrap_or("").to_string(),
+        ))
+    } else if let Some(sid) = fe.src_editing {
+        let def = src_def(sid);
+        Some((
+            def.label.to_string(),
+            if def.optional { "optional" } else { "required" }.to_string(),
+            def.hint.to_string(),
+        ))
+    } else {
+        None
+    };
+    if let Some((label, req, hint)) = edit_target {
         let w = area.width.saturating_sub(4).clamp(40, 84);
         let h = 8u16;
         let parea = ratatui::layout::Rect {
@@ -2100,10 +2704,8 @@ fn render_field_editor(f: &mut Frame, st: &State, area: ratatui::layout::Rect) {
             height: h,
         };
         let mut lines: Vec<Line> = Vec::new();
-        let label = def.map(|d| d.label).unwrap_or("?");
         // Surfacing required/optional up front is the beginner-friendly half
         // of the editor: you can see before typing whether empty is allowed.
-        let req = def.map(|d| if d.optional { "optional" } else { "required" }).unwrap_or("");
         lines.push(Line::styled(
             format!(" {label} ({req})  —  Enter applies · Esc cancels "),
             Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
@@ -2127,7 +2729,6 @@ fn render_field_editor(f: &mut Frame, st: &State, area: ratatui::layout::Rect) {
         spans.push(Span::styled(after, Style::default().fg(Color::White)));
         lines.push(Line::from(spans));
         lines.push(Line::from(Span::raw("")));
-        let hint = def.map(|d| d.hint).unwrap_or("");
         lines.push(Line::styled(format!("  {hint}"), Style::default().fg(Color::DarkGray)));
         f.render_widget(
             Paragraph::new(lines).block(
@@ -2141,45 +2742,124 @@ fn render_field_editor(f: &mut Frame, st: &State, area: ratatui::layout::Rect) {
         return;
     }
 
-    // ---- list mode: fields grouped by section ---------------------------
+    // ---- list mode ------------------------------------------------------
+    // Either the drilled source's fields (Inc 4c) or the main list: static
+    // fields grouped by section + a sources section (one row per source).
     let mut rows: Vec<Line> = Vec::new();
-    let mut last_section = "";
-    for (fi, fd) in fields.iter().enumerate() {
-        if fd.section != last_section {
-            rows.push(Line::styled(
-                format!(" {}", fd.section),
-                Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+    let hdr: String;
+    let title: String;
+    if let Some(spec) = fe.drill.and_then(|idx| prof.sources.get(idx)) {
+        // Drill-down: the source's own fields (kind-specific + shared tail).
+        let sfields = src_fields(spec);
+        for (fi, fd) in sfields.iter().enumerate() {
+            let sel = fi == fe.sel;
+            let val = src_field_value(fd.id, spec);
+            let unset = val.is_empty();
+            let val_shown = if unset { "(unset)".to_string() } else { val };
+            let mut spans: Vec<Span> = Vec::new();
+            spans.push(Span::styled(
+                if sel { "▸ " } else { "   " },
+                Style::default().fg(Color::Yellow),
             ));
-            last_section = fd.section;
+            spans.push(Span::styled(
+                format!("{:<12}", fd.label),
+                Style::default()
+                    .fg(if sel { Color::White } else { Color::Cyan })
+                    .add_modifier(Modifier::BOLD),
+            ));
+            spans.push(Span::styled(
+                val_shown,
+                Style::default().fg(match sel {
+                    true => Color::White,
+                    false if unset => Color::DarkGray,
+                    false => Color::Gray,
+                }),
+            ));
+            let mut line = Line::from(spans);
+            if sel {
+                line = line.style(Style::default().bg(Color::Blue));
+            }
+            rows.push(line);
         }
-        let sel = fi == fe.sel;
-        let val = field_value(fd.id, prof);
-        let unset = val.is_empty();
-        let val_shown = if unset { "(unset)".to_string() } else { val };
-        let mut spans: Vec<Span> = Vec::new();
-        spans.push(Span::styled(
-            if sel { "▸ " } else { "   " },
-            Style::default().fg(Color::Yellow),
-        ));
-        spans.push(Span::styled(
-            format!("{:<18}", fd.label),
-            Style::default()
-                .fg(if sel { Color::White } else { Color::Cyan })
-                .add_modifier(Modifier::BOLD),
-        ));
-        spans.push(Span::styled(
-            val_shown,
-            Style::default().fg(match sel {
-                true => Color::White,
-                false if unset => Color::DarkGray,
-                false => Color::Gray,
-            }),
-        ));
-        let mut line = Line::from(spans);
-        if sel {
-            line = line.style(Style::default().bg(Color::Blue));
+        hdr = format!(
+            " source fields — {}  —  ↑↓ move · Enter edit · Esc back · q close ",
+            source_kind(spec)
+        );
+        title = format!(" source fields — {} ", source_kind(spec));
+    } else {
+        // Main list: static fields grouped by section, then the sources.
+        let fields = visible_fields(prof);
+        let mut last_section = "";
+        for (fi, fd) in fields.iter().enumerate() {
+            if fd.section != last_section {
+                rows.push(Line::styled(
+                    format!(" {}", fd.section),
+                    Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+                ));
+                last_section = fd.section;
+            }
+            let sel = fi == fe.sel;
+            let val = field_value(fd.id, prof);
+            let unset = val.is_empty();
+            let val_shown = if unset { "(unset)".to_string() } else { val };
+            let mut spans: Vec<Span> = Vec::new();
+            spans.push(Span::styled(
+                if sel { "▸ " } else { "   " },
+                Style::default().fg(Color::Yellow),
+            ));
+            spans.push(Span::styled(
+                format!("{:<18}", fd.label),
+                Style::default()
+                    .fg(if sel { Color::White } else { Color::Cyan })
+                    .add_modifier(Modifier::BOLD),
+            ));
+            spans.push(Span::styled(
+                val_shown,
+                Style::default().fg(match sel {
+                    true => Color::White,
+                    false if unset => Color::DarkGray,
+                    false => Color::Gray,
+                }),
+            ));
+            let mut line = Line::from(spans);
+            if sel {
+                line = line.style(Style::default().bg(Color::Blue));
+            }
+            rows.push(line);
         }
-        rows.push(line);
+        // sources section (Inc 4c): one row per source — Enter drills in.
+        rows.push(Line::styled(
+            " sources",
+            Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+        ));
+        if prof.sources.is_empty() {
+            rows.push(Line::styled(
+                "    (no sources)",
+                Style::default().fg(Color::DarkGray),
+            ));
+        } else {
+            for (si, spec) in prof.sources.iter().enumerate() {
+                let sel = fields.len() + si == fe.sel;
+                let mut spans: Vec<Span> = Vec::new();
+                spans.push(Span::styled(
+                    if sel { "▸ " } else { "   " },
+                    Style::default().fg(Color::Yellow),
+                ));
+                spans.push(Span::styled(
+                    source_label(spec),
+                    Style::default()
+                        .fg(if sel { Color::White } else { Color::Cyan })
+                        .add_modifier(Modifier::BOLD),
+                ));
+                let mut line = Line::from(spans);
+                if sel {
+                    line = line.style(Style::default().bg(Color::Blue));
+                }
+                rows.push(line);
+            }
+        }
+        hdr = " settings editor  —  ↑↓ move · Enter edit/open · Esc/q close ".to_string();
+        title = " settings editor ".to_string();
     }
 
     let w = area.width.saturating_sub(4).clamp(40, 90);
@@ -2192,7 +2872,7 @@ fn render_field_editor(f: &mut Frame, st: &State, area: ratatui::layout::Rect) {
     };
     let mut lines: Vec<Line> = Vec::new();
     lines.push(Line::styled(
-        " settings editor  —  ↑↓ move · Enter edit · Esc/q close ",
+        hdr,
         Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
     ));
     lines.push(Line::from(Span::raw("")));
@@ -2214,7 +2894,7 @@ fn render_field_editor(f: &mut Frame, st: &State, area: ratatui::layout::Rect) {
             .block(
                 Block::default()
                     .borders(ratatui::widgets::Borders::ALL)
-                    .title(" settings editor ")
+                    .title(title)
                     .border_style(Style::default().fg(Color::Cyan)),
             )
             .scroll((offset as u16, 0)),
@@ -2487,20 +3167,37 @@ fn run_loop(
             continue;
         }
 
-        // settings field editor (#18 Inc 4b) — swallows its own keys: list
-        // mode navigates, edit mode types. Before the quit handler so `q`
-        // closes the editor instead of quitting, and Esc steps back instead
-        // of quitting.
+        // settings field editor (#18 Inc 4b + 4c) — swallows its own keys:
+        // list mode navigates, edit mode types. Before the quit handler so
+        // `q` closes the editor instead of quitting, and Esc steps back
+        // instead of quitting.
         if st.field_editor.is_some() {
-            let editing = st.field_editor.as_ref().unwrap().editing.is_some();
+            // Input mode covers BOTH editors: static field (4b) and source
+            // field (4c) share the same chars buffer.
+            let editing = st
+                .field_editor
+                .as_ref()
+                .map(|fe| fe.editing.is_some() || fe.src_editing.is_some())
+                .unwrap_or(false);
             if editing {
                 match ev.code {
                     KeyCode::Enter | KeyCode::Char('\r') | KeyCode::Char('\n') => {
-                        apply_field_edit(&mut st);
+                        // Static field vs source field — each applies its own way.
+                        let is_src = st
+                            .field_editor
+                            .as_ref()
+                            .map(|fe| fe.src_editing.is_some())
+                            .unwrap_or(false);
+                        if is_src {
+                            apply_src_field_edit(&mut st);
+                        } else {
+                            apply_field_edit(&mut st);
+                        }
                     }
                     KeyCode::Esc => {
                         if let Some(fe) = st.field_editor.as_mut() {
                             fe.editing = None;
+                            fe.src_editing = None;
                             fe.chars.clear();
                             fe.cursor = 0;
                         }
@@ -2566,13 +3263,22 @@ fn run_loop(
                         }
                     }
                     KeyCode::Down => {
-                        // Clamp to the last visible field (the borg fields are
-                        // hidden without a borg method).
-                        let last = st
-                            .profile
-                            .as_ref()
-                            .map(|(_, p)| visible_fields(p).len())
-                            .unwrap_or(0);
+                        // Clamp to the last selectable row: the drilled
+                        // source's fields, or the main list's fields +
+                        // source rows (the borg fields are hidden without a
+                        // borg method).
+                        let last = match (
+                            st.profile.as_ref(),
+                            st.field_editor.as_ref().and_then(|fe| fe.drill),
+                        ) {
+                            (Some((_, p)), Some(idx)) => p
+                                .sources
+                                .get(idx)
+                                .map(|s| src_fields(s).len())
+                                .unwrap_or(0),
+                            (Some((_, p)), None) => visible_fields(p).len() + p.sources.len(),
+                            (None, _) => 0,
+                        };
                         if let Some(fe) = st.field_editor.as_mut() {
                             if last > 0 && fe.sel + 1 < last {
                                 fe.sel += 1;
@@ -2583,32 +3289,67 @@ fn run_loop(
                         }
                     }
                     KeyCode::Enter | KeyCode::Char('\r') | KeyCode::Char('\n') => {
-                        // Start editing: prefill with the current value
-                        // (owned snapshot first — the plan-borrow pattern).
-                        let prefill: Option<(FieldId, String)> = st
-                            .profile
+                        let drilling = st
+                            .field_editor
                             .as_ref()
-                            .and_then(|(_, p)| {
-                                let fields = visible_fields(p);
-                                let sel = st.field_editor.as_ref().map(|fe| fe.sel).unwrap_or(0);
-                                let f = fields.get(sel.min(fields.len().saturating_sub(1)))?;
-                                Some((f.id, field_value(f.id, p)))
-                            });
-                        match prefill {
-                            Some((id, val)) => {
-                                if let Some(fe) = st.field_editor.as_mut() {
-                                    fe.editing = Some(id);
-                                    fe.chars = val.chars().collect();
-                                    fe.cursor = fe.chars.len();
+                            .map(|fe| fe.drill.is_some())
+                            .unwrap_or(false);
+                        if drilling {
+                            // Drill-down list: Enter edits the source field.
+                            begin_src_edit(&mut st);
+                        } else {
+                            // Main list: sel < nfields edits a static
+                            // field; past that, drill into the source row.
+                            let nfields = st
+                                .profile
+                                .as_ref()
+                                .map(|(_, p)| visible_fields(p).len())
+                                .unwrap_or(0);
+                            let sel = st.field_editor.as_ref().map(|fe| fe.sel).unwrap_or(0);
+                            if sel < nfields {
+                                // Start editing: prefill with the current
+                                // value (owned snapshot first — the
+                                // plan-borrow pattern).
+                                let prefill: Option<(FieldId, String)> = st
+                                    .profile
+                                    .as_ref()
+                                    .and_then(|(_, p)| {
+                                        let fields = visible_fields(p);
+                                        let f = fields.get(sel.min(fields.len().saturating_sub(1)))?;
+                                        Some((f.id, field_value(f.id, p)))
+                                    });
+                                match prefill {
+                                    Some((id, val)) => {
+                                        if let Some(fe) = st.field_editor.as_mut() {
+                                            fe.editing = Some(id);
+                                            fe.chars = val.chars().collect();
+                                            fe.cursor = fe.chars.len();
+                                        }
+                                    }
+                                    None => {
+                                        st.msg = "no profile loaded — nothing to edit".into();
+                                        st.field_editor = None;
+                                    }
                                 }
-                            }
-                            None => {
-                                st.msg = "no profile loaded — nothing to edit".into();
-                                st.field_editor = None;
+                            } else {
+                                drill_into_source(&mut st, sel - nfields);
                             }
                         }
                     }
-                    KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('Q') => {
+                    KeyCode::Esc => {
+                        let drilling = st
+                            .field_editor
+                            .as_ref()
+                            .map(|fe| fe.drill.is_some())
+                            .unwrap_or(false);
+                        if drilling {
+                            back_from_source(&mut st);
+                        } else {
+                            st.field_editor = None;
+                            st.msg = "settings editor closed".into();
+                        }
+                    }
+                    KeyCode::Char('q') | KeyCode::Char('Q') => {
                         st.field_editor = None;
                         st.msg = "settings editor closed".into();
                     }
@@ -3867,6 +4608,366 @@ sources:
         let re: profile::Profile = serde_yaml::from_str(&text).unwrap();
         assert!(re.description.is_none(), "the re-parsed profile has no description");
         assert_eq!(re.name, "TEST");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// One source per kind (YAML-built, so the custom deserializer paths are
+    /// covered too) — the shared field-tail + label tests work off this.
+    fn all_kinds_sources() -> Vec<profile::SourceSpec> {
+        serde_yaml::from_str(
+            r#"
+- path: /
+  name: rootfs
+- database: mydb
+- images: ["localhost/devenv:44"]
+  commit:
+    container: web
+    tag: snap1
+- kind: gpt
+- kind: creds
+  include: [/etc/ssh]
+- kind: efi
+- kind: systemd_state
+"#,
+        )
+        .expect("all-kind sources must parse")
+    }
+
+    /// The drill-down field list is kind-specific: the kind's own fields
+    /// first, then the shared tail (name, category, methods) for EVERY kind
+    /// — efi/systemd_state have no kind-specific fields at all (#18 Inc 4c).
+    #[test]
+    fn src_fields_are_kind_specific_plus_shared_tail() {
+        let specs = all_kinds_sources();
+        assert_eq!(specs.len(), 7, "one per kind");
+        let ids = |spec: &profile::SourceSpec| -> Vec<SrcFieldId> {
+            src_fields(spec).iter().map(|f| f.id).collect()
+        };
+
+        assert_eq!(
+            ids(&specs[0]),
+            vec![
+                SrcFieldId::Path, SrcFieldId::Excludes, SrcFieldId::Subvolumes,
+                SrcFieldId::Name, SrcFieldId::Category, SrcFieldId::Methods
+            ]
+        );
+        assert_eq!(
+            ids(&specs[1]),
+            vec![
+                SrcFieldId::Database, SrcFieldId::User, SrcFieldId::Host, SrcFieldId::Port,
+                SrcFieldId::RunAs, SrcFieldId::Name, SrcFieldId::Category, SrcFieldId::Methods
+            ]
+        );
+        assert_eq!(
+            ids(&specs[2]),
+            vec![
+                SrcFieldId::Images, SrcFieldId::Commit, SrcFieldId::RunAs,
+                SrcFieldId::Name, SrcFieldId::Category, SrcFieldId::Methods
+            ]
+        );
+        assert_eq!(
+            ids(&specs[3]),
+            vec![SrcFieldId::Device, SrcFieldId::Name, SrcFieldId::Category, SrcFieldId::Methods]
+        );
+        assert_eq!(
+            ids(&specs[4]),
+            vec![SrcFieldId::Include, SrcFieldId::Name, SrcFieldId::Category, SrcFieldId::Methods]
+        );
+        // efi + systemd_state: the shared tail IS the whole list.
+        assert_eq!(
+            ids(&specs[5]),
+            vec![SrcFieldId::Name, SrcFieldId::Category, SrcFieldId::Methods]
+        );
+        assert_eq!(
+            ids(&specs[6]),
+            vec![SrcFieldId::Name, SrcFieldId::Category, SrcFieldId::Methods]
+        );
+    }
+
+    /// Field values round-trip (value → text → apply → value) and every
+    /// validation rule refuses + leaves the spec untouched (#18 Inc 4c).
+    #[test]
+    fn src_field_values_roundtrip_and_refusals() {
+        // ---- tree ---------------------------------------------------------
+        let tree: profile::SourceSpec =
+            serde_yaml::from_str("path: /srv\nname: rootfs\nexcludes: [cache, tmp]").unwrap();
+        assert_eq!(src_field_value(SrcFieldId::Path, &tree), "/srv");
+        assert_eq!(src_field_value(SrcFieldId::Excludes, &tree), "cache, tmp");
+        assert_eq!(src_field_value(SrcFieldId::Subvolumes, &tree), "all");
+        assert_eq!(src_field_value(SrcFieldId::Name, &tree), "rootfs");
+        assert_eq!(src_field_value(SrcFieldId::Category, &tree), "extra");
+        assert_eq!(src_field_value(SrcFieldId::Methods, &tree), "");
+
+        let mut t = tree.clone();
+        assert!(src_field_apply(SrcFieldId::Path, &mut t, "nope").is_err());
+        assert!(
+            src_field_apply(SrcFieldId::Path, &mut t, "").unwrap_err().contains("empty"),
+            "empty path refusal must say so"
+        );
+        assert_eq!(src_field_value(SrcFieldId::Path, &t), "/srv", "a refused edit changes nothing");
+        src_field_apply(SrcFieldId::Path, &mut t, "  /etc  ").unwrap();
+        assert_eq!(src_field_value(SrcFieldId::Path, &t), "/etc", "input is trimmed");
+
+        assert!(src_field_apply(SrcFieldId::Excludes, &mut t, "a, , b").is_err(), "stray comma refused");
+        assert!(src_field_apply(SrcFieldId::Excludes, &mut t, "a,").is_err(), "trailing comma refused");
+        src_field_apply(SrcFieldId::Excludes, &mut t, "a, b").unwrap();
+        assert_eq!(src_field_value(SrcFieldId::Excludes, &t), "a, b");
+        src_field_apply(SrcFieldId::Excludes, &mut t, "").unwrap();
+        assert_eq!(src_field_value(SrcFieldId::Excludes, &t), "", "empty clears the list");
+
+        src_field_apply(SrcFieldId::Subvolumes, &mut t, "@, home").unwrap();
+        assert_eq!(src_field_value(SrcFieldId::Subvolumes, &t), "@, home");
+        src_field_apply(SrcFieldId::Subvolumes, &mut t, "all").unwrap();
+        assert_eq!(src_field_value(SrcFieldId::Subvolumes, &t), "all");
+
+        // ---- pg_dump -------------------------------------------------------
+        let mut pg: profile::SourceSpec = serde_yaml::from_str("database: mydb").unwrap();
+        assert_eq!(src_field_value(SrcFieldId::Database, &pg), "mydb");
+        assert_eq!(src_field_value(SrcFieldId::User, &pg), "");
+        assert_eq!(src_field_value(SrcFieldId::Port, &pg), "");
+        assert!(src_field_apply(SrcFieldId::Database, &mut pg, "").is_err(), "database must not be empty");
+        src_field_apply(SrcFieldId::User, &mut pg, "kyo").unwrap();
+        assert_eq!(src_field_value(SrcFieldId::User, &pg), "kyo");
+        src_field_apply(SrcFieldId::User, &mut pg, "").unwrap();
+        assert_eq!(src_field_value(SrcFieldId::User, &pg), "", "empty unsets the optional field");
+        assert!(src_field_apply(SrcFieldId::Port, &mut pg, "abc").is_err());
+        assert!(src_field_apply(SrcFieldId::Port, &mut pg, "0").is_err());
+        assert!(src_field_apply(SrcFieldId::Port, &mut pg, "65536").is_err());
+        src_field_apply(SrcFieldId::Port, &mut pg, "5432").unwrap();
+        assert_eq!(src_field_value(SrcFieldId::Port, &pg), "5432");
+        src_field_apply(SrcFieldId::Port, &mut pg, "").unwrap();
+        assert_eq!(src_field_value(SrcFieldId::Port, &pg), "");
+
+        // ---- podman_save ----------------------------------------------------
+        let mut ps: profile::SourceSpec =
+            serde_yaml::from_str("images: [\"localhost/devenv:44\"]").unwrap();
+        assert_eq!(src_field_value(SrcFieldId::Images, &ps), "localhost/devenv:44");
+        assert_eq!(src_field_value(SrcFieldId::Commit, &ps), "");
+        assert!(src_field_apply(SrcFieldId::Commit, &mut ps, "nocolon").is_err());
+        assert!(src_field_apply(SrcFieldId::Commit, &mut ps, ":tag").is_err());
+        assert!(src_field_apply(SrcFieldId::Commit, &mut ps, "con:").is_err());
+        src_field_apply(SrcFieldId::Commit, &mut ps, "web: snap1").unwrap();
+        assert_eq!(src_field_value(SrcFieldId::Commit, &ps), "web:snap1", "container:tag is normalized");
+        src_field_apply(SrcFieldId::Commit, &mut ps, "").unwrap();
+        assert_eq!(src_field_value(SrcFieldId::Commit, &ps), "");
+        src_field_apply(SrcFieldId::Images, &mut ps, "").unwrap();
+        assert_eq!(src_field_value(SrcFieldId::Images, &ps), "");
+
+        // ---- gpt: bare disk names are saved as /dev/<name> ------------------
+        let mut gpt: profile::SourceSpec = serde_yaml::from_str("kind: gpt").unwrap();
+        assert_eq!(src_field_value(SrcFieldId::Device, &gpt), "");
+        src_field_apply(SrcFieldId::Device, &mut gpt, "nvme0n1").unwrap();
+        assert_eq!(src_field_value(SrcFieldId::Device, &gpt), "/dev/nvme0n1", "bare name normalized");
+        src_field_apply(SrcFieldId::Device, &mut gpt, "/dev/sda").unwrap();
+        assert_eq!(src_field_value(SrcFieldId::Device, &gpt), "/dev/sda", "absolute kept");
+        src_field_apply(SrcFieldId::Device, &mut gpt, "").unwrap();
+        assert_eq!(src_field_value(SrcFieldId::Device, &gpt), "", "empty unsets (auto disk)");
+
+        // ---- creds: include entries must be absolute -------------------------
+        let mut cr: profile::SourceSpec = serde_yaml::from_str("kind: creds").unwrap();
+        assert_eq!(src_field_value(SrcFieldId::Include, &cr), "");
+        assert!(src_field_apply(SrcFieldId::Include, &mut cr, "etc/ssh").is_err());
+        src_field_apply(SrcFieldId::Include, &mut cr, "/etc/ssh, /root/.gnupg").unwrap();
+        assert_eq!(src_field_value(SrcFieldId::Include, &cr), "/etc/ssh, /root/.gnupg");
+        src_field_apply(SrcFieldId::Include, &mut cr, "").unwrap();
+        assert_eq!(src_field_value(SrcFieldId::Include, &cr), "");
+
+        // ---- shared tail: category required, name free, methods validated ----
+        let mut efi: profile::SourceSpec = serde_yaml::from_str("kind: efi").unwrap();
+        assert!(src_field_apply(SrcFieldId::Category, &mut efi, "").is_err(), "category must not be empty");
+        src_field_apply(SrcFieldId::Category, &mut efi, " boot ").unwrap();
+        assert_eq!(src_field_value(SrcFieldId::Category, &efi), "boot");
+        src_field_apply(SrcFieldId::Name, &mut efi, "esp").unwrap();
+        assert_eq!(src_field_value(SrcFieldId::Name, &efi), "esp");
+        src_field_apply(SrcFieldId::Name, &mut efi, "").unwrap();
+        assert_eq!(src_field_value(SrcFieldId::Name, &efi), "", "empty name unsets");
+        assert!(src_field_apply(SrcFieldId::Methods, &mut efi, "tar, rsync").is_err(), "unknown method refused");
+        src_field_apply(SrcFieldId::Methods, &mut efi, "btrfs, tar").unwrap();
+        assert_eq!(src_field_value(SrcFieldId::Methods, &efi), "btrfs, tar");
+        src_field_apply(SrcFieldId::Methods, &mut efi, "").unwrap();
+        assert_eq!(src_field_value(SrcFieldId::Methods, &efi), "", "empty = kind default");
+    }
+
+    /// The sources-section row: `[kind] ident · category (name)` — the ident
+    /// is the recognisable part (path/database/images/device), ellipsized to
+    /// 48 chars (#18 Inc 4c, Kyo's glance-at-a-glance ask).
+    #[test]
+    fn source_label_shows_kind_ident_category_name() {
+        let specs: Vec<profile::SourceSpec> = serde_yaml::from_str(
+            r#"
+- path: /
+  name: rootfs
+- images: ["localhost/devenv:44"]
+  commit:
+    container: web
+    tag: snap1
+- kind: creds
+- kind: gpt
+- kind: efi
+- path: /very/long/path/that/goes/on/and/on/and/on/past/the/ellipsize/limit/for/sure/yes
+"#,
+        )
+        .unwrap();
+        assert_eq!(source_label(&specs[0]), "[tree] / · extra (rootfs)");
+        assert_eq!(
+            source_label(&specs[1]),
+            "[podman_save] localhost/devenv:44 + web:snap1 · extra"
+        );
+        assert_eq!(source_label(&specs[2]), "[creds] baseline · extra");
+        assert_eq!(source_label(&specs[3]), "[gpt] (auto disk) · boot");
+        assert_eq!(source_label(&specs[4]), "[efi] — · boot");
+        let l = source_label(&specs[5]);
+        assert!(l.contains('…'), "long idents ellipsize, got: {l}");
+        assert!(l.starts_with("[tree] /very"), "got: {l}");
+        assert!(l.ends_with(" · extra"), "got: {l}");
+    }
+
+    /// The full drill flow: Enter on a source row drills into its fields,
+    /// Enter on `path` edits it, apply validates + rebuilds + marks the
+    /// `sources` node, a bad value is refused with the input open, Esc backs
+    /// out re-selecting the source row, and `s` saves the sources node
+    /// targeted (#18 Inc 4c).
+    #[test]
+    fn src_editor_drills_edits_applies_and_saves_targeted() {
+        let dir = std::env::temp_dir().join(format!("keel-tui-srcedit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pp = dir.join("profile.yaml");
+        let orig = r#"# keel profile — generated by `keel suggest` on TEST.
+
+name: TEST
+# engines note — sits ABOVE the node, must survive a targeted engines save
+engines:
+  zstd_level: 6
+destination:
+  mount_point: /mnt/backup
+# sources note — sits ABOVE the sources node, must survive a targeted save
+sources:
+  - path: /
+    name: rootfs
+"#;
+        std::fs::write(&pp, orig).unwrap();
+
+        let mut st = State::new(Some(pp.display().to_string()));
+        assert!(st.profile.is_some(), "profile must load: {:?}", st.profile_err);
+        assert_eq!(st.profile.as_ref().unwrap().1.sources.len(), 1);
+
+        // Open the editor; the source row sits after the 9 static fields
+        // (no borg method → borg fields hidden).
+        open_field_editor(&mut st);
+        let nfields = visible_fields(&st.profile.as_ref().unwrap().1).len();
+        assert_eq!(nfields, 9);
+        st.field_editor.as_mut().unwrap().sel = nfields;
+
+        // Enter on the source row → drill into its fields.
+        drill_into_source(&mut st, 0);
+        assert_eq!(st.field_editor.as_ref().unwrap().drill, Some(0));
+        assert_eq!(st.field_editor.as_ref().unwrap().sel, 0);
+        let tree_fields = src_fields(&st.profile.as_ref().unwrap().1.sources[0]);
+        assert_eq!(tree_fields.len(), 6, "tree: path/excludes/subvolumes + the shared tail");
+        assert_eq!(tree_fields[0].id, SrcFieldId::Path);
+
+        // Enter on `path` → edit mode, prefilled with the current value.
+        begin_src_edit(&mut st);
+        {
+            let fe = st.field_editor.as_ref().unwrap();
+            assert_eq!(fe.src_editing, Some(SrcFieldId::Path));
+            let prefill: String = fe.chars.iter().collect();
+            assert_eq!(prefill, "/", "the input is prefilled with the current path");
+            assert_eq!(fe.cursor, 1);
+        }
+
+        // Type /etc and apply.
+        st.field_editor.as_mut().unwrap().chars = "/etc".chars().collect();
+        st.field_editor.as_mut().unwrap().cursor = 4;
+        apply_src_field_edit(&mut st);
+        let spec0 = st.profile.as_ref().unwrap().1.sources[0].clone();
+        assert_eq!(src_field_value(SrcFieldId::Path, &spec0), "/etc");
+        assert!(st.touched.contains("sources"), "a source edit marks the sources node");
+        assert!(st.profile_dirty, "an applied edit marks the profile dirty");
+        assert!(st.plan.is_some(), "the plan rebuilt (/etc exists)");
+        assert!(st.msg.contains("path = /etc"), "got: {}", st.msg);
+        {
+            let fe = st.field_editor.as_ref().unwrap();
+            assert!(fe.src_editing.is_none(), "a successful apply closes the input");
+            assert_eq!(fe.drill, Some(0), "the drill-down stays open");
+        }
+
+        // A relative path is refused: the message explains, the input stays
+        // open, the value is unchanged.
+        st.field_editor.as_mut().unwrap().src_editing = Some(SrcFieldId::Path);
+        st.field_editor.as_mut().unwrap().chars = "nope".chars().collect();
+        st.field_editor.as_mut().unwrap().cursor = 4;
+        apply_src_field_edit(&mut st);
+        assert!(st.msg.contains("absolute"), "refusal must explain, got: {}", st.msg);
+        let spec0 = st.profile.as_ref().unwrap().1.sources[0].clone();
+        assert_eq!(src_field_value(SrcFieldId::Path, &spec0), "/etc", "a refused edit changes nothing");
+        assert!(st.field_editor.as_ref().unwrap().src_editing.is_some(), "a refused edit keeps the input open");
+
+        // Esc-equivalent: back to the main list, re-selecting the source row.
+        back_from_source(&mut st);
+        assert_eq!(st.field_editor.as_ref().unwrap().sel, nfields);
+        assert!(st.field_editor.as_ref().unwrap().drill.is_none());
+
+        // Save — targeted sources replacement.
+        st.field_editor = None;
+        save_profile(&mut st);
+        let text = std::fs::read_to_string(&pp).unwrap();
+        assert!(text.contains("path: /etc"), "the new path is on disk, got:\n{text}");
+        assert!(text.contains("kind: tree"), "the kind is explicit on save, got:\n{text}");
+        assert!(text.contains("# sources note"), "the comment above sources survives, got:\n{text}");
+        assert!(text.contains("# engines note"), "the engines comment survives, got:\n{text}");
+        assert!(text.contains("generated by `keel suggest`"), "the suggest header survives, got:\n{text}");
+        assert!(!text.contains("saved from the TUI"), "no re-serialization header on a targeted save");
+        let re: profile::Profile = serde_yaml::from_str(&text).unwrap();
+        assert_eq!(re.sources.len(), 1);
+        assert_eq!(src_field_value(SrcFieldId::Path, &re.sources[0]), "/etc");
+        assert_eq!(src_field_value(SrcFieldId::Name, &re.sources[0]), "rootfs");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Drill bounds + back re-selection: a stale index is refused, back from
+    /// a drill re-selects the source row, and begin_src_edit without a drill
+    /// is a no-op (#18 Inc 4c).
+    #[test]
+    fn src_editor_drill_bounds_and_back_reselect() {
+        let dir = std::env::temp_dir().join(format!("keel-tui-srcedit2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pp = dir.join("profile.yaml");
+        let orig = r#"name: TEST
+destination:
+  mount_point: /mnt/backup
+sources:
+  - path: /
+    name: rootfs
+  - kind: efi
+"#;
+        std::fs::write(&pp, orig).unwrap();
+
+        let mut st = State::new(Some(pp.display().to_string()));
+        assert!(st.profile.is_some(), "profile must load: {:?}", st.profile_err);
+        open_field_editor(&mut st);
+        let nfields = visible_fields(&st.profile.as_ref().unwrap().1).len();
+
+        // A stale drill index is refused — nothing changes.
+        drill_into_source(&mut st, 5);
+        assert!(st.msg.contains("no such source"), "got: {}", st.msg);
+        assert!(st.field_editor.as_ref().unwrap().drill.is_none());
+
+        // Drill into the second source; back re-selects its row.
+        drill_into_source(&mut st, 1);
+        assert_eq!(st.field_editor.as_ref().unwrap().drill, Some(1));
+        assert_eq!(st.field_editor.as_ref().unwrap().sel, 0);
+        back_from_source(&mut st);
+        assert_eq!(st.field_editor.as_ref().unwrap().sel, nfields + 1);
+        assert!(st.field_editor.as_ref().unwrap().drill.is_none());
+
+        // begin_src_edit without a drill is a no-op (main list).
+        begin_src_edit(&mut st);
+        assert!(st.field_editor.as_ref().unwrap().src_editing.is_none());
 
         std::fs::remove_dir_all(&dir).ok();
     }
