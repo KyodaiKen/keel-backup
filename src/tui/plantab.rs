@@ -372,6 +372,16 @@ pub(crate) fn render_plan(f: &mut Frame, st: &State, area: ratatui::layout::Rect
             lines.push(Line::styled(format!("   name      : {}", p.profile_name), Style::default().fg(Color::DarkGray)));
             lines.push(Line::styled(format!("   destination: {}", p.destination), Style::default().fg(Color::Cyan)));
             lines.push(Line::styled(format!("   day dir   : {}", p.day_dir.display()), Style::default().fg(Color::Cyan)));
+            // P10b: exclude patterns that won't take effect for the selected
+            // methods (same pure function the CLI surfaces call).
+            for it in p.items.iter() {
+                for w in plan::exclude_warnings(&it.excludes, &it.methods) {
+                    lines.push(Line::styled(
+                        format!("   ⚠ {}: {}", it.name, w.replace('\n', " ")),
+                        Style::default().fg(Color::Yellow),
+                    ));
+                }
+            }
             lines.push(Line::from(Span::raw("   ")));
             // Real columns: category width across source rows, tag width
             // across the applicable method rows (stable — applicability

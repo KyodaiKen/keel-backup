@@ -40,6 +40,82 @@ fn parse_methods(i: usize, methods: Option<&Vec<String>>, default: &[MethodKind]
     }
 }
 
+/// P10b (Kyo, 2026-12-15): exclude patterns that will NOT take effect for
+/// a source's selected methods. Pure function — every display surface
+/// (TUI plan tab, `keel plan`, the `keel run` banner) calls this, so the
+/// wording stays in one place.
+///
+/// Cases:
+/// 1. `btrfs` streams whole subvolumes: ALL excludes are ignored for it
+///    (they still apply when tar/borg/squashfs are selected alongside).
+/// 2. borg-only `re:`/`sh:` patterns: tar/squashfs treat them as literal
+///    globs and match nothing (only borg understands them).
+/// 3. bare simple names (`cache`, `.cache`): borg matches patterns against
+///    the FULL path, so a bare name matches nothing there — the portable
+///    form is `**/name` (tar honours bare names via basename matching,
+///    squashfs ladders them, so those methods are fine).
+pub fn exclude_warnings(excludes: &[String], methods: &[Method]) -> Vec<String> {
+    let mut w = Vec::new();
+    if excludes.is_empty() || methods.is_empty() {
+        return w;
+    }
+    let n = excludes.len();
+    // Case 1: btrfs ignores excludes entirely.
+    let has_btrfs = methods.iter().any(|m| m.kind == MethodKind::Btrfs);
+    let has_other = methods.iter().any(|m| m.kind != MethodKind::Btrfs);
+    if has_btrfs {
+        w.push(if has_other {
+            format!(
+                "{n} exclude pattern(s) ignored by btrfs-send (streams whole subvolumes) — they still apply to the other methods"
+            )
+        } else {
+            format!(
+                "ALL {n} exclude pattern(s) ignored — btrfs-send streams the whole subvolume and is the only method"
+            )
+        });
+    }
+    // Case 2: borg-only regex/shell patterns under tar/squashfs.
+    let borg_only: Vec<&str> = excludes
+        .iter()
+        .map(|s| s.as_str())
+        .filter(|s| s.starts_with("re:") || s.starts_with("sh:"))
+        .collect();
+    if !borg_only.is_empty() {
+        for m in methods {
+            let tag = match m.kind {
+                MethodKind::Tar => "tar",
+                MethodKind::Squashfs => "squashfs",
+                _ => continue,
+            };
+            w.push(format!(
+                "{tag}: borg-only exclude pattern(s) {borg_only:?} are treated as literal globs — they match nothing under {tag}"
+            ));
+        }
+    }
+    // Case 3: bare simple names under borg (need the `**/` portable form).
+    let has_borg = methods.iter().any(|m| m.kind == MethodKind::Borg);
+    if has_borg {
+        let bare: Vec<&str> = excludes
+            .iter()
+            .map(|s| s.as_str())
+            .filter(|s| {
+                !s.starts_with("**/")
+                    && !s.starts_with("re:")
+                    && !s.starts_with("sh:")
+                    && !s.contains('*')
+                    && !s.contains('?')
+                    && !s.contains('[')
+            })
+            .collect();
+        if !bare.is_empty() {
+            w.push(format!(
+                "borg: bare exclude pattern(s) {bare:?} match nothing — borg matches the FULL path; use the `**/name` form (tar/squashfs are fine as-is)"
+            ));
+        }
+    }
+    w
+}
+
 /// Display-only plan entry for an INACTIVE source (`active: false`): no
 /// validation (the source may be broken while inactive — that is allowed),
 /// no methods. The TUI plan tab shows it as an unchecked checkbox row; the
@@ -487,5 +563,41 @@ mod tests {
         assert!(plan.skipped[0].methods.is_empty(), "skipped items carry no methods");
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// P10b: the three ignore-cases (btrfs / borg-only patterns / bare
+    /// names under borg) + the clean case.
+    #[test]
+    fn exclude_warnings_cases() {
+        let m = |k: MethodKind| Method { kind: k, artifact: String::new() };
+        // No excludes (or no methods) → nothing.
+        assert!(exclude_warnings(&[], &[m(MethodKind::Btrfs)]).is_empty());
+        assert!(exclude_warnings(&["**/.cache".into()], &[]).is_empty());
+
+        // Case 1: btrfs + others → "still apply" variant.
+        let ex = vec!["**/.cache".to_string()];
+        let w = exclude_warnings(&ex, &[m(MethodKind::Btrfs), m(MethodKind::Borg)]);
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].contains("ignored by btrfs-send") && w[0].contains("still apply"), "{:#?}", w);
+        // btrfs ONLY → "only method" variant.
+        let w = exclude_warnings(&ex, &[m(MethodKind::Btrfs)]);
+        assert!(w[0].contains("only method"), "{w:?}");
+
+        // Case 2: borg-only patterns under tar + squashfs → one warning each.
+        let ex2 = vec!["re:(?i).*/[^/]*cache[^/]*(/|$)".to_string()];
+        let w = exclude_warnings(&ex2, &[m(MethodKind::Borg), m(MethodKind::Tar), m(MethodKind::Squashfs)]);
+        assert_eq!(w.len(), 2, "{w:?}");
+        assert!(w[0].contains("tar:") && w[1].contains("squashfs:"), "{w:?}");
+        // ...and none under borg alone.
+        assert!(exclude_warnings(&ex2, &[m(MethodKind::Borg)]).is_empty());
+
+        // Case 3: bare names under borg → use-**/ warning; tar/squashfs fine.
+        let ex3 = vec!["cache".to_string()];
+        let w = exclude_warnings(&ex3, &[m(MethodKind::Borg), m(MethodKind::Tar)]);
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].contains("borg:") && w[0].contains("**/name"), "{w:?}");
+
+        // Clean: portable `**/` form + tar/borg/squashfs → nothing.
+        assert!(exclude_warnings(&ex, &[m(MethodKind::Tar), m(MethodKind::Borg), m(MethodKind::Squashfs)]).is_empty());
     }
 }

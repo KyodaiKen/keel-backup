@@ -410,6 +410,10 @@ fn cmd_plan(profile_ref: Option<&str>) -> Result<()> {
                 plan::MethodKind::Plain => println!("  {}/{}  ←  {}  [plain files]", it.category, it.name, it.source.as_str()),
             }
         }
+        // P10b: exclude patterns that won't take effect for the selected methods.
+        for w in plan::exclude_warnings(&it.excludes, &it.methods) {
+            println!("    ⚠ {}", w.replace('\n', " "));
+        }
     }
     if !p.skipped.is_empty() {
         println!();
@@ -506,6 +510,12 @@ fn cmd_run(profile_ref: Option<&str>, dry_run: bool, yes: bool, json_events: boo
                 "".into()
             }
         );
+        // P10b: surface exclude/method incompatibilities BEFORE the confirm.
+        for it in &p.items {
+            for w in plan::exclude_warnings(&it.excludes, &it.methods) {
+                println!("  ⚠ {}: {}", it.name, w.replace('\n', " "));
+            }
+        }
         if !yes {
             print!("Proceed? [y/N] ");
             std::io::stdout().flush().ok();
