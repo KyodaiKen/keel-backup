@@ -23,6 +23,8 @@
 //! `State::restore_prompt` — separate from the loaded day, so the prompt
 //! can open before any day exists. Tests: `tests.rs`.
 
+pub(crate) mod browse;
+
 use std::path::{Path, PathBuf};
 use anyhow::Context;
 use crossterm::event::KeyCode;

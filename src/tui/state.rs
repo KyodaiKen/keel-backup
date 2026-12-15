@@ -238,6 +238,9 @@ pub(crate) struct State {
     pub(crate) restore_running: bool,
     pub(crate) restore_pid: Option<u32>,
     pub(crate) restore_interrupt: bool,
+    // P8 8e.3 — the borg browse overlay (None = closed). The overlay layer
+    // in `run.rs` consumes all its keys; closing always unmounts.
+    pub(crate) browse: Option<crate::tui::restoretab::browse::BrowseState>,
     pub(crate) pending_restore_elevated: Option<(PathBuf, PathBuf)> // (day dir, selection file)
 }
 
@@ -292,6 +295,7 @@ impl State {
             restore_running: false,
             restore_pid: None,
             restore_interrupt: false,
+            browse: None,
             pending_restore_elevated: None,
         };
         st.reload();

@@ -23,6 +23,10 @@ use crate::tui::restoretab::{
     restore_cycle_method, restore_down, restore_prompt_submit, restore_reload_day, restore_spawn_inputs,
     restore_toggle, restore_up, write_selection_file, ConfirmKeyResult,
 };
+use crate::tui::restoretab::browse::{
+    browse_back, browse_down, browse_enter, browse_refresh, browse_up, restore_begin_browse,
+    restore_browse_close,
+};
 use crate::tui::srcdrill::{apply_src_field_edit, apply_src_list_edit, back_from_source, begin_src_edit, drill_into_source};
 use crate::tui::srcfields::src_fields;
 use crate::tui::srcpickers::list_toggle;
@@ -630,6 +634,39 @@ pub(crate) fn run_loop(
             continue;
         }
 
+        // P8 8e.3: the borg browse overlay swallows its own keys — and
+        // q/Esc/Ctrl+C CLOSE + unmount here, so no quit path can ever fall
+        // through to the global handlers with a FUSE mount still up.
+        if st.browse.is_some() {
+            let is_ctrl_c = ev.code == KeyCode::Char('c')
+                && ev.modifiers.contains(crossterm::event::KeyModifiers::CONTROL);
+            if is_ctrl_c || matches!(ev.code, KeyCode::Char('q') | KeyCode::Char('Q') | KeyCode::Esc) {
+                restore_browse_close(&mut st);
+                continue;
+            }
+            match ev.code {
+                KeyCode::Up => { if let Some(b) = st.browse.as_mut() { browse_up(b); } }
+                KeyCode::Down => { if let Some(b) = st.browse.as_mut() { browse_down(b); } }
+                // Some terminals/SSH stacks report Enter as CR/LF — accept all.
+                KeyCode::Enter | KeyCode::Char('\r') | KeyCode::Char('\n') => {
+                    if let Some(b) = st.browse.as_mut() { browse_enter(b); }
+                }
+                KeyCode::Backspace => {
+                    let at_root = st.browse.as_ref().map(|b| b.depth == 0).unwrap_or(true);
+                    if at_root {
+                        restore_browse_close(&mut st);
+                    } else if let Some(b) = st.browse.as_mut() {
+                        browse_back(b);
+                    }
+                }
+                KeyCode::Char('r') | KeyCode::Char('R') => {
+                    if let Some(b) = st.browse.as_mut() { browse_refresh(b); }
+                }
+                _ => {}
+            }
+            continue;
+        }
+
         // P8 8e.2: the restore confirm overlay — swallows its own keys
         // (house pattern). y = start (elevating via `sudo -v` first when
         // root is on the table), s = start unprivileged, n/Esc = cancel
@@ -697,6 +734,12 @@ pub(crate) fn run_loop(
                 }
                 KeyCode::Char('r') | KeyCode::Char('R') => {
                     restore_reload_day(&mut st);
+                    true
+                }
+                // P8 8e.3: browse the ACTIVE borg archive of the source row
+                // under the cursor (mount + drillable overlay).
+                KeyCode::Char('b') | KeyCode::Char('B') => {
+                    restore_begin_browse(&mut st);
                     true
                 }
                 // Some terminals/SSH stacks report Enter as CR/LF — accept all.

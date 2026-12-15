@@ -107,6 +107,13 @@ pub(crate) fn render(f: &mut Frame, st: &mut State) {
         crate::tui::restoretab::render_restore_confirm(f, st, chunks[1]);
     }
 
+    // P8 8e.3: the borg browse overlay (drillable FUSE-mount listing) —
+    // topmost layer; its key block in `run.rs` owns q/Esc/^C so closing
+    // always unmounts.
+    if st.browse.is_some() {
+        crate::tui::restoretab::browse::render_browse(f, st, chunks[1]);
+    }
+
     let profile_s = match &st.profile {
         Some((pp, p)) => format!("{} ({})", p.name, pp.display()),
         None => "— no profile —".to_string(),
