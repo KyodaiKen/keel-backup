@@ -154,14 +154,17 @@ pub struct BorgMethod {
     /// encryption (the safest unattended mode: the repo alone is useless
     /// without the passphrase).
     pub repo: PathBuf,
-    /// File holding the repo passphrase (one line, ideally `chmod 600`/`0400`,
-    /// readable by the user keel runs as). Reuse the existing passphrase file
-    /// (e.g. `/home/kyo/bp.txt`) to open pre-existing repos.
+    /// Legacy passphrase file (raw single line, ideally `chmod 600`/`0400`).
     ///
-    /// Safety behavior: if the repo already exists this file MUST exist
-    /// (keel never invents a passphrase for a live repo). If the repo does
-    /// not exist yet and the file is missing, keel generates a strong random
-    /// passphrase, stores it there with `0400`, and prints a loud notice.
+    /// #11c (Kyo 2026-12-15): the PRIMARY passphrase source is the profile's
+    /// `env_file` — put `BORG_PASSPHRASE=*** in it and keel loads it
+    /// literally (`$`-safe, no shell). This field stays as (a) the fallback
+    /// for pre-existing RAW passphrase files (e.g. `/home/kyo/bp.txt`) and
+    /// (b) the storage for keel-generated bootstrap passphrases (first run,
+    /// no repo yet: generated, written `0400`, loud notice). An env-shaped
+    /// file here is REFUSED — keel never sends a whole file as a passphrase
+    /// (field-test bug #11). If the repo already exists, keel never invents
+    /// a passphrase for a live repo.
     pub passphrase_file: PathBuf,
     /// Borg compression spec, default `zstd,6`.
     #[serde(default = "default_borg_compression")]

@@ -4,20 +4,28 @@
 //! repos on the rotating SSD):
 //! - one shared repo per mount point, archives from all hosts intermixed
 //! - archive names: `<host>-<source>-<UTC ts>` (e.g. `feline-home-2026-11-23-21-58-00`)
-//! - passphrase comes from a file (`BORG_PASSPHRASE` in-process env — never
-//!   argv, never logs), typically the existing `/home/kyo/bp.txt`
+//! - passphrase: ENV FIRST (#11c, Kyo 2026-12-15) — the profile's `env_file`
+//!   is loaded into the process env before any borg step (plan/run.rs), so
+//!   `BORG_PASSPHRASE` there wins; `BORG_PASSCOMMAND` is handed off to borg
+//!   itself. `methods.borg.passphrase_file` remains as the LEGACY raw-file
+//!   fallback (e.g. `/home/kyo/bp.txt`) and as the storage for keel-generated
+//!   bootstrap passphrases. Values are never argv, never logged.
 //! - `BORG_RELOCATED_REPO_ACCESS_IS_OK=yes`: the repo lives on a drive that
 //!   moves between machines by design (the legacy transfer script sets the
 //!   same flag for exactly this reason)
 //!
 //! Security posture (safest unattended mode):
 //! - new repos are created with `repokey`: the key sits with the
-//!   repo (on the SSD) and the passphrase lives elsewhere (passphrase file).
-//!   Stealing the SSD alone yields nothing.
+//!   repo (on the SSD) and the passphrase lives elsewhere (env file or
+//!   passphrase file). Stealing the SSD alone yields nothing.
 //! - keel NEVER invents a passphrase for an existing repo — that would be a
 //!   silent data-loss footgun. It refuses with a clear error instead.
-//! - bootstrap (no repo yet, no passphrase file): a 256-bit random
-//!   passphrase is generated, stored `0400`, and a loud notice is printed.
+//! - bootstrap (no repo yet, no passphrase source): a 256-bit random
+//!   passphrase is generated, stored `0400` at `passphrase_file`, and a loud
+//!   notice is printed.
+//! - an env-shaped `passphrase_file` (KEY=*** lines) is REFUSED — the
+//!   field-test bug #11 sent the whole file as one passphrase. Keel never
+//!   parses values out of it; that file belongs in the profile's `env_file`.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -42,32 +50,106 @@ pub fn valid_excludes(excludes: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// Load the passphrase from its file, or bootstrap one when (and only when)
-/// the repo does not exist yet.
+/// Where the capture-side passphrase came from (#11c).
+#[derive(Debug, PartialEq)]
+pub enum PassSource {
+    /// `BORG_PASSPHRASE` already in the process env (profile `env_file`).
+    Env,
+    /// Legacy raw `passphrase_file` (one line, e.g. bp.txt).
+    File,
+}
+
+/// Resolution outcome of [`resolve_capture_pass`].
+#[derive(Debug, PartialEq)]
+pub enum PassResolution {
+    /// Explicit passphrase value; the `PassSource` says where it came from.
+    Value(String, PassSource),
+    /// `BORG_PASSCOMMAND` is set (and no `BORG_PASSPHRASE`): borg
+    /// authenticates itself from the inherited environment — keel must NOT
+    /// set `BORG_PASSPHRASE` (an empty value in [`borg_env`] is skipped).
+    HandOff,
+    /// No passphrase source anywhere and the repo does not exist yet: keel
+    /// may bootstrap one into `passphrase_file`.
+    Bootstrap,
+}
+
+/// True when `text` looks like an env file (a non-comment `KEY=*** line
+/// with a plausible shell-identifier key). Used ONLY to refuse env-shaped
+/// `passphrase_file` values — keel never extracts values from it (#11 trap).
+fn looks_like_env_file(text: &str) -> bool {
+    text.lines().any(|l| {
+        let l = l.trim();
+        let Some((k, _v)) = l.split_once('=') else { return false };
+        if l.is_empty() || l.starts_with('#') {
+            return false;
+        }
+        let k = k.trim();
+        !k.is_empty()
+            && !k.chars().next().is_some_and(|c| c.is_ascii_digit())
+            && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    })
+}
+
+/// #11c passphrase resolution for the capture side — PURE core (takes the
+/// env sources directly, no `std::env` access), so it is unit-testable.
 ///
-/// Returns `(passphrase, bootstrapped)`. The passphrase value is never
-/// logged by keel — only the file path.
-pub fn load_or_bootstrap_passphrase(file: &Path, repo: &Path) -> Result<(String, bool)> {
+/// Order (env-first, Kyo 2026-12-15): `BORG_PASSPHRASE` env → `BORG_PASSCOMMAND`
+/// env (hand-off) → legacy raw `passphrase_file` (env-shaped content is
+/// REFUSED, never parsed) → bootstrap (repo missing) or refuse (live repo).
+pub fn resolve_capture_pass(
+    env_pass: Option<String>,
+    env_command: Option<String>,
+    file: &Path,
+    repo_exists: bool,
+) -> Result<PassResolution> {
+    if let Some(p) = env_pass.filter(|v| !v.trim().is_empty()) {
+        return Ok(PassResolution::Value(p, PassSource::Env));
+    }
+    if env_command.filter(|v| !v.trim().is_empty()).is_some() {
+        return Ok(PassResolution::HandOff);
+    }
     if file.is_file() {
         let text = std::fs::read_to_string(file)
             .with_context(|| format!("reading passphrase file {}", file.display()))?;
+        if looks_like_env_file(&text) {
+            bail!(
+                "passphrase_file {} looks like an ENV FILE (KEY=*** lines) — \
+                 keel will not send the whole file as a passphrase (field-test \
+                 bug #11). Put `BORG_PASSPHRASE=*** in the profile's \
+                 `env_file:` (keel loads it literally, `$`-safe) instead, or \
+                 point `passphrase_file` at a raw one-line file.",
+                file.display()
+            );
+        }
         let p = text.trim();
         if p.is_empty() {
             bail!("passphrase file {} is empty", file.display());
         }
-        return Ok((p.to_string(), false));
+        return Ok(PassResolution::Value(p.to_string(), PassSource::File));
     }
-    if repo_exists(repo) {
+    if repo_exists {
         bail!(
-            "passphrase file {} is missing, but repo {} already exists — \
-             keel will not invent a passphrase for a live repo (you would never \
-             unlock it). Restore the file (e.g. your bp.txt) or point \
-             `methods.borg.passphrase_file` at the right one.",
-            file.display(),
-            repo.display()
+            "no borg passphrase available: repo already exists, but \
+             BORG_PASSPHRASE is not in the environment (profile `env_file:`) \
+             and passphrase file {} is missing — keel will not invent a \
+             passphrase for a live repo (you would never unlock it). Set \
+             `BORG_PASSPHRASE` via `env_file:` or restore the file.",
+            file.display()
         );
     }
-    // Bootstrap: repo and file are both absent → generate a strong passphrase.
+    if file.as_os_str().is_empty() {
+        bail!(
+            "no borg passphrase source and `methods.borg.passphrase_file` is \
+             unset — set `BORG_PASSPHRASE` via the profile's `env_file:`, or \
+             set `passphrase_file` as the storage for a keel-generated one"
+        );
+    }
+    Ok(PassResolution::Bootstrap)
+}
+
+/// Generate a 256-bit random passphrase, write it `0400` to `file`, return
+/// the value. Bootstrap only — reached exclusively via [`PassResolution::Bootstrap`].
+fn bootstrap_passphrase(file: &Path) -> Result<String> {
     let mut buf = [0u8; 32];
     let mut f = std::fs::File::open("/dev/urandom")
         .context("opening /dev/urandom for passphrase bootstrap")?;
@@ -87,19 +169,36 @@ pub fn load_or_bootstrap_passphrase(file: &Path, repo: &Path) -> Result<(String,
     // chmod 0400 — owner (root) read-only.
     std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o400))
         .with_context(|| format!("setting 0400 on {}", file.display()))?;
-    Ok((hex, true))
+    Ok(hex)
 }
 
-/// Base environment shared by every borg invocation here.
+/// Env-agnostic passphrase resolution for `file`/`repo` — the thin legacy
+/// core (no env sources); [`create`] uses the env-aware [`resolve_capture_pass`].
+/// Returns `(passphrase, bootstrapped)`; the value is never logged.
+pub fn load_or_bootstrap_passphrase(file: &Path, repo: &Path) -> Result<(String, bool)> {
+    match resolve_capture_pass(None, None, file, repo_exists(repo))? {
+        PassResolution::Value(p, _) => Ok((p, false)),
+        PassResolution::HandOff => bail!("internal: hand-off without env sources"),
+        PassResolution::Bootstrap => Ok((bootstrap_passphrase(file)?, true)),
+    }
+}
+
+/// Base environment shared by every borg invocation here. An EMPTY
+/// passphrase means hand-off (`BORG_PASSCOMMAND` inherited from our env) —
+/// `BORG_PASSPHRASE` is then left unset on purpose; setting it empty would
+/// shadow the hand-off.
 fn borg_env(passphrase: &str) -> Vec<(&str, &str)> {
-    vec![
-        ("BORG_PASSPHRASE", passphrase),
+    let mut v = vec![
         // The repo is on a drive that moves between machines by design.
         ("BORG_RELOCATED_REPO_ACCESS_IS_OK", "yes"),
         // Defensive parity with the legacy transfer script; harmless for
         // encrypted repos.
         ("BORG_UNKNOWN_UNENCRYPTED_REPO_ACCESS_IS_OK", "yes"),
-    ]
+    ];
+    if !passphrase.is_empty() {
+        v.insert(0, ("BORG_PASSPHRASE", passphrase));
+    }
+    v
 }
 
 fn run_borg(args: &[String], passphrase: &str, stderr_label: &str) -> Result<()> {
@@ -142,13 +241,30 @@ pub struct BorgCreateConfig {
 /// the end-of-run `borg prune`.
 pub fn create(cfg: &BorgCreateConfig) -> Result<(String, bool)> {
     valid_excludes(&cfg.excludes)?;
-    let (passphrase, bootstrapped) = load_or_bootstrap_passphrase(&cfg.passphrase_file, &cfg.repo)?;
+    // #11c: env-first resolution. The profile's `env_file` is already loaded
+    // into this process's env before any borg step (plan/run.rs loads it at
+    // the top of `run`), so BORG_PASSPHRASE/BORG_PASSCOMMAND set there win;
+    // `passphrase_file` is the legacy raw-file fallback + bootstrap target.
+    let repo_was_missing = !repo_exists(&cfg.repo);
+    let resolution = resolve_capture_pass(
+        std::env::var("BORG_PASSPHRASE").ok(),
+        std::env::var("BORG_PASSCOMMAND").ok(),
+        &cfg.passphrase_file,
+        !repo_was_missing,
+    )?;
 
     let repo_parent = cfg.repo.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(repo_parent)
         .with_context(|| format!("creating parent for borg repo {}", cfg.repo.display()))?;
 
-    if !repo_exists(&cfg.repo) {
+    let (passphrase, bootstrapped) = match resolution {
+        PassResolution::Value(p, _) => (p, false),
+        // borg authenticates itself from the inherited BORG_PASSCOMMAND.
+        PassResolution::HandOff => (String::new(), false),
+        PassResolution::Bootstrap => (bootstrap_passphrase(&cfg.passphrase_file)?, true),
+    };
+
+    if repo_was_missing {
         let mut init_args: Vec<String> = vec!["init".into(), "--encryption=repokey".into()];
         init_args.push(cfg.repo.to_string_lossy().to_string());
         run_borg(&init_args, &passphrase, "init")?;
@@ -478,6 +594,90 @@ mod tests {
         let e = load_or_bootstrap_passphrase(&file, &dir.join("repo")).unwrap_err();
         assert!(e.to_string().contains("will not invent a passphrase"));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // ---- #11c: env-first passphrase resolution (pure core) ----
+
+    fn tmp_env_file(name: &str, content: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("keel-11c-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join(name);
+        std::fs::write(&f, content).unwrap();
+        f
+    }
+
+    #[test]
+    fn resolve_env_pass_wins_over_file() {
+        let f = tmp_env_file("bp1", "file-pass\n");
+        let r = resolve_capture_pass(Some("env-pass".into()), None, &f, true).unwrap();
+        assert_eq!(r, PassResolution::Value("env-pass".into(), PassSource::Env));
+    }
+
+    #[test]
+    fn resolve_env_empty_counts_as_unset() {
+        let f = tmp_env_file("bp2", "file-pass\n");
+        let r = resolve_capture_pass(Some(String::new()), None, &f, true).unwrap();
+        assert_eq!(r, PassResolution::Value("file-pass".into(), PassSource::File));
+    }
+
+    #[test]
+    fn resolve_passcommand_handoff_beats_file() {
+        // env-first: a hand-off source wins over the legacy file fallback.
+        let f = tmp_env_file("bp3", "file-pass\n");
+        let r = resolve_capture_pass(None, Some("cat /run/secrets/borg".into()), &f, true).unwrap();
+        assert_eq!(r, PassResolution::HandOff);
+        // empty command counts as unset → file fallback
+        let r = resolve_capture_pass(None, Some(String::new()), &f, true).unwrap();
+        assert_eq!(r, PassResolution::Value("file-pass".into(), PassSource::File));
+    }
+
+    #[test]
+    fn resolve_env_shaped_file_is_refused_not_parsed() {
+        // The #11 trap: an env file pointed at as passphrase_file must be
+        // REFUSED with guidance — never sent whole, never value-extracted.
+        let f = tmp_env_file("bp4", "# comment\nBORG_PASSPHRASE=***\n");
+        let e = resolve_capture_pass(None, None, &f, true).unwrap_err().to_string();
+        assert!(e.contains("ENV FILE"), "{e}");
+        assert!(e.contains("env_file"), "{e}");
+    }
+
+    #[test]
+    fn resolve_bootstrap_and_refuse_branches() {
+        let dir = std::env::temp_dir().join(format!("keel-11c-miss-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let missing = dir.join("nope");
+        // no sources + repo missing + file path set → Bootstrap
+        assert_eq!(resolve_capture_pass(None, None, &missing, false).unwrap(), PassResolution::Bootstrap);
+        // no sources + LIVE repo → refuse ("will not invent")
+        let e = resolve_capture_pass(None, None, &missing, true).unwrap_err().to_string();
+        assert!(e.contains("will not invent a passphrase"), "{e}");
+        // no sources + repo missing + EMPTY file path → actionable refusal
+        let e = resolve_capture_pass(None, None, Path::new(""), false).unwrap_err().to_string();
+        assert!(e.contains("passphrase_file"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn looks_like_env_file_shapes() {
+        assert!(looks_like_env_file("BORG_PASSPHRASE=***\n"));
+        assert!(looks_like_env_file("# c\nA_1=x\n"));
+        // raw passphrases never look like env files
+        assert!(!looks_like_env_file("64-hex-chars-are-fine-no-equals-here0000000000\n"));
+        assert!(!looks_like_env_file("\n# only comments\n"));
+        assert!(!looks_like_env_file("=novalue\n")); // empty key
+        assert!(!looks_like_env_file("9bad=x\n")); // key starts with digit
+    }
+
+    #[test]
+    fn borg_env_skips_empty_passphrase() {
+        // hand-off: no BORG_PASSPHRASE key at all (an empty one would shadow
+        // the inherited BORG_PASSCOMMAND)
+        let v = borg_env("");
+        assert!(!v.iter().any(|(k, _)| *k == "BORG_PASSPHRASE"));
+        assert!(v.contains(&("BORG_RELOCATED_REPO_ACCESS_IS_OK", "yes")));
+        // normal: key present
+        let v = borg_env("sec");
+        assert!(v.contains(&("BORG_PASSPHRASE", "sec")));
     }
 
     #[test]
