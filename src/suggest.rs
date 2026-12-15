@@ -43,6 +43,11 @@ pub fn generate(dest: Option<&str>) -> Result<Suggestion> {
             let name = s.trim_start_matches('/').replace('/', "_");
             let cat = if s == "/home" { "home" } else { "extra" };
             srcs.push_str(&format!("  - path: {s}\n    category: {cat}\n    name: {name}\n"));
+            if s == "/home" {
+                // P10a (Kyo, 2026-12-15): caches excluded out of the box,
+                // based on FELINE's start-backup HOME_EXCLUDES/BORG_HOME_EXCLUDES.
+                srcs.push_str(home_cache_excludes_yaml());
+            }
         }
     } else {
         srcs.push_str("  # No btrfs subvolumes detected — non-btrfs trees are backed up with\n  # methods: [tar] (whole-tree tar+zstd) and/or [borg].\n  # e.g.  - path: /boot\n  #        category: boot\n  #        methods: [tar]\n");
@@ -135,7 +140,7 @@ sources:
   #   name: home                  # manifest label (defaults to the path name)
   #   category: home              # day-dir subdirectory (os/home/boot/…)
   #   methods: [btrfs, borg, tar, squashfs]  # default: btrfs on subvolumes, tar elsewhere
-  #   excludes: ["ollama-models/blobs"]      # tar globs / borg patterns; squashfs simple names expand per depth; btrfs streams are whole-subvolume
+  #   excludes: ["ollama-models/blobs"]      # `**/name` is the portable form (tar+borg match any path ending in the component, squashfs ladders it); btrfs streams are whole-subvolume (excludes ignored there)
   # Tree extras beyond that: `path` (required), `name`, `category`.
   # Non-tree sources (kind:):  pg_dump {{database, user, host, port, run_as}}
   #                             podman_save {{images, commit {{container, tag}}, run_as}}
@@ -191,9 +196,85 @@ retention:
     Ok(Suggestion { yaml, notes })
 }
 
+/// P10a: the cache-exclusion block seeded onto the `/home` source.
+///
+/// Pattern base = FELINE's `~/.scripts/start-backup` (`HOME_EXCLUDES` +
+/// `BORG_HOME_EXCLUDES`), normalised into keel's portable `**/name` form:
+/// borg matches `-e` patterns against the FULL path (bare names match
+/// nothing — pinned empirically, borg 1.4.5), GNU tar honours the same
+/// form, and [`crate::engine::squashfs::squashfs_excludes`] expands it to
+/// a depth ladder. The substring match (`*cache*` components like
+/// `Code Cache`) is not expressible portably — start-backup used a borg
+/// `re:` regex for it; keel offers that as a commented borg-only line
+/// (tar/squashfs treat it as a literal and match nothing).
+/// ⚠ The btrfs method streams the whole subvolume and IGNORES excludes —
+/// the P10b warning surfaces that per source+method at plan/run time.
+fn home_cache_excludes_yaml() -> &'static str {
+    concat!(
+        "    # P10: caches excluded from this backup (portable `**/` form — tar +\n",
+        "    # borg match any path ending in the component, squashfs ladders it).\n",
+        "    # ⚠ the btrfs method streams the whole subvolume: excludes are\n",
+        "    # IGNORED for btrfs (they still apply to tar/borg/squashfs streams).\n",
+        "    excludes:\n",
+        "      - \"**/.cache\"\n",
+        "      - \"**/cache\"\n",
+        "      - \"**/Cache\"\n",
+        "      - \"**/.local/share/baloo\"\n",
+        "    # Borg-only substring match (start-backup parity — catches `Code\n",
+        "    # Cache` & friends; tar/squashfs treat the regex as a literal):\n",
+        "    # - \"re:(?i).*/[^/]*cache[^/]*(/|$)\"\n",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// P10a: the block's INDENTATION must produce a valid profile when
+    /// embedded under a `  - path: /home` source entry (the seeded YAML is
+    /// what users edit by hand — a broken shape here breaks onboarding).
+    #[test]
+    fn home_cache_excludes_block_parses_under_a_source() {
+        let doc = format!(
+            "name: T\ndestination:\n  mount_point: /mnt/backup\nsources:\n  - path: /home\n    category: home\n    name: home\n{}",
+            home_cache_excludes_yaml()
+        );
+        let prof: crate::profile::Profile =
+            serde_yaml::from_str(&doc).expect("seeded home block must parse");
+        let crate::profile::SourceSpec::Tree { excludes, .. } = &prof.sources[0] else {
+            panic!("expected a tree source");
+        };
+        assert_eq!(
+            excludes
+                .iter()
+                .map(|s| s.as_str())
+                .collect::<Vec<_>>(),
+            vec!["**/.cache", "**/cache", "**/Cache", "**/.local/share/baloo"],
+            "commented regex must stay a comment, patterns exact"
+        );
+    }
+
+    /// P10a: the seeded home block carries the start-backup cache patterns
+    /// in keel's portable form + the commented borg-only regex.
+    #[test]
+    fn home_cache_excludes_block_patterns() {
+        let b = home_cache_excludes_yaml();
+        for p in [
+            "**/.cache",
+            "**/cache",
+            "**/Cache",
+            "**/.local/share/baloo",
+        ] {
+            assert!(b.contains(p), "missing {p}");
+        }
+        assert!(b.contains("re:(?i).*/[^/]*cache[^/]*(/|$)"), "borg regex missing");
+        // The regex line ships commented (borg-only; inert elsewhere).
+        for line in b.lines() {
+            if line.contains("re:(?i)") {
+                assert!(line.trim_start().starts_with('#'), "regex must ship commented: {line}");
+            }
+        }
+    }
 
     /// The generated document must be a valid profile — this is what the
     /// TUI onboarding seeds from, so a parse failure here would break
@@ -212,6 +293,23 @@ mod tests {
                 .any(|s| matches!(s, crate::profile::SourceSpec::Gpt { .. })),
             "suggested profile must include the GPT layout source"
         );
+        // P10a: where the host HAS a /home subvolume source, it must carry
+        // the cache excludes (host-adaptive: skipped elsewhere, e.g. the
+        // overlayfs container).
+        let home_excludes = prof.sources.iter().find_map(|s| match s {
+            crate::profile::SourceSpec::Tree { path, excludes, .. }
+                if path == std::path::Path::new("/home") =>
+            {
+                Some(excludes)
+            }
+            _ => None,
+        });
+        if let Some(excludes) = home_excludes {
+            assert!(
+                excludes.iter().any(|e| e == "**/.cache"),
+                "home source must seed cache excludes: {excludes:?}"
+            );
+        }
         // Notes exist and mention the bare-metal addition.
         assert!(s.notes.iter().any(|n| n.contains("bare-metal sources added")));
     }
