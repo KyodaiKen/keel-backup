@@ -310,7 +310,11 @@ sources:
         assert_eq!(st.field_editor.as_ref().unwrap().drill, Some(0));
         assert_eq!(st.field_editor.as_ref().unwrap().sel, 0);
         let tree_fields = src_fields(&st.profile.as_ref().unwrap().1.sources[0]);
-        assert_eq!(tree_fields.len(), 6, "tree: path/excludes/subvolumes + the shared tail");
+        // #06: the subvolumes row only exists on btrfs hosts.
+        let host_btrfs =
+            crate::detect::fs_type(std::path::Path::new("/")).as_deref() == Some("btrfs");
+        let expected = if host_btrfs { 6 } else { 5 };
+        assert_eq!(tree_fields.len(), expected, "tree: path/excludes (+ subvolumes on btrfs) + the shared tail");
         assert_eq!(tree_fields[0].id, SrcFieldId::Path);
 
         // Enter on `path` → edit mode, prefilled with the current value.

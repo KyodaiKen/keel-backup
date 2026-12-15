@@ -134,14 +134,15 @@ pub(crate) fn category_options(spec: &profile::SourceSpec) -> Vec<ListOption> {
 
 /// The text form a checkbox-list apply writes: `all` wins over the
 /// individual names; an empty methods set = the kind default (empty
-/// string); an empty subvolume selection refuses.
+/// string); an empty subvolume selection = `none` (#06: zero selection
+/// is legal — base tree capture only).
 pub(crate) fn list_apply_raw(field: SrcFieldId, checked: &[String]) -> Result<String, String> {
     match field {
         SrcFieldId::Subvolumes => {
             if checked.iter().any(|c| c == "all") {
                 Ok("all".to_string())
             } else if checked.is_empty() {
-                Err("check `all` or at least one subvolume".into())
+                Ok("none".to_string())
             } else {
                 Ok(checked.join(", "))
             }
@@ -219,8 +220,26 @@ pub(crate) fn open_list_picker(st: &mut State, idx: usize, id: SrcFieldId) {
                 return;
             }
             let root = path.display().to_string();
+            // #06: hide subvolumes another tree source in this profile
+            // already backs up as its own source — the engine skips them
+            // at run time (same covered_by_source predicate), so offering
+            // them here would promise a stream that never runs. Stored
+            // names stay visible (subvolume_options keeps them): they are
+            // the user's own data, and the engine's skip is explained by
+            // the other source's row, not by hiding.
+            let covered_by: Vec<String> = prof
+                .sources
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| *i != idx)
+                .filter_map(|(_, s)| match s {
+                    profile::SourceSpec::Tree { path, .. } => Some(path.display().to_string()),
+                    _ => None,
+                })
+                .collect();
             let mut discovered: Vec<String> = crate::detect::find_nested_subvolumes(&[&root])
                 .iter()
+                .filter(|abs| !covered_by.iter().any(|o| crate::subvol::covered_by_source(abs, o)))
                 .filter_map(|abs| crate::subvol::relativize(&root, abs))
                 .collect();
             discovered.sort();
@@ -229,7 +248,7 @@ pub(crate) fn open_list_picker(st: &mut State, idx: usize, id: SrcFieldId) {
                 multi: true,
                 options: subvolume_options(spec, &discovered),
                 sel: 0,
-                hint: "`all` = every subvolume (default); check names to narrow".to_string(),
+                hint: "`all` = every subvolume (default); check names to narrow; nothing checked = `none` (base tree only)".to_string(),
             }
         }
         SrcFieldId::Category => {
@@ -255,7 +274,7 @@ mod tests {
     use super::*;
     use crate::tui::field_editor::open_field_editor;
     use crate::tui::srcdrill::{apply_src_list_edit, begin_src_edit};
-    use crate::tui::srcfields::{SrcFieldId, methods_of};
+    use crate::tui::srcfields::{SrcFieldId, methods_of, src_field_value, src_fields};
     use crate::tui::state::{ListEdit, State};
 
     // ---- #18 Inc 4d: list-mode pickers (methods / subvolumes / category) --
@@ -328,7 +347,8 @@ mod tests {
     }
 
     /// The checkbox→text mapping: `all` wins over names, an empty methods
-    /// set = the kind default, an empty subvolume selection refuses.
+    /// set = the kind default, an empty subvolume selection = `none`
+    /// (#06: zero selection is legal).
     #[test]
     fn list_apply_raw_rules() {
         assert_eq!(
@@ -347,9 +367,10 @@ mod tests {
             list_apply_raw(SrcFieldId::Subvolumes, &["home".to_string(), "var".to_string()]).unwrap(),
             "home, var"
         );
-        assert!(
-            list_apply_raw(SrcFieldId::Subvolumes, &[]).is_err(),
-            "empty subvolume selection refuses"
+        assert_eq!(
+            list_apply_raw(SrcFieldId::Subvolumes, &[]).unwrap(),
+            "none",
+            "#06: empty subvolume selection = `none` (base tree only)"
         );
     }
 
@@ -409,10 +430,24 @@ mod tests {
         open_field_editor(&mut st);
         st.field_editor.as_mut().unwrap().drill = Some(0);
 
+        // Row indices derived from the field list — #06 hides the
+        // subvolumes row on non-btrfs hosts, so hardcoded indices drift.
+        let fields = src_fields(&st.profile.as_ref().unwrap().1.sources[0]);
+        let methods_row = fields.iter().position(|f| f.id == SrcFieldId::Methods).unwrap();
+        let category_row = fields.iter().position(|f| f.id == SrcFieldId::Category).unwrap();
+        let subvol_row = fields.iter().position(|f| f.id == SrcFieldId::Subvolumes);
+        let host_btrfs =
+            crate::detect::fs_type(std::path::Path::new("/")).as_deref() == Some("btrfs");
+        assert_eq!(
+            subvol_row.is_some(),
+            host_btrfs,
+            "#06: the subvolumes row is visible exactly on btrfs"
+        );
+
         // ---- methods: check every option → the checked set is written ----
         {
             let fe = st.field_editor.as_mut().unwrap();
-            fe.sel = 5; // Methods row
+            fe.sel = methods_row;
         }
         begin_src_edit(&mut st);
         assert!(
@@ -444,7 +479,7 @@ mod tests {
         // ---- methods: nothing checked → kind default (None) --------------
         {
             let fe = st.field_editor.as_mut().unwrap();
-            fe.sel = 5;
+            fe.sel = methods_row;
         }
         begin_src_edit(&mut st);
         {
@@ -464,17 +499,61 @@ mod tests {
             );
         }
 
-        // ---- subvolumes: btrfs trees only --------------------------------
-        {
-            let fe = st.field_editor.as_mut().unwrap();
-            fe.sel = 2; // Subvolumes row
-        }
-        begin_src_edit(&mut st);
-        let opened = st.field_editor.as_ref().unwrap().list_edit.is_some();
-        let host_btrfs =
-            crate::detect::fs_type(std::path::Path::new("/")).as_deref() == Some("btrfs");
-        if host_btrfs {
-            assert!(opened, "btrfs host: the picker must open");
+        // ---- subvolumes: zero selection applies `none`, `all` re-checks --
+        // (#06: the row is hidden off btrfs — covered by the assert above.
+        // On btrfs the picker opens; nothing-checked → `none` → empty list,
+        // the plan still rebuilds, and the value renders back as `none`.)
+        if let Some(row) = subvol_row {
+            {
+                let fe = st.field_editor.as_mut().unwrap();
+                fe.sel = row;
+            }
+            begin_src_edit(&mut st);
+            assert!(
+                st.field_editor.as_ref().unwrap().list_edit.is_some(),
+                "btrfs host: the picker must open"
+            );
+            {
+                let fe = st.field_editor.as_mut().unwrap();
+                let le = fe.list_edit.as_mut().unwrap();
+                for o in le.options.iter_mut() {
+                    o.checked = false;
+                }
+            }
+            apply_src_list_edit(&mut st);
+            assert!(
+                st.field_editor.as_ref().unwrap().list_edit.is_none(),
+                "apply closes the picker"
+            );
+            assert!(
+                st.plan_err.is_none(),
+                "zero selection must not break the plan rebuild: {:?}",
+                st.plan_err
+            );
+            {
+                let prof = &st.profile.as_ref().unwrap().1;
+                match &prof.sources[0] {
+                    profile::SourceSpec::Tree { subvolumes, .. } => {
+                        assert_eq!(
+                            *subvolumes,
+                            profile::SubvolumeSelection::List(vec![]),
+                            "zero selection = empty list"
+                        );
+                    }
+                    _ => panic!("expected tree"),
+                }
+                assert_eq!(
+                    src_field_value(SrcFieldId::Subvolumes, &prof.sources[0]),
+                    "none",
+                    "an empty list renders as `none`"
+                );
+            }
+            // `all` again → All (the sentinel round-trips both ways)
+            {
+                let fe = st.field_editor.as_mut().unwrap();
+                fe.sel = row;
+            }
+            begin_src_edit(&mut st);
             {
                 let fe = st.field_editor.as_mut().unwrap();
                 let le = fe.list_edit.as_mut().unwrap();
@@ -491,15 +570,12 @@ mod tests {
                 }
                 _ => panic!("expected tree"),
             }
-        } else {
-            assert!(!opened, "non-btrfs host: the picker must refuse");
-            assert!(st.msg.contains("btrfs"), "got: {}", st.msg);
         }
 
         // ---- category: `custom…` falls back to the text box --------------
         {
             let fe = st.field_editor.as_mut().unwrap();
-            fe.sel = 4; // Category row
+            fe.sel = category_row;
         }
         begin_src_edit(&mut st);
         {
@@ -529,7 +605,7 @@ mod tests {
             let fe = st.field_editor.as_mut().unwrap();
             fe.src_editing = None;
             fe.chars.clear();
-            fe.sel = 4;
+            fe.sel = category_row;
         }
         begin_src_edit(&mut st);
         {

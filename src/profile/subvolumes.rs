@@ -143,6 +143,32 @@ sources:
         assert_eq!(p.sources, p2.sources);
     }
 
+    /// #06: zero selection = an explicit empty list — it parses, serializes
+    /// back as `subvolumes: []`, and round-trips (the TUI's `none` writes it).
+    #[test]
+    fn subvolumes_empty_list_round_trips() {
+        let yaml = r#"
+name: s
+destination:
+  mount_point: /mnt/x
+sources:
+  - path: /
+    name: rootfs
+    subvolumes: []
+"#;
+        let p: Profile = serde_yaml::from_str(yaml).unwrap();
+        match &p.sources[0] {
+            crate::profile::SourceSpec::Tree { subvolumes, .. } => {
+                assert_eq!(*subvolumes, SubvolumeSelection::List(vec![]));
+            }
+            _ => panic!("expected tree"),
+        }
+        let out = serde_yaml::to_string(&p).unwrap();
+        assert!(out.contains("subvolumes: []"), "empty list serializes as []: {out}");
+        let p2: Profile = serde_yaml::from_str(&out).unwrap();
+        assert_eq!(p.sources, p2.sources);
+    }
+
     #[test]
     fn subvolumes_rejects_unknown_keyword() {
         let yaml = r#"

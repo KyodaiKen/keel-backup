@@ -46,7 +46,7 @@ pub(crate) struct SrcFieldDef {
 pub(crate) static SRC_ALL: [SrcFieldDef; 15] = [
     SrcFieldDef { id: SrcFieldId::Path,       label: "path",       optional: false, hint: "absolute path (starts with /) — the tree to back up" },
     SrcFieldDef { id: SrcFieldId::Excludes,   label: "excludes",   optional: true,  hint: "Enter opens the builder — bare names are promoted to `**/name` (any depth, all engines); empty clears" },
-    SrcFieldDef { id: SrcFieldId::Subvolumes, label: "subvolumes", optional: true,  hint: "checkbox picker — `all` (default) or specific subvolumes (btrfs trees)" },
+    SrcFieldDef { id: SrcFieldId::Subvolumes, label: "subvolumes", optional: true,  hint: "checkbox picker — `all` (default), specific names, or `none` = base tree only; btrfs trees only (field hidden elsewhere)" },
     SrcFieldDef { id: SrcFieldId::Database,   label: "database",   optional: false, hint: "non-empty — the database to dump" },
     SrcFieldDef { id: SrcFieldId::User,       label: "user",       optional: true,  hint: "DB user (pg_dump -U) — empty unsets" },
     SrcFieldDef { id: SrcFieldId::Host,       label: "host",       optional: true,  hint: "server host (pg_dump -h) — empty = local socket" },
@@ -73,8 +73,13 @@ pub(crate) const SRC_METHODS: [&str; 4] = ["btrfs", "borg", "tar", "squashfs"];
 pub(crate) fn src_fields(spec: &profile::SourceSpec) -> Vec<&'static SrcFieldDef> {
     let mut ids: Vec<SrcFieldId> = Vec::new();
     match spec {
-        profile::SourceSpec::Tree { .. } => {
-            ids.extend([SrcFieldId::Path, SrcFieldId::Excludes, SrcFieldId::Subvolumes]);
+        profile::SourceSpec::Tree { path, .. } => {
+            ids.extend([SrcFieldId::Path, SrcFieldId::Excludes]);
+            // #06 (field test): subvolumes only exist on btrfs — on any
+            // other filesystem the field is hidden, not refused on open.
+            if crate::detect::fs_type(path).as_deref() == Some("btrfs") {
+                ids.push(SrcFieldId::Subvolumes);
+            }
         }
         profile::SourceSpec::PgDump { .. } => {
             ids.extend([
@@ -179,6 +184,8 @@ pub(crate) fn src_field_value(id: SrcFieldId, spec: &profile::SourceSpec) -> Str
         SrcFieldId::Subvolumes => match spec {
             profile::SourceSpec::Tree { subvolumes, .. } => match subvolumes {
                 profile::SubvolumeSelection::All => "all".to_string(),
+                // #06: an explicit empty list = zero selection.
+                profile::SubvolumeSelection::List(v) if v.is_empty() => "none".to_string(),
                 profile::SubvolumeSelection::List(v) => v.join(", "),
             },
             _ => String::new(),
@@ -357,6 +364,11 @@ pub(crate) fn src_field_apply(id: SrcFieldId, spec: &mut profile::SourceSpec, ra
         SrcFieldId::Subvolumes => {
             let sel = if t.is_empty() || t == "all" {
                 profile::SubvolumeSelection::All
+            } else if t == "none" {
+                // #06: zero selection — base tree capture only, no nested
+                // btrfs-send streams. (`none` as a literal subvolume name
+                // is not expressible; the sentinel is reserved.)
+                profile::SubvolumeSelection::List(Vec::new())
             } else {
                 profile::SubvolumeSelection::List(parse_items(t)?)
             };
@@ -510,13 +522,15 @@ mod tests {
             src_fields(spec).iter().map(|f| f.id).collect()
         };
 
-        assert_eq!(
-            ids(&specs[0]),
-            vec![
-                SrcFieldId::Path, SrcFieldId::Excludes, SrcFieldId::Subvolumes,
-                SrcFieldId::Name, SrcFieldId::Category, SrcFieldId::Methods
-            ]
-        );
+        // #06: the subvolumes row only exists on btrfs hosts.
+        let host_btrfs =
+            crate::detect::fs_type(std::path::Path::new("/")).as_deref() == Some("btrfs");
+        let mut tree_ids = vec![SrcFieldId::Path, SrcFieldId::Excludes];
+        if host_btrfs {
+            tree_ids.push(SrcFieldId::Subvolumes);
+        }
+        tree_ids.extend([SrcFieldId::Name, SrcFieldId::Category, SrcFieldId::Methods]);
+        assert_eq!(ids(&specs[0]), tree_ids);
         assert_eq!(
             ids(&specs[1]),
             vec![
@@ -585,6 +599,18 @@ mod tests {
         assert_eq!(src_field_value(SrcFieldId::Subvolumes, &t), "@, home");
         src_field_apply(SrcFieldId::Subvolumes, &mut t, "all").unwrap();
         assert_eq!(src_field_value(SrcFieldId::Subvolumes, &t), "all");
+        // #06: the `none` sentinel = zero selection (empty list); empty
+        // text still means `all` (unchanged legacy mapping).
+        src_field_apply(SrcFieldId::Subvolumes, &mut t, "none").unwrap();
+        assert_eq!(src_field_value(SrcFieldId::Subvolumes, &t), "none");
+        match &t {
+            profile::SourceSpec::Tree { subvolumes, .. } => {
+                assert_eq!(*subvolumes, profile::SubvolumeSelection::List(vec![]));
+            }
+            _ => panic!("expected tree"),
+        }
+        src_field_apply(SrcFieldId::Subvolumes, &mut t, "").unwrap();
+        assert_eq!(src_field_value(SrcFieldId::Subvolumes, &t), "all", "empty text = all (unchanged)");
 
         // ---- pg_dump -------------------------------------------------------
         let mut pg: profile::SourceSpec = serde_yaml::from_str("database: mydb").unwrap();
