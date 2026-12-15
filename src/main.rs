@@ -9,7 +9,9 @@
 //!   keel restore         default: generate the self-contained RESTORE.sh for
 //!                        a day dir; `--native`: the Rust-driven restore —
 //!                        plan first, then execute (tar/plain/squashfs; btrfs
-//!                        receive + borg land in P8 8c/8d)
+//!                        receive + borg land in P8 8c/8d). Non-root: targets
+//!                        you can't write are skipped gracefully, warned up
+//!                        front, and the rest still runs if you wish.
 //!
 //! No machine-specific facts live in this binary: paths, UUIDs, users,
 //! services all come from the profile file (and runtime detection).
@@ -97,7 +99,10 @@ enum Cmd {
         emit_script: bool,
         /// Native restore: print the per-source plan, then run it —
         /// tar/plain/squashfs execute now; btrfs receive lands in 8c, borg
-        /// in 8d (both reported as deferred, never silently substituted)
+        /// in 8d (both reported as deferred, never silently substituted).
+        /// Without root, steps whose target you can't write are gracefully
+        /// skipped (warned before the confirm prompt, shown as ⊘ at runtime)
+        /// and the rest still runs if you wish.
         #[arg(long)]
         native: bool,
         /// Native: restore every source into this dir (overrides the
@@ -229,6 +234,12 @@ fn cmd_restore(a: &RestoreArgs) -> Result<()> {
 /// `Proceed? [y/N]` confirm `keel run` uses gates the run; piped/CI
 /// invocations (no terminal on stdin) get the plan and stop — the behavior
 /// scripts relied on since 8a.
+///
+/// Before the confirm prompt, `prepare` write-probes every step's target as
+/// the current uid and `announce` prints the non-root note + the list of
+/// root-skipped steps — so the user consents with full knowledge (Kyo's
+/// requirement, 2026-12-15). Probing creates target dirs (side effect of an
+/// aborted run: empty dirs at worst, never restored data).
 fn cmd_restore_native(a: &RestoreArgs) -> Result<()> {
     let day = match a.day {
         Some(d) => resolve_day_dir(d)?,
@@ -247,6 +258,10 @@ fn cmd_restore_native(a: &RestoreArgs) -> Result<()> {
             println!("(plan only — re-run with --yes to execute)");
             return Ok(());
         }
+        // Probe + announce BEFORE the prompt: the user consents knowing
+        // exactly what will run and what gets skipped for lack of root.
+        let prepared = restore::native::exec::prepare(&d, &opts)?;
+        prepared.announce();
         print!("Proceed? [y/N] ");
         std::io::stdout().flush().ok();
         let mut line = String::new();
@@ -256,8 +271,10 @@ fn cmd_restore_native(a: &RestoreArgs) -> Result<()> {
             println!("aborted — nothing was restored");
             return Ok(());
         }
+        prepared.run()
+    } else {
+        restore::native::exec::execute(&d, &opts)
     }
-    restore::native::exec::execute(&d, &opts)
 }
 
 fn cmd_doctor() -> Result<()> {
