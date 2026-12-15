@@ -153,10 +153,39 @@ pub fn named_path(name: &str) -> PathBuf {
         .join(format!("{name}.yaml"))
 }
 
+/// The most recently modified profile under one `.config/keel` directory
+/// (default `profile.yaml` + named `profiles/*.yaml`), by mtime. The seam
+/// the #02 tests use — [`most_recently_modified`] is the HOME-driven wrapper.
+pub fn most_recently_modified_in(keel_dir: &Path) -> Option<PathBuf> {
+    list_available_in(keel_dir)
+        .into_iter()
+        .filter_map(|e| {
+            let m = std::fs::metadata(&e.path).ok()?.modified().ok()?;
+            Some((m, e.path))
+        })
+        .max_by_key(|(m, _)| *m)
+        .map(|(_, p)| p)
+}
+
+/// The most recently modified profile across all [`profile_homes`] — the
+/// #02 auto-pick when no default exists: keel starts on the profile the user
+/// touched last instead of refusing to start.
+pub fn most_recently_modified() -> Option<PathBuf> {
+    profile_homes()
+        .iter()
+        .filter_map(|h| most_recently_modified_in(&h.join(".config/keel")))
+        .max_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok())
+}
+
 /// Resolve a profile reference to a file path.
 ///
 /// Order: explicit `--profile` (file path or name) → `$KEEL_PROFILE` (same)
-/// → `~/.config/keel/profile.yaml`.
+/// → `~/.config/keel/profile.yaml` → (#02, Kyo 2026-12-15) the MOST
+/// RECENTLY MODIFIED profile when nothing was referenced at all, so a user
+/// with only named profiles can start right away (the picker switches).
+/// The mtime fallback deliberately does NOT apply when an explicit/env
+/// reference was given but unresolvable — that silent-fallback trap is #14,
+/// fixed separately; extending it here would make #14 worse.
 pub fn resolve_path(explicit: Option<&str>) -> Result<PathBuf> {
     let candidates: Vec<PathBuf> = {
         let mut v = Vec::new();
@@ -183,6 +212,13 @@ pub fn resolve_path(explicit: Option<&str>) -> Result<PathBuf> {
                 if dflt.is_file() {
                     v.push(dflt);
                 }
+            }
+        }
+        // #02: no reference given AND no default anywhere → auto-pick the
+        // most recently modified profile instead of refusing to start.
+        if v.is_empty() && explicit.is_none() && std::env::var("KEEL_PROFILE").is_err() {
+            if let Some(p) = most_recently_modified() {
+                v.push(p);
             }
         }
         v
@@ -275,6 +311,38 @@ fn expand_home_with(p: &Path, home: Option<&Path>) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn most_recently_modified_in_picks_newest() {
+        use std::time::{Duration, SystemTime};
+        let dir =
+            std::env::temp_dir().join(format!("keel-02-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("profiles")).unwrap();
+        let touch = |rel: &str, age: Duration| {
+            let p = dir.join(rel);
+            std::fs::write(&p, "name: x\n").unwrap();
+            let f = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
+            f.set_modified(SystemTime::now() - age).unwrap();
+            p
+        };
+
+        // Empty dir → None.
+        assert_eq!(most_recently_modified_in(&dir), None);
+
+        // Only the default → the default.
+        let dflt = touch("profile.yaml", Duration::from_secs(60));
+        assert_eq!(most_recently_modified_in(&dir), Some(dflt.clone()));
+
+        // A NEWER named profile beats the default (and beats the alphabetically
+        // first named one — #02 says mtime, not sort order).
+        let older = touch("profiles/zzz-old.yaml", Duration::from_secs(3600));
+        let newer = touch("profiles/aaa-new.yaml", Duration::from_secs(10));
+        assert_eq!(most_recently_modified_in(&dir), Some(newer.clone()));
+        // Sanity: the older one exists and is indeed older.
+        assert!(older.is_file());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn root_source_without_gpt_flags_missing_companion() {

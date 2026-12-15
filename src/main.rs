@@ -426,6 +426,26 @@ fn cmd_run(profile_ref: Option<&str>, dry_run: bool, yes: bool, json_events: boo
     let (pp, prof) = profile::load(profile_ref)?;
     let p = plan::build_plan(&pp, &prof)?;
 
+    // #02: nothing referenced + no default profile → keel auto-picked the
+    // most recently modified named profile. Make that visible (stderr only —
+    // the JSON stdout channel stays clean for the TUI's event parser).
+    if profile_ref.is_none()
+        && std::env::var("KEEL_PROFILE").is_err()
+        && pp
+            .parent()
+            .and_then(|d| d.file_name())
+            .is_some_and(|n| n == "profiles")
+    {
+        let name = pp
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| pp.display().to_string());
+        eprintln!(
+            "keel: no default profile — using '{name}' (most recently modified; \
+             pick another with --profile or the TUI picker)"
+        );
+    }
+
     // #13: snapshot safety net — single-run lock (the startup sweep must never
     // touch a RUNNING keel's snapshots), SIGINT handler (SnapGuard's Drop never
     // runs on a signal-style death), and the startup sweep of stale `.keel-*`
