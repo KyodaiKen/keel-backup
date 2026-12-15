@@ -23,12 +23,17 @@ impl SnapGuard {
         Self(Vec::new())
     }
     pub fn add(&mut self, p: PathBuf) {
-        self.0.push(p);
+        self.0.push(p.clone());
+        // #13: also register in the global registry so the SIGINT handler
+        // (engine::cleanup) can delete it even though Drop never runs on a
+        // signal-style death.
+        super::cleanup::track(p);
     }
     /// Drop all tracked snapshots (idempotent).
     pub fn consume(&mut self) {
         for s in self.0.drain(..) {
             let _ = Command::new("btrfs").args(["subvolume", "delete"]).arg(&s).output();
+            super::cleanup::untrack(&s);
         }
     }
 }

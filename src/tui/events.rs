@@ -142,6 +142,7 @@ pub(crate) fn spawn_run(shared: Arc<Mutex<State>>) -> Result<()> {
 ///   failures, and the log gets a red summary line explaining why.
 pub(crate) fn finish_run(st: &mut State, result: &anyhow::Result<()>) {
     st.running = false;
+    st.run_pid = None;
     if let Err(e) = result {
         st.events.push(Line::styled(
             format!("   ✘ run failed: {e:#}"),
@@ -239,6 +240,9 @@ pub(crate) fn spawn_elevated_run(shared: Arc<Mutex<State>>) -> Result<()> {
     {
         let mut st = shared.lock().expect("state lock");
         st.running = true;
+        // #13: remember the child so the confirmed-abort path can SIGINT it
+        // (its handler deletes in-flight snapshots before exiting 130).
+        st.run_pid = Some(child.id());
         st.confirm_start = false;
         st.msg = "elevated run started — streaming…".into();
     }
@@ -285,7 +289,13 @@ pub(crate) fn spawn_elevated_run(shared: Arc<Mutex<State>>) -> Result<()> {
             Ok(()) => match child.wait() {
                 Ok(s) if s.success() => Ok(()),
                 Ok(s) => {
-                    let mut m = format!("elevated run exited with {s}");
+                    // #13: 130 = the child's SIGINT handler fired (snapshots
+                    // already deleted by it) — say so instead of a bare code.
+                    let mut m = if s.code() == Some(130) {
+                        "run interrupted by user — in-flight snapshots deleted".to_string()
+                    } else {
+                        format!("elevated run exited with {s}")
+                    };
                     if !stderr_text.trim().is_empty() {
                         m.push_str(&format!(" — {}", stderr_text.trim()));
                     }
@@ -581,6 +591,47 @@ pub(crate) fn interrupt_restore(shared: &Arc<Mutex<State>>) {
     }
     if let Ok(mut st) = shared.lock() {
         st.msg = "interrupting the restore… (SIGINT; SIGKILL after 2 s if it ignores)".into();
+    }
+}
+
+/// #13: abort a running backup for real — SIGINT the elevated child
+/// (`sudo -- keel run --json-events`). sudo forwards SIGINT to keel; keel's
+/// SIGINT handler (engine::cleanup) deletes in-flight `.keel-*` snapshots
+/// then exits 130, and the finalizer reports the interruption in the log.
+///
+/// NO group kill here (unlike [`interrupt_restore`]): the run child shares
+/// the TUI's process group (spawned without `process_group(0)`), so
+/// `kill(-pid)` would signal the TUI itself.
+///
+/// Watchdog: 2 s for SIGINT to land; a still-running child (e.g. an older
+/// keel binary without the handler) gets SIGKILL.
+pub(crate) fn interrupt_run(shared: &Arc<Mutex<State>>) {
+    let pid = {
+        let st = shared.lock().expect("state lock");
+        st.run_pid
+    };
+    let Some(pid) = pid else { return };
+    #[cfg(unix)]
+    {
+        // SAFETY: same pid-reuse trade-off as interrupt_restore — the pid was
+        // our child a moment ago; signalling a dead pid returns ESRCH (ignored).
+        unsafe {
+            kill(pid as i32, SIGINT);
+        }
+        let s = shared.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(2));
+            let still = s.lock().map(|st| st.running).unwrap_or(false);
+            if still {
+                // SAFETY: as above.
+                unsafe {
+                    kill(pid as i32, SIGKILL);
+                }
+            }
+        });
+    }
+    if let Ok(mut st) = shared.lock() {
+        st.msg = "aborting the run… (SIGINT to the child; its handler cleans up snapshots)".into();
     }
 }
 

@@ -5,6 +5,7 @@
 //! `proc` (subprocess plumbing), `time` (naming/timestamps) and `format` (display).
 
 mod capture;
+pub(crate) mod cleanup;
 mod format;
 mod pgdump;
 mod podman;

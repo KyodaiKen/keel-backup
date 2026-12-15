@@ -11,7 +11,7 @@ use crossterm::terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScree
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 use crate::profile;
-use crate::tui::events::{elevate_auth, finish_run, interrupt_restore, spawn_elevated_run, spawn_run, start_restore};
+use crate::tui::events::{elevate_auth, finish_run, interrupt_restore, interrupt_run, spawn_elevated_run, spawn_run, start_restore};
 use crate::tui::field_editor::{apply_field_edit, open_field_editor};
 use crate::tui::fields::{FieldId, field_value, visible_fields};
 use crate::tui::profile_save::{save_profile, save_profile_named};
@@ -776,6 +776,24 @@ pub(crate) fn run_loop(
                 st.msg = "abort the running backup? press q again to confirm, any key to cancel".into();
                 continue;
             }
+            // Confirmed abort of a running backup (#13): an elevated child
+            // gets a real SIGINT — its handler deletes in-flight snapshots,
+            // then exits 130. We STAY in the TUI so the outcome lands in the
+            // log (restore pattern). An in-process run (already-root TUI) has
+            // no child to signal — the documented "keeps running in the
+            // background" semantics apply, so we quit.
+            if st.running && st.quit_confirm {
+                let elevated = st.run_pid.is_some();
+                st.quit_confirm = false;
+                drop(st);
+                if elevated {
+                    // #13: the child's SIGINT handler deletes in-flight
+                    // snapshots, then exits 130 — the finalizer logs it.
+                    interrupt_run(shared);
+                    continue;
+                }
+                return Ok(LoopAction::Quit);
+            }
             // Unsaved-profile guard: reachable whenever the user stamped a
             // destination (or otherwise edited) without pressing `s`. Never
             // lose a change silently.
@@ -974,6 +992,17 @@ pub(crate) fn run_loop(
                     st.quit_confirm = true;
                     st.msg = "abort the running backup? press Ctrl+C again to confirm".into();
                     continue;
+                }
+                // Confirmed abort (#13) — same as the q/Esc path above.
+                if st.running && st.quit_confirm {
+                    let elevated = st.run_pid.is_some();
+                    st.quit_confirm = false;
+                    drop(st);
+                    if elevated {
+                        interrupt_run(shared);
+                        continue;
+                    }
+                    return Ok(LoopAction::Quit);
                 }
                 drop(st);
                 return Ok(LoopAction::Quit);

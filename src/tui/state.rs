@@ -238,6 +238,10 @@ pub(crate) struct State {
     pub(crate) restore_running: bool,
     pub(crate) restore_pid: Option<u32>,
     pub(crate) restore_interrupt: bool,
+    // #13: pid of the elevated `sudo -- keel run` child (None for in-process
+    // runs) — the confirmed-abort path SIGINTs it; its handler cleans up
+    // in-flight snapshots before exiting 130.
+    pub(crate) run_pid: Option<u32>,
     // P8 8e.3 — the borg browse overlay (None = closed). The overlay layer
     // in `run.rs` consumes all its keys; closing always unmounts.
     pub(crate) browse: Option<crate::tui::restoretab::browse::BrowseState>,
@@ -295,6 +299,7 @@ impl State {
             restore_running: false,
             restore_pid: None,
             restore_interrupt: false,
+            run_pid: None,
             browse: None,
             pending_restore_elevated: None,
         };

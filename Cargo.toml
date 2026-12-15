@@ -9,6 +9,7 @@ readme = "README.md"
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
+ctrlc = "3"
 crossterm = "0.28"
 indicatif = "0.17"
 ratatui = "0.29"

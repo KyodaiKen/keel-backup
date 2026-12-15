@@ -426,6 +426,35 @@ fn cmd_run(profile_ref: Option<&str>, dry_run: bool, yes: bool, json_events: boo
     let (pp, prof) = profile::load(profile_ref)?;
     let p = plan::build_plan(&pp, &prof)?;
 
+    // #13: snapshot safety net — single-run lock (the startup sweep must never
+    // touch a RUNNING keel's snapshots), SIGINT handler (SnapGuard's Drop never
+    // runs on a signal-style death), and the startup sweep of stale `.keel-*`
+    // snapshots. All skipped on --dry-run (it creates no snapshots).
+    let _run_lock = if dry_run {
+        None
+    } else {
+        let lock = engine::cleanup::RunLock::acquire()?;
+        engine::cleanup::install_interrupt_handler()?;
+        // Sweep the parent dirs of every tree source — snapshots are siblings
+        // of their source (send::snapshot_dest), so that is exactly where
+        // leftovers land. `/` has no parent → itself.
+        let mut parents: Vec<std::path::PathBuf> = Vec::new();
+        for it in &p.items {
+            if let Some(t) = &it.tree {
+                let parent = t
+                    .parent()
+                    .filter(|x| !x.as_os_str().is_empty())
+                    .unwrap_or(std::path::Path::new("/"));
+                parents.push(parent.to_path_buf());
+            }
+        }
+        let n = engine::cleanup::sweep_stale(&parents);
+        if n > 0 {
+            eprintln!("keel: swept {n} stale .keel-* snapshot(s) from an interrupted run");
+        }
+        Some(lock)
+    };
+
     if json_events {
         // #11 machine mode: exactly one JSON RunEvent per line on stdout —
         // the TUI's elevated child consumes this. No banner, no bars, no
@@ -439,7 +468,11 @@ fn cmd_run(profile_ref: Option<&str>, dry_run: bool, yes: bool, json_events: boo
                 let _ = out.flush();
             }
         }));
-        return plan::run(&p, &prof, &sink, dry_run);
+        let r = plan::run(&p, &prof, &sink, dry_run);
+        // #13: the run is over — a SIGINT from here on must NOT fire the
+        // cleanup-and-exit-130 handler over a finished run.
+        engine::cleanup::mark_finished();
+        return r;
     }
 
     if !dry_run {
@@ -620,6 +653,7 @@ fn cmd_run(profile_ref: Option<&str>, dry_run: bool, yes: bool, json_events: boo
     }));
 
     let res = plan::run(&p, &prof, &sink, dry_run);
+    engine::cleanup::mark_finished();
     mp.clear().ok();
     res
 }
