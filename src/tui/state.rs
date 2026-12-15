@@ -10,9 +10,10 @@ use crate::detect::{self, Capability};
 use crate::plan::{self, Plan};
 use crate::profile;
 use crate::tui::fields::FieldId;
+use crate::tui::restoretab::{RestoreDay, RestorePrompt};
 use crate::tui::srcfields::SrcFieldId;
 
-pub(crate) const TABS: [&str; 4] = [" capabilities ", " plan ", " profile ", " log "];
+pub(crate) const TABS: [&str; 5] = [" capabilities ", " plan ", " profile ", " log ", " restore "];
 
 /// Open destination device picker (#5b): the candidate block devices
 /// plus the current selection/scroll.
@@ -217,6 +218,13 @@ pub(crate) struct State {
     // elevated run (no second confirmation).
     pub(crate) is_root: bool,
     pub(crate) pending_elevated: bool,
+    // P8 8e — restore tab: the loaded backup day + its selection state,
+    // the open text input (day-dir prompt / target edit — separate from the
+    // day so the prompt can open before any day exists), and the last-used
+    // day dir for prefilling the prompt.
+    pub(crate) restore: Option<RestoreDay>,
+    pub(crate) restore_prompt: Option<RestorePrompt>,
+    pub(crate) last_restore_day: Option<PathBuf>,
 }
 
 impl State {
@@ -262,6 +270,9 @@ impl State {
             active_ref: profile_ref,
             is_root: detect::euid() == 0,
             pending_elevated: false,
+            restore: None,
+            restore_prompt: None,
+            last_restore_day: None,
         };
         st.reload();
         st

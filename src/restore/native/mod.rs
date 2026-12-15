@@ -41,7 +41,7 @@ const BARE_METAL_ENGINES: [&str; 2] = ["gpt", "efi-nvram"];
 
 /// One restorable method within a source, with its payload resolved
 /// against the day dir.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Clone)]
 pub(crate) struct NativeMethod {
     pub(crate) engine: String,
     pub(crate) ok: bool,
@@ -71,7 +71,7 @@ impl NativeMethod {
 }
 
 /// One captured source with its native-restore options.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct NativeSource {
     pub(crate) name: String,
     /// The captured path from the manifest (`/home`, `creds`, …) — the
@@ -108,7 +108,7 @@ impl NativeSource {
 }
 
 /// One backup day, read for native restore.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct NativeDay {
     pub(crate) day_dir: PathBuf,
     pub(crate) host: String,

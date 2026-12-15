@@ -1,7 +1,7 @@
-//! keel TUI — capabilities, plan, profile, live log.
+//! keel TUI — capabilities, plan, profile, live log, restore.
 //!
 //! Keys:
-//!   1-4 / ← →   tabs          i            toggle hidden capabilities
+//!   1-5 / ← →   tabs          i            toggle hidden capabilities
 //!   ↑ ↓         select/scroll Enter        start run (log tab — elevates
 //!                                           via sudo when unprivileged, #11)
 //!                                           / pick device
@@ -9,6 +9,9 @@
 //!               profile — #5b); s saves the profile to disk
 //!   y / n       confirm / cancel  r        reload profile
 //!   q or Esc    quit (press twice while a run is going)
+//!
+//! The restore tab (5, P8 8e) has its own key set — d day-dir prompt,
+//! space include, m method, t target — see tui::restoretab.
 
 mod state;
 mod events;
@@ -21,6 +24,7 @@ mod srcpickers;
 mod srcdrill;
 mod excl;
 mod plantab;
+mod restoretab;
 mod render;
 mod modals;
 mod run;

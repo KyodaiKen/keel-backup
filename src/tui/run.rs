@@ -18,6 +18,10 @@ use crate::tui::profile_save::{save_profile, save_profile_named};
 use crate::tui::profiles::{create_profile_named, open_picker, open_switcher, picker_stamp, seed_suggested, switch_to_profile, valid_profile_name};
 use crate::tui::plantab::{plan_down, plan_toggle, plan_up};
 use crate::tui::render::render;
+use crate::tui::restoretab::{
+    open_restore_day_prompt, restore_begin_target_edit, restore_cycle_method, restore_down,
+    restore_prompt_submit, restore_reload_day, restore_toggle, restore_up,
+};
 use crate::tui::srcdrill::{apply_src_field_edit, apply_src_list_edit, back_from_source, begin_src_edit, drill_into_source};
 use crate::tui::srcfields::src_fields;
 use crate::tui::srcpickers::list_toggle;
@@ -542,6 +546,97 @@ pub(crate) fn run_loop(
             continue;
         }
 
+        // P8 8e: the restore tab's text input (day-dir prompt / target
+        // edit) swallows keys first — same layer idiom as the picker.
+        if st.restore_prompt.is_some() {
+            match ev.code {
+                KeyCode::Enter | KeyCode::Char('\r') | KeyCode::Char('\n') => {
+                    restore_prompt_submit(&mut st);
+                }
+                KeyCode::Esc => {
+                    st.restore_prompt = None;
+                    st.msg = "cancelled".into();
+                }
+                KeyCode::Backspace => {
+                    if let Some(p) = st.restore_prompt.as_mut() {
+                        if p.cursor > 0 {
+                            p.chars.remove(p.cursor - 1);
+                            p.cursor -= 1;
+                        }
+                    }
+                }
+                KeyCode::Delete => {
+                    if let Some(p) = st.restore_prompt.as_mut() {
+                        if p.cursor < p.chars.len() {
+                            p.chars.remove(p.cursor);
+                        }
+                    }
+                }
+                KeyCode::Left => {
+                    if let Some(p) = st.restore_prompt.as_mut() {
+                        p.cursor = p.cursor.saturating_sub(1);
+                    }
+                }
+                KeyCode::Right => {
+                    if let Some(p) = st.restore_prompt.as_mut() {
+                        p.cursor = (p.cursor + 1).min(p.chars.len());
+                    }
+                }
+                KeyCode::Home => {
+                    if let Some(p) = st.restore_prompt.as_mut() {
+                        p.cursor = 0;
+                    }
+                }
+                KeyCode::End => {
+                    if let Some(p) = st.restore_prompt.as_mut() {
+                        p.cursor = p.chars.len();
+                    }
+                }
+                // Generic character LAST: Enter/CR/LF above matched first.
+                KeyCode::Char(c) => {
+                    if let Some(p) = st.restore_prompt.as_mut() {
+                        p.chars.insert(p.cursor.min(p.chars.len()), c);
+                        p.cursor += 1;
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+
+        // P8 8e: restore-tab keys (tab 5). Consumed keys stop here; the
+        // rest (1-5, q, s, Ctrl+C …) fall through to the global match.
+        if st.tab == 4 {
+            let handled = match ev.code {
+                KeyCode::Up => { restore_up(&mut st); true }
+                KeyCode::Down => { restore_down(&mut st); true }
+                KeyCode::Char(' ') | KeyCode::Char('x') | KeyCode::Char('X') => {
+                    restore_toggle(&mut st);
+                    true
+                }
+                KeyCode::Char('m') | KeyCode::Char('M') => {
+                    restore_cycle_method(&mut st);
+                    true
+                }
+                KeyCode::Char('t') | KeyCode::Char('T') => {
+                    restore_begin_target_edit(&mut st);
+                    true
+                }
+                KeyCode::Char('d') | KeyCode::Char('D') => {
+                    open_restore_day_prompt(&mut st);
+                    true
+                }
+                KeyCode::Char('r') | KeyCode::Char('R') => {
+                    restore_reload_day(&mut st);
+                    true
+                }
+                _ => false,
+            };
+            if handled {
+                continue;
+            }
+        }
+
         // quit handling (double-press guard while running)
         if ev.code == KeyCode::Char('q') || ev.code == KeyCode::Esc {
             if st.running && !st.quit_confirm {
@@ -607,10 +702,11 @@ pub(crate) fn run_loop(
             KeyCode::Char('2') => st.tab = 1,
             KeyCode::Char('3') => st.tab = 2,
             KeyCode::Char('4') => st.tab = 3,
-            KeyCode::Left => st.tab = (st.tab + 3) % 4,
-            KeyCode::Right => st.tab = (st.tab + 1) % 4,
-            KeyCode::Tab => st.tab = (st.tab + 1) % 4,
-            KeyCode::BackTab => st.tab = (st.tab + 3) % 4,
+            KeyCode::Char('5') => st.tab = 4,
+            KeyCode::Left => st.tab = (st.tab + 4) % 5,
+            KeyCode::Right => st.tab = (st.tab + 1) % 5,
+            KeyCode::Tab => st.tab = (st.tab + 1) % 5,
+            KeyCode::BackTab => st.tab = (st.tab + 4) % 5,
 
             KeyCode::Char('i') | KeyCode::Char('I') => {
                 st.cap_show_hidden = !st.cap_show_hidden;

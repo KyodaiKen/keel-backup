@@ -61,7 +61,9 @@ pub(crate) fn render(f: &mut Frame, st: &State) {
         0 => render_caps(f, st, chunks[1]),
         1 => crate::tui::plantab::render_plan(f, st, chunks[1]),
         2 => render_profile(f, st, chunks[1]),
-        _ => render_log(f, st, chunks[1]),
+        3 => render_log(f, st, chunks[1]),
+        4 => crate::tui::restoretab::render_restore(f, st, chunks[1]),
+        _ => {}
     }
 
     if bars_h > 0 {
@@ -95,6 +97,10 @@ pub(crate) fn render(f: &mut Frame, st: &State) {
         render_field_editor(f, st, chunks[1]);
     }
 
+    if st.restore_prompt.is_some() {
+        crate::tui::restoretab::render_restore_prompt(f, st, chunks[1]);
+    }
+
     let profile_s = match &st.profile {
         Some((pp, p)) => format!("{} ({})", p.name, pp.display()),
         None => "— no profile —".to_string(),
@@ -108,7 +114,7 @@ pub(crate) fn render(f: &mut Frame, st: &State) {
     };
     let dirty = if st.profile_dirty { " · UNSAVED " } else { "" };
     let status = format!(
-        " keel {}  ·  profile: {profile_s}{run_s}{dirty}  ·  keys: 1-4 tabs · o seed · n new · d destination · p profiles · e settings · s save · i info · r reload · q quit ",
+        " keel {}  ·  profile: {profile_s}{run_s}{dirty}  ·  keys: 1-5 tabs · o seed · n new · d destination · p profiles · e settings · s save · i info · r reload · q quit ",
         env!("CARGO_PKG_VERSION")
     );
     let status_line = Paragraph::new(Line::from(vec![Span::styled(
