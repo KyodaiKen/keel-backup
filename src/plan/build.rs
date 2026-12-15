@@ -123,7 +123,11 @@ fn check_method_bins(i: usize, kind_list: &[MethodKind], borg_cfg: Option<&crate
         let bc = match borg_cfg {
             Some(bc) => bc,
             None => bail!(
-                "sources[{}]: method `borg` but the profile has no `methods.borg` block \n(repo + passphrase_file are required)",
+                "sources[{}]: method `borg` but the profile has no `methods.borg` block \n\
+                 (repo + passphrase_file are required)\n\
+                 TUI: press `e` (settings editor) — the borg fields appear once a source \n\
+                 selects borg; set repo + passphrase_file there, then save. \n\
+                 As YAML: add a `methods.borg` block with `repo` + `passphrase_file`.",
                 i
             ),
         };
