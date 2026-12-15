@@ -242,6 +242,62 @@ pub fn archive_name(source_label: &str) -> String {
     format!("{host}-{name}-{}", engine::ts_utc())
 }
 
+// ---------------------------------------------------------------------------
+// Restore side (P8 Inc 8d): passphrase resolution for the native borg restore.
+// ---------------------------------------------------------------------------
+
+/// Env shared by every restore-side borg invocation — same conventions as
+/// capture: the repo lives on a drive that moves between machines by design.
+pub fn restore_env_extras() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("BORG_RELOCATED_REPO_ACCESS_IS_OK", "yes"),
+        ("BORG_UNKNOWN_UNENCRYPTED_REPO_ACCESS_IS_OK", "yes"),
+    ]
+}
+
+/// Shown when a borg restore step runs without any passphrase source in the
+/// environment (Kyo 2026-12-15: env-only — keel neither prompts nor
+/// injects; the borg child inherits whatever is already in the env).
+const RESTORE_PASSPHRASE_HELP: &str = "\
+borg restore needs a passphrase, but neither \
+BORG_PASSPHRASE nor BORG_PASSCOMMAND is set — keel does not prompt for it. Set one \
+in your environment and re-run, e.g.:
+
+    BORG_PASSPHRASE='your-passphrase' keel restore --day <day-dir> --native
+
+or export it for the whole session:
+
+    export BORG_PASSPHRASE='your-passphrase'
+
+BORG_PASSCOMMAND is the askpass alternative — a command whose stdout prints the
+passphrase, e.g.:
+
+    export BORG_PASSCOMMAND='cat /path/to/your/passfile'";
+
+/// Passphrase gate for native restore (Kyo 2026-12-15: env-only). The
+/// passphrase must ALREADY be in keel's environment — `BORG_PASSPHRASE` or
+/// `BORG_PASSCOMMAND` (askpass) — and the borg child inherits it from there
+/// (the proven path; keel never injects the value itself, never prompts).
+/// Empty env values count as unset. Missing source → the help message.
+pub fn require_restore_passphrase() -> Result<()> {
+    resolve_restore_passphrase(
+        std::env::var("BORG_PASSPHRASE").ok(),
+        std::env::var("BORG_PASSCOMMAND").ok(),
+    )
+}
+
+/// Pure gate core (see [`require_restore_passphrase`]) — takes both env
+/// sources directly, no env access, so it is unit-testable.
+pub(crate) fn resolve_restore_passphrase(
+    env_pass: Option<String>,
+    env_command: Option<String>,
+) -> Result<()> {
+    if env_pass.filter(|v| !v.is_empty()).is_some() || env_command.filter(|v| !v.is_empty()).is_some() {
+        return Ok(()); // borg handles auth itself via the inherited env
+    }
+    bail!("{}", RESTORE_PASSPHRASE_HELP)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -405,5 +461,34 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Passphrase gate for native borg restore (Kyo 2026-12-15: env-only —
+    /// no keyboard prompt, no injection; the child inherits the env). The
+    /// pure core takes both sources directly — no env manipulation, no TTY.
+    #[test]
+    fn restore_passphrase_env_only_gate() {
+        // env passphrase set → the child inherits it, keel does nothing
+        assert!(resolve_restore_passphrase(Some("e".into()), None).is_ok());
+        // askpass command set → borg runs it itself
+        assert!(resolve_restore_passphrase(None, Some("cmd".into())).is_ok());
+        // both set → still fine
+        assert!(resolve_restore_passphrase(Some("e".into()), Some("c".into())).is_ok());
+        // neither set → the help message (names both variables)
+        let err = resolve_restore_passphrase(None, None).unwrap_err().to_string();
+        assert!(err.contains("BORG_PASSPHRASE"), "{err}");
+        assert!(err.contains("BORG_PASSCOMMAND"), "{err}");
+        assert!(err.contains("export"), "{err}");
+        // empty env values count as unset
+        assert!(resolve_restore_passphrase(Some(String::new()), None).is_err());
+        assert!(resolve_restore_passphrase(None, Some(String::new())).is_err());
+        assert!(resolve_restore_passphrase(Some(String::new()), Some(String::new())).is_err());
+    }
+
+    #[test]
+    fn restore_env_extras_match_capture_conventions() {
+        let v = restore_env_extras();
+        assert!(v.contains(&("BORG_RELOCATED_REPO_ACCESS_IS_OK", "yes")));
+        assert!(v.contains(&("BORG_UNKNOWN_UNENCRYPTED_REPO_ACCESS_IS_OK", "yes")));
     }
 }

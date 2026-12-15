@@ -310,6 +310,71 @@ fn pick_received_subvol(before: &[String], after: &[String]) -> Option<String> {
         .map(String::from)
 }
 
+/// `borg extract <repo>::<archive>` with cwd = target. borg extract has NO
+/// `-C` (verified against borg 1.4.5 — it extracts into the cwd), so the
+/// dry-run shows the `cd` shape and the runner sets `current_dir`.
+/// Passphrase (Kyo 2026-12-15: env-only): BORG_PASSPHRASE / BORG_PASSCOMMAND
+/// must already be in keel's environment — the child inherits them; keel
+/// never prompts and never injects. Gated BEFORE the bar — a missing source
+/// fails with a help message on the same stderr surface indicatif draws on.
+pub(super) fn run_borg(step: &Step, mp: &MultiProgress) -> Result<()> {
+    let repo = step.repo.as_deref().context("no repo for borg step")?;
+    let archive = step.archive.as_deref().context("no archive for borg step")?;
+
+    // keel/3 trees are captured as a read-only snapshot (/.keel-<name>-<ts>),
+    // so the archive holds exactly ONE top-level component — strip it so the
+    // contents land directly in the target. keel/2 (no kind) has an unknown
+    // archive shape → extract as-is and warn (before the bar: stderr is the
+    // spinner's surface too).
+    let strip = !step.kind.is_empty();
+    if !strip {
+        eprintln!(
+            "warning: '{}' has no kind (keel/2 manifest) — borg archive shape unknown, \
+             extracting as-is; contents may land nested in the target",
+            step.name
+        );
+    }
+
+    // Env-only passphrase gate (Kyo 2026-12-15): missing BORG_PASSPHRASE /
+    // BORG_PASSCOMMAND → help message, no spawn. The child inherits whatever
+    // is set — keel never injects the value itself.
+    crate::borg::require_restore_passphrase()?;
+
+    let bar = mp.add(ProgressBar::new_spinner());
+    bar.set_style(ProgressStyle::default_spinner().tick_chars(TICKS));
+    bar.set_message(format!("extracting {} (borg)", step.name));
+
+    let mut cmd = Command::new("borg");
+    cmd.arg("extract").arg(format!("{repo}::{archive}"));
+    if strip {
+        cmd.arg("--strip-components").arg("1");
+    }
+    cmd.current_dir(&step.target)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    for (k, v) in crate::borg::restore_env_extras() {
+        cmd.env(k, v);
+    }
+    let mut b = cmd.spawn().context("failed to spawn `borg extract`")?;
+    loop {
+        if b.try_wait().ok().flatten().is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(120));
+    }
+    let st = b.wait().context("waiting for borg extract")?;
+    let err = b.stderr.take().map(|mut h| stderr_text(&mut h)).unwrap_or_default();
+    bar.finish_and_clear();
+    if !st.success() {
+        bail!(
+            "`borg extract {repo}::{archive}` failed ({}): {}",
+            st.code().map(|c| c.to_string()).unwrap_or_default(),
+            err.trim()
+        );
+    }
+    Ok(())
+}
+
 /// `unsquashfs -d <target> <art>` — spinner, no byte signal (the tool
 /// writes files directly; its own progress goes to stdout, discarded).
 /// Non-root gets `-no-xattrs`: security.* labels need CAP_FSETID, and

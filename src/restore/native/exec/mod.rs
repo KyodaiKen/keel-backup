@@ -1,9 +1,10 @@
-//! Native restore execution (P8 Inc 8b/8c): tar / plain / squashfs /
-//! btrfs-send run via `std::process::Command`, with the same progress-bar
-//! idiom `keel run` uses (indicatif MultiProgress, one bar per step). borg
-//! (8d) is reported as deferred with a pointer — never silently fallen back
-//! to another engine (the methods differ semantically: a btrfs stream
-//! recreates subvolume structure, tar does not).
+//! Native restore execution (P8 Inc 8b–8d): tar / plain / squashfs /
+//! btrfs-send / borg run via `std::process::Command`, with the same
+//! progress-bar idiom `keel run` uses (indicatif MultiProgress, one bar per
+//! step). No engine is deferred anymore; the deferred machinery stays for
+//! future ones. Engines never silently fall back to another engine (the
+//! methods differ semantically: a btrfs stream recreates subvolume
+//! structure, tar does not).
 //!
 //! Pipeline shapes mirror the RESTORE.sh generator (gen/content.rs) and the
 //! dry-run renderer, so the preview never lies about the run:
@@ -47,6 +48,15 @@ struct Step {
     /// btrfs-send only: the subvolume name to place the received stream
     /// under (manifest `subvol:`) — the rename target of `keel_recv_rename`.
     subvol: Option<String>,
+    /// borg only: repo holding the archive (the repo IS the payload —
+    /// `payload` stays None).
+    repo: Option<String>,
+    /// borg only: archive name inside the repo.
+    archive: Option<String>,
+    /// Source kind (manifest `kind:`); "" for keel/2 manifests. borg uses it
+    /// to decide `--strip-components 1` (keel/3 trees archive under a single
+    /// top-level component; keel/2 shape unknown → extract as-is).
+    kind: String,
     /// Manifest `raw_bytes` — the finite progress-bar total for tar.
     raw_total: Option<u64>,
 }
@@ -128,6 +138,9 @@ fn build_steps(day: &NativeDay, opts: &NativeOpts) -> Result<Vec<Step>> {
             payload: m.payload.clone(),
             target: PathBuf::from(dryrun::target_of(src, opts)),
             subvol: src.subvol.clone(),
+            repo: m.repo.clone(),
+            archive: m.archive.clone(),
+            kind: src.kind.clone(),
             raw_total: m.raw_bytes,
         });
     }
@@ -293,10 +306,14 @@ entries:
     }
 
     #[test]
-    fn deferred_engines_report_their_increment() {
-        // borg-only sources (repo exists → restorable): borg is the only
-        // engine still deferred after 8c — execute must refuse to run them
-        // and say where they land, never silently substituting another one.
+    fn borg_steps_carry_repo_and_archive() {
+        // 8d: borg is no longer deferred — steps carry repo+archive (the
+        // repo IS the payload, `payload` stays None) and the deferred list
+        // is empty.
+        assert!(
+            super::super::DEFERRED_ENGINES.is_empty(),
+            "no engines deferred since 8d"
+        );
         let repo = std::env::temp_dir().join(format!("keel-exec-borgrepo-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&repo);
         std::fs::create_dir_all(&repo).unwrap();
@@ -316,37 +333,20 @@ entries:
     stream_rel: null
     archive: home-2026-12-14
     repo: {repo}
-- name: root
-  source: /
-  category: os
-  kind: tree
-  subvol: root
-  methods:
-  - engine: borg
-    ok: true
-    stream_rel: null
-    archive: root-2026-12-14
-    repo: {repo}
 ",
             repo = repo.display()
         );
-        let day = synth("deferred", &manifest, &[]);
+        let day = synth("borgstep", &manifest, &[]);
         let d = load_day(&day).unwrap();
         let steps = build_steps(&d, &NativeOpts::default()).unwrap();
-        assert_eq!(steps.len(), 2, "deferred engines stay as steps");
-        // execute must refuse to run them and say where they land
-        let dest = std::env::temp_dir().join(format!("keel-exec-def-dest-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dest);
-        let err = execute(&d, &NativeOpts { target_dir: Some(dest.clone()), ..Default::default() }).unwrap_err();
-        let msg = format!("{err:#}");
-        assert!(msg.contains("2 deferred"), "summary counts deferrals: {msg}");
-        assert!(msg.contains("restore incomplete"));
-        // explicit pick of a deferred engine → same honest refusal
-        let err = build_steps(&d, &NativeOpts { source: Some("home".into()), ..Default::default() }).unwrap();
-        assert_eq!(err[0].engine, "borg");
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0].engine, "borg");
+        assert_eq!(steps[0].repo.as_deref(), Some(repo.to_str().unwrap()));
+        assert_eq!(steps[0].archive.as_deref(), Some("home-2026-12-14"));
+        assert!(steps[0].payload.is_none(), "the repo is the payload");
+        assert_eq!(steps[0].kind, "tree", "kind rides along for the strip decision");
         std::fs::remove_dir_all(&day).ok();
         std::fs::remove_dir_all(&repo).ok();
-        std::fs::remove_dir_all(&dest).ok();
     }
 
     #[test]

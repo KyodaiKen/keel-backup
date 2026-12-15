@@ -75,7 +75,24 @@ fn would_run(m: &NativeMethod, src: &NativeSource, target: &str) -> String {
         "borg" => {
             let repo = m.repo.as_deref().unwrap_or("<repo>");
             let arch = m.archive.as_deref().unwrap_or("<archive>");
-            format!("borg extract {repo}::{arch} -C {target}  # needs BORG_PASSPHRASE/askpass or masked prompt")
+            // borg extract has NO -C (verified against borg 1.4.5): it
+            // extracts into the cwd — the runner sets current_dir, so the
+            // plan shows the cd shape, never a fictional flag.
+            //
+            // keel/3 trees are captured as a read-only snapshot
+            // (/.keel-<name>-<ts>), so the archive holds exactly ONE
+            // top-level component — strip it so the contents land directly
+            // in the target. keel/2 (no kind:) has an unknown archive shape
+            // → extract as-is and say so.
+            let mut cmd = format!("cd {target} && borg extract {repo}::{arch}");
+            if !src.kind.is_empty() {
+                cmd.push_str(" --strip-components 1");
+            }
+            cmd.push_str("  # needs BORG_PASSPHRASE or BORG_PASSCOMMAND in the environment");
+            if src.kind.is_empty() {
+                cmd.push_str("; keel/2 manifest — archive shape unknown, extracting as-is");
+            }
+            cmd
         }
         "plain" => format!("cp -a {art}/. {target}/"),
         other => format!("<no native command known for engine '{other}'>"),
@@ -376,6 +393,77 @@ entries:
         let text = render(&d, &NativeOpts::default()).unwrap();
         assert!(text.contains("INCOMPLETE"));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn render_borg_method_honest_shape() {
+        // borg extract has NO -C (verified against borg 1.4.5): the plan
+        // must show the cwd shape the runner actually uses.
+        let repo = std::env::temp_dir().join(format!("keel-dryrun-borgrepo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&repo);
+        std::fs::create_dir_all(&repo).unwrap();
+        let manifest = format!(
+            "\
+host: testbox
+completed_utc: 2026-12-14T22:00:00Z
+complete: true
+entries:
+- name: home
+  source: /home
+  category: home
+  kind: tree
+  methods:
+  - engine: borg
+    ok: true
+    stream_rel: null
+    archive: home-2026-12-14
+    repo: {repo}
+",
+            repo = repo.display()
+        );
+        let dir = synth("borgshape", &manifest, &[]);
+        let d = load_day(&dir).unwrap();
+        let text = render(&d, &NativeOpts { source: Some("home".into()), ..Default::default() }).unwrap();
+        assert!(text.contains(&format!("borg extract {}::home-2026-12-14 --strip-components 1", repo.display())), "{text}");
+        assert!(text.contains("cd /home &&"), "cwd shape: {text}");
+        assert!(!text.contains(" -C "), "no fictional -C flag: {text}");
+        assert!(!text.contains("keel/2"), "kind: tree → no keel/2 note: {text}");
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&repo).ok();
+    }
+
+    #[test]
+    fn render_borg_keel2_extracts_as_is_with_warning() {
+        // keel/2 manifest (no kind:) — the borg archive shape is unknown,
+        // so the plan must NOT strip and must warn instead.
+        let repo = std::env::temp_dir().join(format!("keel-dryrun-borgk2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&repo);
+        std::fs::create_dir_all(&repo).unwrap();
+        let manifest = format!(
+            "\
+host: oldbox
+completed_utc: 2026-06-01T10:00:00Z
+complete: true
+entries:
+- name: home
+  source: /home
+  category: home
+  methods:
+  - engine: borg
+    ok: true
+    stream_rel: null
+    archive: home-2026-06-01
+    repo: {repo}
+",
+            repo = repo.display()
+        );
+        let dir = synth("borgk2", &manifest, &[]);
+        let d = load_day(&dir).unwrap();
+        let text = render(&d, &NativeOpts { source: Some("home".into()), ..Default::default() }).unwrap();
+        assert!(!text.contains("--strip-components"), "keel/2 → no strip: {text}");
+        assert!(text.contains("keel/2 manifest"), "keel/2 → warning note: {text}");
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&repo).ok();
     }
 
     #[test]

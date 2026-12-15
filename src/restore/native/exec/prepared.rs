@@ -7,7 +7,7 @@ use std::path::Path;
 use anyhow::{bail, Result};
 use indicatif::MultiProgress;
 
-use super::runners::{current_uid, run_btrfs, run_plain, run_squashfs, run_tar};
+use super::runners::{current_uid, run_borg, run_btrfs, run_plain, run_squashfs, run_tar};
 use super::{build_steps, Step};
 use crate::detect::which;
 use crate::restore::native::dryrun::NativeOpts;
@@ -25,8 +25,9 @@ struct Skipped {
     reason: String,
 }
 
-/// Resolved execution: the steps split into deferred (borg, Inc 8d),
-/// root-skipped (target not writable — probed in `prepare`), and runnable. `announce` prints the no-root warning + skip list BEFORE
+/// Resolved execution: the steps split into deferred (none since 8d — the
+/// machinery stays for future engines), root-skipped (target not writable —
+/// probed in `prepare`), and runnable. `announce` prints the no-root warning + skip list BEFORE
 /// anything runs (the confirm prompt in main.rs comes after it, so the
 /// user consents with full knowledge); `run` executes.
 pub(crate) struct Prepared {
@@ -98,6 +99,7 @@ impl Prepared {
             let need: &[&str] = match step.engine.as_str() {
                 "tar" => &["zstd", "tar"],
                 "btrfs-send" => &["btrfs", "zstd"],
+                "borg" => &["borg"],
                 "squashfs" => &["unsquashfs"],
                 "plain" => &["cp"],
                 other => {
@@ -113,8 +115,19 @@ impl Prepared {
                 failed.push(step.name.clone());
                 continue;
             }
-            if step.payload.is_none() {
-                let msg = "manifest lists no payload for this method".to_string();
+            // Payload presence: every engine except borg restores from a
+            // payload artifact/capture dir; borg's payload IS the repo
+            // (repo+archive), so it must not be caught by the payload check.
+            let payload_missing = match step.engine.as_str() {
+                "borg" => step.repo.is_none() || step.archive.is_none(),
+                _ => step.payload.is_none(),
+            };
+            if payload_missing {
+                let msg = if step.engine == "borg" {
+                    "manifest lists no repo/archive for this borg method"
+                } else {
+                    "manifest lists no payload for this method"
+                };
                 println!("✘ {}: {msg}", step.name);
                 failed.push(step.name.clone());
                 continue;
@@ -125,6 +138,7 @@ impl Prepared {
             let res = match step.engine.as_str() {
                 "tar" => run_tar(step, root, &mp),
                 "btrfs-send" => run_btrfs(step, &mp),
+                "borg" => run_borg(step, &mp),
                 "squashfs" => run_squashfs(step, root, &mp),
                 "plain" => run_plain(step, &mp),
                 _ => unreachable!("engines filtered above"),

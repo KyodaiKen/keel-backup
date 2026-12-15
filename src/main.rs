@@ -8,8 +8,9 @@
 //!   keel run             run the backup (needs root; sudo keel run)
 //!   keel restore         default: generate the self-contained RESTORE.sh for
 //!                        a day dir; `--native`: the Rust-driven restore —
-//!                        plan first, then execute (tar/plain/squashfs/btrfs;
-//!                        borg lands in P8 8d). Non-root: targets
+//!                        plan first, then execute (all five engines: tar,
+//!                        plain, squashfs, btrfs receive, borg extract).
+//!                        Non-root: targets
 //!                        you can't write are skipped gracefully, warned up
 //!                        front, and the rest still runs if you wish.
 //!
@@ -97,9 +98,10 @@ enum Cmd {
         /// Explicit script generation (the default mode; alias for symmetry)
         #[arg(long)]
         emit_script: bool,
-        /// Native restore: print the per-source plan, then run it —
-        /// tar/plain/squashfs/btrfs receive execute now; borg lands in 8d
-        /// (reported as deferred, never silently substituted).
+        /// Native restore: print the per-source plan, then run it — all
+        /// five engines execute natively (tar/plain/squashfs/btrfs receive/
+        /// borg extract; borg needs BORG_PASSPHRASE/BORG_PASSCOMMAND in the
+        /// environment — keel does not prompt).
         /// Without root, steps whose target you can't write are gracefully
         /// skipped (warned before the confirm prompt, shown as ⊘ at runtime)
         /// and the rest still runs if you wish.
