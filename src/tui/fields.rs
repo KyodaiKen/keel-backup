@@ -268,7 +268,6 @@ pub(crate) fn field_apply(
                 prof.retention.keep = Some(v);
             }
         }
-        _ => {}
     }
     // Materialise a fully-populated stage into the profile.
     if borg && completes && !had_block {

@@ -30,17 +30,6 @@ pub fn fs_type(path: &Path) -> Option<String> {
     best.map(|(_, fs)| fs)
 }
 
-/// True when `path` is its own mount point (a separate partition/subvolume).
-pub fn is_mountpoint(path: &str) -> bool {
-    let mounts = match std::fs::read_to_string("/proc/mounts") {
-        Ok(m) => m,
-        Err(_) => return false,
-    };
-    mounts
-        .lines()
-        .any(|l| l.split_whitespace().nth(1) == Some(path))
-}
-
 /// Locate a binary on PATH.
 pub fn which(bin: &str) -> Option<String> {
     let path = std::env::var_os("PATH")?;
@@ -142,6 +131,7 @@ pub fn parse_size(s: &str) -> Option<u64> {
 /// Live host-topology tests use it to skip gracefully in containers, where
 /// findmnt/mountinfo show the container's overlay instead of the host's real
 /// filesystems (the tests assert the host's btrfs/ext4/RAID layout).
+#[cfg(test)]
 pub fn running_in_container() -> bool {
     std::path::Path::new("/run/.containerenv").exists()
 }

@@ -87,7 +87,8 @@ enum Cmd {
     },
     /// Interactive TUI
     Tui,
-    /// Restore one backup day — script generation (default) or native plan
+    /// Restore one backup day — write a self-contained RESTORE.sh (default),
+    /// or plan + execute natively (--native)
     Restore {
         /// Day dir (…/YYYY-MM-DD) — or its manifest.yaml — or any dir inside it
         #[arg(long)]

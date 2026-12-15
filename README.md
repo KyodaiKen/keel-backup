@@ -38,14 +38,46 @@ system.
   fast stream and a deduplicated copy from the *same* consistent snapshot
 - `manifest.yaml` receipt per backup day (what was taken, where, how to restore)
 - Retention: keep newest N day directories per host (+ borg keep_daily/weekly/monthly)
-- TUI: capabilities / plan / profile / live log — start a run with Enter
-- CLI: `keel run` with `indicatif` counters, `--dry-run`, `-y`
+- TUI: capabilities / plan / profile / live log / restore — start a run with
+  Enter; the restore tab drives the native restore
+- CLI: `keel run` with `indicatif` counters, `--dry-run`, `-y`; `keel restore`
+  — native plan+execute, or a self-contained RESTORE.sh for live-USB rescue
 
 ## Restore
 
-Every backup day carries a `manifest.yaml` receipt; `keel restore --day <dir>`
-reads it and generates a self-contained **`RESTORE.sh`** (no keel, no network —
-just the script + the day dir). Run it as root from any Linux live image:
+Every backup day carries a `manifest.yaml` receipt — the record of what was
+captured, where, and how to get it back. Two ways to bring a day back:
+
+### Native restore (recommended)
+
+`keel restore --day <dir> --native` loads the manifest, prints the per-source
+plan, asks `Proceed? [y/N]`, then executes — all five engines run natively
+(btrfs receive, tar, plain copy, squashfs, borg extract):
+
+```sh
+keel restore --day <backup-root>/<date>/<host> --native
+# everything into a different tree (e.g. a freshly installed system):
+keel restore --day <dir> --native --target-dir /mnt/newroot
+# one source only — 1-based index or exact name — optionally pinned to
+# one of its engines (btrfs-send, squashfs, tar, borg, plain):
+keel restore --day <dir> --native --source 2 --method squashfs
+```
+
+- **Non-root is fine:** steps whose target you can't write are listed before
+  the confirm prompt, shown as `⊘` at runtime, and gracefully skipped — the
+  rest still runs if you wish.
+- **borg needs the passphrase in the environment** (`BORG_PASSPHRASE` or
+  `BORG_PASSCOMMAND`) — keel never prompts for it.
+- `-y/--yes` skips the confirm; without a TTY (piped/CI) the plan is printed
+  and nothing runs.
+- Ctrl-C twice interrupts the running engine; keel reports the partial state
+  and never rolls back what was already written.
+
+### Bare-metal script (live-USB rescue)
+
+`keel restore --day <dir>` without `--native` generates a self-contained
+**`RESTORE.sh`** (no keel, no network — just the script + the day dir). Run
+it as root from any Linux live image:
 
 ```sh
 ./RESTORE.sh --disk /dev/nvme0n1 [--yes]
@@ -73,10 +105,19 @@ Device names are never trusted: the target disk is a CLI argument, separate
 filesystems are `--fs-disk` arguments, and UUIDs/labels are stamped from the
 manifest so the restored fstab resolves.
 
+### Restore in the TUI
+
+The TUI's fifth tab (**restore**) does the same interactively: pick a backup
+day, toggle which sources to restore, cycle each one's method engine and
+target path, then Enter → confirm overlay → the native restore runs in a
+privileged child (sudo elevation, same flow as a run). `b` on a borg source
+opens a read-only browse overlay into the repo (unmounted on close). Steps
+that need root you don't have are `⊘`-skipped; Ctrl-C twice interrupts.
+
 ## Plan (agreed 2026-12-13)
 
 Phases, smallest steps, one commit each — implement only in order, after review:
-**P1 run-correctness** (#8a ancestors ✅ `b63f5e4` → swap helper ✅ `ec355b5` → #8b run-side swap exclusion ✅ `2b494ad` → #4 suggest/doctor swap filter ✅ `015023c` → #8c per-stream failure policy ✅ `f7866aa` → #12 dedup ✅ `d1c7f11` → #15 RESTORE.sh gate ✅ `d1c7f11`) ✅ **P1 DONE** · **P2 restore robustness** (#16 dep bootstrap ✅ `34e5151` → #13 nested streams restorable ✅ `3f7a0c4`) ✅ **P2 DONE** · **P3 suggest intelligence** (#6 bare-metal sources ✅ `d80d9e8` → #5 dest UUID ✅ `dae5e05` → #5b TUI destination picker ✅) ✅ **P3 DONE** · **P4 TUI observability** (#7a error surfacing ✅ → #7b colors ✅ → #11 root elevation ✅) ✅ **P4 DONE** · **P5 progress** (#9 wiring → #10 estimates+bar) · **P6 TUI control surface** (#14 onboarding/editing → #18 full coverage + multi-profile) · **P7 packaging** (#17 musl).
+**P1 run-correctness** (#8a ancestors ✅ `b63f5e4` → swap helper ✅ `ec355b5` → #8b run-side swap exclusion ✅ `2b494ad` → #4 suggest/doctor swap filter ✅ `015023c` → #8c per-stream failure policy ✅ `f7866aa` → #12 dedup ✅ `d1c7f11` → #15 RESTORE.sh gate ✅ `d1c7f11`) ✅ **P1 DONE** · **P2 restore robustness** (#16 dep bootstrap ✅ `34e5151` → #13 nested streams restorable ✅ `3f7a0c4`) ✅ **P2 DONE** · **P3 suggest intelligence** (#6 bare-metal sources ✅ `d80d9e8` → #5 dest UUID ✅ `dae5e05` → #5b TUI destination picker ✅) ✅ **P3 DONE** · **P4 TUI observability** (#7a error surfacing ✅ → #7b colors ✅ → #11 root elevation ✅) ✅ **P4 DONE** · **P5 progress** (#9 wiring → #10 estimates+bar) · **P6 TUI control surface** (#14 onboarding/editing → #18 full coverage + multi-profile) · **P7 packaging** (#17 musl). **P8 native restore** ✅ (native plan+execute for all five engines — btrfs receive, tar, plain, squashfs, borg extract; TUI restore tab; RESTORE.sh kept as the bare-metal escape hatch).
 
 Decisions: (1) a run is `complete` iff every planned source has ≥1 ok method, else `partial` + PARTIAL RESTORE.sh; (2) #16 = pre-wipe check → auto-install via detected package manager when network exists → re-check → die if still missing; (3) #13 = generator consumes nested streams as named subvolumes; (4) ordering goal: first smoke test ASAP, bells and whistles after.
 
@@ -181,7 +222,7 @@ cargo build --release --target x86_64-unknown-linux-musl
 ```
 
 The musl build is a fully static binary — no glibc or library dependencies
-(verified: static-pie, stripped, ~2.7 MB, full test suite green on the
+(verified: static-pie, stripped, ~3.0 MB, full test suite green on the
 musl target). Copy it to a USB stick or into any live/rescue environment
 and it runs as-is; only the engine binaries listed below are still needed
 on the target system.

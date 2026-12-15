@@ -129,11 +129,9 @@ pub(crate) fn run_methods(
                         out_rel: m.artifact.clone(),
                     },
                 );
-                let name = it.name.clone();
                 let out_c = out.clone();
                 let res = (|| -> anyhow::Result<engine::SentStream> {
                     engine::send_stream(&engine::SendStreamConfig {
-                        name: &name,
                         snapshot: &snap,
                         out: &out_c,
                         zstd_level: profile.engines.zstd_level,
@@ -246,12 +244,10 @@ pub(crate) fn run_methods(
                                     out_rel: t.artifact.clone(),
                                 },
                             );
-                            let name = format!("{}--{}", it.name, t.name.replace('/', "_"));
                             let out_c = out.clone();
                             let zstd_level = t.zstd_level;
                             let res = (|| -> anyhow::Result<engine::SentStream> {
                                 engine::send_stream(&engine::SendStreamConfig {
-                                    name: &name,
                                     snapshot: &sub_snap,
                                     out: &out_c,
                                     zstd_level,
@@ -352,12 +348,10 @@ pub(crate) fn run_methods(
                         out_rel: m.artifact.clone(),
                     },
                 );
-                let name = it.name.clone();
                 let out_c = out.clone();
                 let excludes: Vec<String> = it.excludes.clone();
                 let res = (|| -> anyhow::Result<engine::SentStream> {
                     engine::tar_stream(&engine::TarStreamConfig {
-                        name: &name,
                         src,
                         excludes: &excludes,
                         out: &out_c,
@@ -507,12 +501,10 @@ pub(crate) fn run_methods(
                         out_rel: m.artifact.clone(),
                     },
                 );
-                let name = it.name.clone();
                 let out_c = out.clone();
                 let ladders = engine::squashfs_excludes(&it.excludes);
                 let res = (|| -> anyhow::Result<engine::SentStream> {
                     engine::squashfs(&engine::SquashfsConfig {
-                        name: &name,
                         src,
                         excludes: &ladders,
                         out: &out_c,

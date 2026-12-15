@@ -32,8 +32,6 @@ pub(crate) struct MMethod {
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct MFsMember {
     pub(crate) device: String,
-    #[serde(default)]
-    pub(crate) serial: Option<String>,
 }
 
 /// The manifest's stable filesystem identity (keel/3 `fs:` block).

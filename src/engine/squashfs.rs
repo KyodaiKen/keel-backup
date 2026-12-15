@@ -59,8 +59,6 @@ pub fn squashfs_excludes(excludes: &[String]) -> Vec<String> {
 }
 
 pub struct SquashfsConfig<'a> {
-    /// Display/manifest name for this source (e.g. `home`).
-    pub name: &'a str,
     /// Directory whose contents are imaged (the tree root).
     pub src: &'a Path,
     /// Exclude patterns, already expanded with [`squashfs_excludes`].
@@ -123,7 +121,6 @@ pub fn parse_squashfs_progress(seg: &str) -> Option<(u64, u64)> {
 /// progress estimate, like any whole-tree archive). Excluded files are never
 /// imaged (mksquashfs prunes them from the tree).
 pub fn squashfs(cfg: &SquashfsConfig) -> Result<SentStream> {
-    let name = cfg.name.to_string();
 
     // Raw-size estimate for the progress bar.
     let raw_estimate: u64 = match Command::new("du").args(["-sb"]).arg(cfg.src).output() {
@@ -244,9 +241,7 @@ pub fn squashfs(cfg: &SquashfsConfig) -> Result<SentStream> {
         bail!("mksquashfs produced an empty image (source {}?)", cfg.src.display());
     }
     Ok(SentStream {
-        name,
         snapshot: cfg.src.to_path_buf(), // path actually read
-        out: cfg.out.to_path_buf(),
         raw_bytes: raw_estimate,
         size_bytes: size,
     })
@@ -316,7 +311,6 @@ mod tests {
 
         let out = base.join("out.squashfs");
         let _ = squashfs(&SquashfsConfig {
-            name: "keel-test",
             src: &src,
             excludes: &squashfs_excludes(&["**/a/blobs".to_string()]),
             out: &out,
@@ -379,7 +373,6 @@ mod tests {
         if crate::detect::which("mksquashfs").is_some() {
             let out = base.join("out.squashfs");
             let s = squashfs(&SquashfsConfig {
-                name: "keel-test",
                 src: &src,
                 excludes: &squashfs_excludes(&["excl".to_string()]),
                 out: &out,

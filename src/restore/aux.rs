@@ -301,7 +301,7 @@ mod tests {
     use crate::restore::model::{MFsIdentity, MFsMember, MMethod, MSource};
 
     fn fs_member(dev: &str) -> MFsMember {
-        MFsMember { device: dev.into(), serial: None }
+        MFsMember { device: dev.into() }
     }
 
     fn btrfs_fs(uuid: &str, members: Vec<MFsMember>, data: Option<&str>, meta: Option<&str>) -> MFsIdentity {

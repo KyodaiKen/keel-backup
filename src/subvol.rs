@@ -219,19 +219,6 @@ pub fn covered_by_source(abs: &str, other: &str) -> bool {
     abs == other || abs.starts_with(&format!("{other}/"))
 }
 
-/// #12 dedup: drop discovered subvolume paths that another source in the
-/// profile already backs up as its own tree source. Without this, a source
-/// like `/mnt` (standalone) plus `/` (nested prober) sends the same trees
-/// twice — bedroom-PC lost ~33 GB to exactly that. A source entry means the
-/// path has its own base stream; the nested plan must not repeat it.
-pub fn dedup_covered(discovered: &[String], covered_by: &[String]) -> Vec<String> {
-    discovered
-        .iter()
-        .filter(|abs| !covered_by.iter().any(|o| covered_by_source(abs, o)))
-        .cloned()
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -466,18 +453,5 @@ mod tests {
         // root covers everything below it; empty other covers nothing.
         assert!(covered_by_source("/mnt", "/"));
         assert!(!covered_by_source("/mnt", ""));
-    }
-
-    #[test]
-    fn dedup_covered_drops_subvols_of_standalone_sources() {
-        let disc = names(&["/", "/mnt", "/mnt/hdd", "/home"]);
-        let covered_by = names(&["/mnt"]);
-        assert_eq!(
-            dedup_covered(&disc, &covered_by),
-            names(&["/", "/home"])
-        );
-        // no covering sources → nothing dropped; empty discovery stays empty.
-        assert_eq!(dedup_covered(&disc, &[]), disc);
-        assert!(dedup_covered(&[], &["/mnt".into()]).is_empty());
     }
 }

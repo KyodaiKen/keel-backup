@@ -40,7 +40,7 @@ pub struct PartInfo {
 }
 
 #[derive(Debug, Serialize)]
-struct PartitionInfoDoc {
+pub struct PartitionInfoDoc {
     format: String,
     captured_utc: String,
     disk: String,

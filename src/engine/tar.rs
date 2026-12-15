@@ -11,8 +11,6 @@ use super::proc::stderr_text;
 use super::stream::SentStream;
 
 pub struct TarStreamConfig<'a> {
-    /// Display/manifest name for this source (e.g. `boot`).
-    pub name: &'a str,
     /// Directory whose *contents* are archived (the tree root).
     pub src: &'a Path,
     /// Exclude patterns, passed to tar verbatim. The portable `**/name`
@@ -37,7 +35,6 @@ pub struct TarStreamConfig<'a> {
 /// (the point of this engine); when the source is a btrfs subvolume the
 /// caller should point `src` at the CoW snapshot for consistency.
 pub fn tar_stream(cfg: &TarStreamConfig) -> Result<SentStream> {
-    let name = cfg.name.to_string();
 
     // Compressor: zstd reads stdin, writes the output file.
     let mut zargs: Vec<String> = Vec::new();
@@ -137,9 +134,7 @@ pub fn tar_stream(cfg: &TarStreamConfig) -> Result<SentStream> {
 
     let size = std::fs::metadata(cfg.out).map(|m| m.len()).unwrap_or(0);
     Ok(SentStream {
-        name,
         snapshot: cfg.src.to_path_buf(), // path actually read (snapshot or live tree)
-        out: cfg.out.to_path_buf(),
         raw_bytes: raw_total,
         size_bytes: size,
     })
@@ -195,7 +190,6 @@ mod tests {
             let _ = std::fs::remove_file(&out);
             let ex: Vec<String> = excludes.iter().map(|s| s.to_string()).collect();
             tar_stream(&TarStreamConfig {
-                name: "keel-test",
                 src: &src,
                 excludes: &ex,
                 out: &out,

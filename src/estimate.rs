@@ -71,6 +71,7 @@ impl Default for EstimateOpts<'_> {
 /// Apparent size (bytes) of the tree at `root`, staying on `root`'s
 /// filesystem. Convenience wrapper for [`estimate_tree_bytes_with`] with
 /// default options (apparent basis, no exclusions).
+#[cfg(test)]
 pub fn estimate_tree_bytes(root: &Path) -> u64 {
     estimate_tree_bytes_with(root, &EstimateOpts::default())
 }

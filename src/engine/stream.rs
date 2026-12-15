@@ -5,9 +5,7 @@ use std::path::PathBuf;
 /// Result of one sent subvolume.
 #[derive(Debug, Clone)]
 pub struct SentStream {
-    pub name: String,
     pub snapshot: PathBuf,
-    pub out: PathBuf,
     /// Raw bytes emitted by `btrfs send`.
     pub raw_bytes: u64,
     /// Compressed file size on disk.

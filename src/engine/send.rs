@@ -78,8 +78,6 @@ fn snapshot_dest(source: &Path, name: &str, ts: &str) -> PathBuf {
 }
 
 pub struct SendStreamConfig<'a> {
-    /// Display/manifest name for this source (e.g. `home`).
-    pub name: &'a str,
     /// Snapshot to send (created with [`snapshot`]).
     pub snapshot: &'a Path,
     pub out: &'a Path,
@@ -94,7 +92,6 @@ pub struct SendStreamConfig<'a> {
 /// the caller keeps the anchor snapshot alive for as long as it wants (e.g.
 /// while a borg archive of the same snapshot runs) and deletes it afterwards.
 pub fn send_stream(cfg: &SendStreamConfig) -> Result<SentStream> {
-    let name = cfg.name.to_string();
     let snap = cfg.snapshot.to_path_buf();
 
     // 2) Compressor: zstd reads stdin, writes the output file.
@@ -186,9 +183,7 @@ pub fn send_stream(cfg: &SendStreamConfig) -> Result<SentStream> {
 
     let size = std::fs::metadata(cfg.out).map(|m| m.len()).unwrap_or(0);
     Ok(SentStream {
-        name,
         snapshot: snap,
-        out: cfg.out.to_path_buf(),
         raw_bytes: raw_total,
         size_bytes: size,
     })
