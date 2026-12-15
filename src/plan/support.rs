@@ -113,23 +113,118 @@ pub(crate) fn describe_method(m: &Method, profile: &Profile) -> String {
     }
 }
 
-/// Decide a `kind: path` destination candidate. An existing directory is
-/// used as-is; a missing one is created (keel runs under `sudo`, and a path
-/// candidate points at a directory the user already chose — creating it is
-/// the friendly reading, not a surprise). `Ok(())` = usable; `Err(msg)` =
-/// caller falls through to the next candidate.
+/// Decide a `kind: path` destination candidate. Since #12 (Kyo field test
+/// 2026-12-15) a path candidate must be an EXISTING, REAL mount point: keel
+/// no longer creates it, and a plain directory is refused — the field failure
+/// had a bare dir on the root fs masquerading as a destination. `Ok(())` =
+/// usable; `Err(msg)` = caller falls through to the next candidate.
 fn path_candidate(path: &Path, ev: &EventArc) -> Result<(), String> {
-    if path.is_dir() {
-        emit(ev, &RunEvent::Destination(format!("using pre-mounted path {}", path.display())));
-        return Ok(());
+    if !path.is_dir() {
+        return Err(format!(
+            "path {} does not exist — keel no longer creates path candidates; mount the device at it first",
+            path.display()
+        ));
     }
-    match std::fs::create_dir_all(path) {
-        Ok(()) => {
-            emit(ev, &RunEvent::Destination(format!("created path {}", path.display())));
-            Ok(())
-        }
-        Err(e) => Err(format!("path {} not usable: {e}", path.display())),
+    if !is_mount_point(path) {
+        return Err(format!(
+            "path {} is not a mount point — refusing to write backups onto the filesystem below it",
+            path.display()
+        ));
     }
+    emit(ev, &RunEvent::Destination(format!("using mounted path {}", path.display())));
+    Ok(())
+}
+
+/// #12: is `p` a real mount point? `mountpoint(1)` (util-linux — a hard
+/// dependency next to mount/findmnt). Missing binary or lookup failure →
+/// false (refuse, never guess).
+fn is_mount_point(p: &Path) -> bool {
+    std::process::Command::new("mountpoint")
+        .arg("-q")
+        .arg(p)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+/// #12 root-filesystem guard verdict for a destination used as-is.
+enum RootFsVerdict {
+    Ok,
+    SameAsRoot,
+    Unknown,
+}
+
+fn root_fs_verdict(mp: &Path) -> RootFsVerdict {
+    let mp_dev = crate::detect::device_of(&mp.to_string_lossy());
+    let root_dev = crate::detect::device_of("/");
+    match (mp_dev, root_dev) {
+        (Some(a), Some(b)) if a == b => RootFsVerdict::SameAsRoot,
+        (Some(_), Some(_)) => RootFsVerdict::Ok,
+        _ => RootFsVerdict::Unknown,
+    }
+}
+
+/// #12: refuse a destination that lives on the root filesystem — the
+/// bedroom-pc field failure (~50 GB under /mnt/backup/backups on the root
+/// disk, SSD unmounted). Unknown (findmnt unavailable/unresolvable) → warn
+/// and proceed (Kyo 2026-12-15: fail-open on lookup failure). Note: btrfs
+/// subvolumes share a device number, so a "backup" to a subvolume of the
+/// root disk is caught too — same physical disk.
+fn ensure_not_root_fs(mp: &Path, ev: &EventArc) -> Result<()> {
+    match root_fs_verdict(mp) {
+        RootFsVerdict::SameAsRoot => bail!(
+            "destination {} is on the ROOT filesystem — keel will not write \
+             backups onto the disk it is protecting. Mount the backup device \
+             at {} first, or add `candidates:` (UUID/LABEL/device) so keel \
+             can mount it.",
+            mp.display(),
+            mp.display()
+        ),
+        RootFsVerdict::Unknown => emit(
+            ev,
+            &RunEvent::Destination(format!(
+                "warning: cannot verify which filesystem {} lives on (findmnt unavailable?) — proceeding",
+                mp.display()
+            )),
+        ),
+        RootFsVerdict::Ok => {}
+    }
+    Ok(())
+}
+
+/// Where (if anywhere) is this mount spec (device path, UUID=…, LABEL=…)
+/// currently mounted? `None` = could not check (findfs/findmnt missing or
+/// failed — caller warns and proceeds); `Some(list)` = all mount targets of
+/// the device (empty list = not mounted).
+fn mounted_targets(spec: &str) -> Option<Vec<String>> {
+    // Resolve UUID=/LABEL=/device to a canonical device node first —
+    // `findmnt --source` matches the device, not the spec string.
+    let dev = std::process::Command::new("findfs").arg(spec).output().ok()?;
+    if !dev.status.success() {
+        return None;
+    }
+    let dev = String::from_utf8_lossy(&dev.stdout).trim().to_string();
+    if dev.is_empty() {
+        return None;
+    }
+    let out = std::process::Command::new("findmnt")
+        .args(["-n", "-o", "TARGET", "--source", &dev])
+        .output()
+        .ok()?;
+    // findmnt may exit nonzero when nothing matches; stdout is the source
+    // of truth either way (empty stdout = not mounted).
+    Some(parse_findmnt_targets(&String::from_utf8_lossy(&out.stdout)))
+}
+
+/// Pure parser for `findmnt -n -o TARGET` output.
+fn parse_findmnt_targets(stdout: &str) -> Vec<String> {
+    stdout
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect()
 }
 
 /// Nested send targets for a btrfs Tree source: discovery + same-filesystem
@@ -178,10 +273,23 @@ pub(crate) fn nested_send_targets(
 }
 
 /// Mount the first candidate that works. Returns `Some(())` when keel
-/// mounted something (and must unmount it later), `None` when we used an
-/// already-mounted `path` candidate (or no candidates at all).
+/// mounted something (and must unmount it later), `None` when the
+/// destination is used as-is (already-mounted device, usable path
+/// candidate, or no candidates at all).
+///
+/// #12 guards (Kyo field test 2026-12-15): the write target is ALWAYS
+/// `mount_point` (day_dir is built from it), so every as-is path verifies
+/// it is not on the root filesystem; a candidate device already mounted at
+/// a DIFFERENT target is refused (the configured mount point must be free);
+/// and after a successful mount, `mountpoint -q` must agree.
 pub(crate) fn mount_destination(dest: &Destination, ev: &EventArc) -> Result<Option<()>> {
     let mp = dest.mount_point.clone();
+    if dest.candidates.is_empty() {
+        // No candidates: the mount point is used as-is — it must carry a
+        // real filesystem of its own (guard BEFORE creating anything, so a
+        // refusal leaves no litter behind).
+        ensure_not_root_fs(&mp, ev)?;
+    }
     // `mkdir -p` semantics first: mount(8) refuses a target directory that
     // does not exist, so a fresh system with an absent mount point used to
     // die with "could not mount any destination candidate" and no hint
@@ -200,7 +308,13 @@ pub(crate) fn mount_destination(dest: &Destination, ev: &EventArc) -> Result<Opt
             DestinationCandidate::Path { path } => {
                 match path_candidate(path, ev) {
                     // Usable: nothing was mounted, nothing to unmount later.
-                    Ok(()) => return Ok(None),
+                    // The WRITE TARGET (mount_point) still must not live on
+                    // the root filesystem — the path candidate and the
+                    // mount point are not required to be the same dir.
+                    Ok(()) => {
+                        ensure_not_root_fs(&mp, ev)?;
+                        return Ok(None);
+                    }
                     // Not usable: fall through to the next candidate.
                     Err(msg) => {
                         last_err = msg;
@@ -215,8 +329,48 @@ pub(crate) fn mount_destination(dest: &Destination, ev: &EventArc) -> Result<Opt
             }
         };
         let Some((spec, desc)) = spec_desc else { continue };
+        // #12: refuse a candidate whose device is already mounted at a
+        // different target — configuration conflict, Kyo's call: refuse and
+        // ask to unmount (never silently write through a second mount).
+        match mounted_targets(&spec) {
+            None => emit(
+                ev,
+                &RunEvent::Destination(format!(
+                    "warning: cannot verify where {desc} is mounted (findfs/findmnt unavailable?) — proceeding"
+                )),
+            ),
+            Some(targets) => {
+                let mp_key = mp.to_string_lossy().trim_end_matches('/').to_string();
+                if targets.iter().any(|t| t.trim_end_matches('/') == mp_key) {
+                    // Already mounted at the configured point: use it as-is
+                    // (keel did not mount it → nothing to unmount later).
+                    emit(
+                        ev,
+                        &RunEvent::Destination(format!("{desc} already mounted at {}", mp.display())),
+                    );
+                    return Ok(None);
+                }
+                if let Some(t) = targets.first() {
+                    bail!(
+                        "destination candidate {desc} is already mounted at {t} — \
+                         keel needs {} free for the configured mount point; unmount {t} first",
+                        mp.display()
+                    );
+                }
+            }
+        }
         match std::process::Command::new("mount").arg(&spec).arg(&mp).output() {
             Ok(o) if o.status.success() => {
+                // #12 safety net: mount(8) said yes — verify it really is a
+                // mount point before trusting it with the backup.
+                if !is_mount_point(&mp) {
+                    bail!(
+                        "mount of {desc} at {} reported success but {} is not a mount point — \
+                         refusing to write there",
+                        mp.display(),
+                        mp.display()
+                    );
+                }
                 emit(ev, &RunEvent::Destination(format!("mounted {desc} → {}", mp.display())));
                 return Ok(Some(()));
             }
@@ -465,25 +619,31 @@ mod tests {
     }
 
     #[test]
-    fn path_candidate_creates_missing_destination() {
-        // Regression (smoke 2026-12-10): a `kind: path` destination that did
-        // not exist yet was a hard failure ("path … not found"); keel now
-        // creates it — the user already chose the directory, and keel runs
-        // under sudo anyway.
+    fn path_candidate_requires_existing_mount_point() {
+        // #12 (Kyo 2026-12-15): tightened — a `kind: path` candidate must be
+        // an existing REAL mount point. keel no longer creates it (the field
+        // failure: a bare dir on the root fs masqueraded as a destination).
         let ev: EventArc = Arc::new(Mutex::new(|_: &RunEvent| {}));
         let base = std::env::temp_dir().join(format!("keel-pathcand-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
-        // missing → created
+        // missing → refused, and NOT created
         let missing = base.join("keel-test");
-        assert!(path_candidate(&missing, &ev).is_ok());
-        assert!(missing.is_dir());
-        // nested-missing → created with parents
-        let nested = base.join("a/b/c");
-        assert!(path_candidate(&nested, &ev).is_ok());
-        assert!(nested.is_dir());
-        // existing → still ok (idempotent)
-        assert!(path_candidate(&missing, &ev).is_ok());
+        assert!(path_candidate(&missing, &ev).is_err());
+        assert!(!missing.exists(), "keel must not create path candidates");
+        // existing plain dir (not a mount point in the test env) → refused
+        std::fs::create_dir_all(&missing).unwrap();
+        let e = path_candidate(&missing, &ev).unwrap_err();
+        assert!(e.contains("not a mount point") || e.contains("does not exist"), "{e}");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parse_findmnt_targets_trims_and_filters() {
+        assert_eq!(
+            parse_findmnt_targets("/mnt/ssd\n/other/\n\n"),
+            vec!["/mnt/ssd".to_string(), "/other/".to_string()]
+        );
+        assert!(parse_findmnt_targets("").is_empty());
     }
 
     #[test]
