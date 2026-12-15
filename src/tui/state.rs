@@ -13,7 +13,10 @@ use crate::tui::fields::FieldId;
 use crate::tui::restoretab::{RestoreConfirm, RestoreDay, RestorePrompt};
 use crate::tui::srcfields::SrcFieldId;
 
-pub(crate) const TABS: [&str; 5] = [" capabilities ", " plan ", " profile ", " log ", " restore "];
+// #05 (Kyo, 2026-12-15): the read-only profile-YAML tab is gone — the
+// field editor (`e`) and the plan tab cover editing; "log" is now
+// "backup". 5 tabs → 4.
+pub(crate) const TABS: [&str; 4] = [" capabilities ", " plan ", " backup ", " restore "];
 
 /// Open destination device picker (#5b): the candidate block devices
 /// plus the current selection/scroll.
@@ -146,11 +149,9 @@ pub(crate) struct State {
     pub(crate) cap_scroll: usize,
     // profile + plan
     pub(crate) profile: Option<(PathBuf, profile::Profile)>,
-    pub(crate) profile_yaml: String,
     pub(crate) profile_err: Option<String>,
     pub(crate) plan: Option<Plan>,
     pub(crate) plan_err: Option<String>,
-    pub(crate) profile_scroll: usize,
     // Source-selection cursor on the plan tab (#14; checkbox rework Kyo
     // 2026-12-14): flat ROW index — source rows + method rows, see
     // tui::plantab::plan_rows.
@@ -259,11 +260,9 @@ impl State {
             cap_show_hidden: false,
             cap_scroll: 0,
             profile: None,
-            profile_yaml: String::new(),
             profile_err: None,
             plan: None,
             plan_err: None,
-            profile_scroll: 0,
             plan_sel: 0,
             events: Vec::new(),
             bars: BTreeMap::new(),
@@ -318,7 +317,6 @@ impl State {
         self.plan = None;
         self.profile_err = None;
         self.plan_err = None;
-        self.profile_yaml = String::new();
         self.seeded = None;
         self.needs_name = false;
         // The editor's fields/values belong to the profile being replaced —
@@ -328,8 +326,6 @@ impl State {
         let ref_owned = self.active_ref.clone();
         match profile::load(ref_owned.as_deref()) {
             Ok((pp, prof)) => {
-                self.profile_yaml =
-                    serde_yaml::to_string(&prof).unwrap_or_else(|_| "<profile>".into());
                 match plan::build_plan(&pp, &prof) {
                     Ok(p) => self.plan = Some(p),
                     Err(e) => self.plan_err = Some(format!("{e:#}")),
@@ -350,7 +346,7 @@ impl State {
                     .map(|c| c.to_string())
                     .unwrap_or_else(|| "unknown error".into());
                 self.msg =
-                    format!("profile failed to load: {reason} — full error on the profile tab (3)");
+                    format!("profile failed to load: {reason} — full error on the plan tab (2)");
             }
         }
         self.caps = detect::registry();

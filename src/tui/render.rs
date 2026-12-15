@@ -30,8 +30,8 @@ pub(crate) fn render(f: &mut Frame, st: &mut State) {
             .bg(Color::Reset),
     );
     // Status messages (picker stamp, save results, errors) get their own
-    // line on EVERY tab — they used to render only inside the log panel,
-    // so stamping the destination from the plan/profile tab showed nothing
+    // line on EVERY tab — they used to render only inside the backup panel,
+    // so stamping the destination from the plan tab showed nothing
     // (Kyo, 2026-12-13: "I thought it would show the mount point").
     let msg_h = u16::from(!st.msg.is_empty());
     // Two-tier progress bars (keel #9): one line per streaming source plus
@@ -57,12 +57,14 @@ pub(crate) fn render(f: &mut Frame, st: &mut State) {
 
     f.render_widget(tabs, chunks[0]);
 
+    // #05 (Kyo): the profile tab is gone — 4 tabs now (capabilities,
+    // plan, backup, restore); profile editing lives in the `e` field editor
+    // and the plan tab shows the profile's effects.
     match st.tab {
         0 => render_caps(f, st, chunks[1]),
         1 => crate::tui::plantab::render_plan(f, st, chunks[1]),
-        2 => render_profile(f, st, chunks[1]),
-        3 => render_log(f, st, chunks[1]),
-        4 => crate::tui::restoretab::render_restore(f, st, chunks[1]),
+        2 => render_log(f, st, chunks[1]),
+        3 => crate::tui::restoretab::render_restore(f, st, chunks[1]),
         _ => {}
     }
 
@@ -127,7 +129,7 @@ pub(crate) fn render(f: &mut Frame, st: &mut State) {
     };
     let dirty = if st.profile_dirty { " · UNSAVED " } else { "" };
     let status = format!(
-        " keel {}  ·  profile: {profile_s}{run_s}{dirty}  ·  keys: 1-5 tabs · o seed · n new · d destination · p profiles · e settings · s save · i info · r reload · q quit ",
+        " keel {}  ·  profile: {profile_s}{run_s}{dirty}  ·  keys: 1-4 tabs · o seed · n new · d destination · p profiles · e settings · s save · i info · r reload · q quit ",
         env!("CARGO_PKG_VERSION")
     );
     let status_line = Paragraph::new(Line::from(vec![Span::styled(
@@ -337,74 +339,6 @@ pub(crate) fn wrap(text: &str, width: usize) -> Vec<String> {
     out
 }
 
-pub(crate) fn render_profile(f: &mut Frame, st: &State, area: ratatui::layout::Rect) {
-    // A seeded-but-unsaved onboarding profile (#14) must not look like a
-    // saved one — the title says so until `s` commits it.
-    let title = if st.seeded.is_some() {
-        "profile (yaml) — SEEDED, NOT SAVED — s writes it"
-    } else {
-        "profile (yaml)"
-    };
-    if st.profile.is_none() {
-        // Onboarding panel (#14): fresh machine, no profile — say exactly
-        // what to do, in order. (run_app auto-seeds when it can; this is
-        // the visible fallback when that failed or was skipped.)
-        let mut lines = Vec::new();
-        if let Some(err) = &st.profile_err {
-            lines.push(Line::styled(format!("   {err}"), Style::default().fg(Color::Yellow)));
-            lines.push(Line::from(Span::raw("")));
-        }
-        lines.push(Line::styled(
-            "   No profile loaded — this is where keel starts on a fresh machine.",
-            Style::default().add_modifier(Modifier::BOLD),
-        ));
-        lines.push(Line::from(Span::raw("")));
-        lines.push(Line::styled(
-            "   [o]  seed a starting profile from this host's detection",
-            Style::default().fg(Color::Green),
-        ));
-        lines.push(Line::styled(
-            "        (root fs + subvolumes, /boot, ESP, GPT — what `keel suggest` prints)",
-            Style::default().fg(Color::DarkGray),
-        ));
-        lines.push(Line::styled(
-            "   [1]  review what this system can back up (capabilities/doctor)",
-            Style::default().fg(Color::Green),
-        ));
-        lines.push(Line::styled(
-            "   [2]  seed, then [d] pick the destination device",
-            Style::default().fg(Color::Green),
-        ));
-        lines.push(Line::styled(
-            "   [s]  saves — nothing is ever written without you pressing s",
-            Style::default().fg(Color::DarkGray),
-        ));
-        f.render_widget(
-            Paragraph::new(lines)
-                .block(Block::default().borders(ratatui::widgets::Borders::ALL).title(title)),
-            area,
-        );
-        return;
-    }
-    let text = if st.profile_yaml.is_empty() {
-        String::new()
-    } else {
-        st.profile_yaml.clone()
-    };
-    let lines: Vec<Line> = text.lines().map(|l| Line::from(l.to_string())).collect();
-    let inner_h = (area.height as usize).saturating_sub(4);
-    let offset = st
-        .profile_scroll
-        .min(lines.len().saturating_sub(1))
-        .min(inner_h.saturating_sub(1));
-    f.render_widget(
-        Paragraph::new(lines)
-            .block(Block::default().borders(ratatui::widgets::Borders::ALL).title(title))
-            .scroll((offset as u16, 0)),
-        area,
-    );
-}
-
 pub(crate) fn render_log(f: &mut Frame, st: &mut State, area: ratatui::layout::Rect) {
     let mut lines: Vec<Line> = Vec::new();
     if st.events.is_empty() && !st.running {
@@ -461,7 +395,7 @@ pub(crate) fn render_log(f: &mut Frame, st: &mut State, area: ratatui::layout::R
     st.log_bottom = bottom;
     f.render_widget(
         Paragraph::new(lines)
-            .block(Block::default().borders(ratatui::widgets::Borders::ALL).title("log — live run output"))
+            .block(Block::default().borders(ratatui::widgets::Borders::ALL).title("backup — live run output"))
             .scroll((offset as u16, 0)),
         area,
     );

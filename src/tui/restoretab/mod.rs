@@ -15,7 +15,7 @@
 //! root, and `[y]`/`[s]`/`[n]`. Starting writes the per-source selection
 //! file and spawns `keel restore --day … --native --yes --selection …` as
 //! a child (sudo-elevated when root is on the table) — its output streams
-//! into the log tab (see `events.rs`). An interrupt (Ctrl+C twice) SIGINTs
+//! into the backup tab (see `events.rs`). An interrupt (Ctrl+C twice) SIGINTs
 //! the child's whole process group; the outcome is "interrupted — partial"
 //! (no rollback — Kyo's exit-code principle).
 //!

@@ -703,11 +703,12 @@ pub(crate) fn run_loop(
             continue;
         }
 
-        // P8 8e: restore-tab keys (tab 5). Consumed keys stop here; the
-        // rest (1-5, q, s, Ctrl+C …) fall through to the global match.
-        if st.tab == 4 {
+        // P8 8e: restore-tab keys (tab 4 after #05 removed the profile
+        // tab). Consumed keys stop here; the rest (1-4, q, s, Ctrl+C …)
+        // fall through to the global match.
+        if st.tab == 3 {
             // P8 8e.2: while a restore child runs the tab is a spectator —
-            // its output streams to the log tab; the interrupt is
+            // its output streams to the backup tab; the interrupt is
             // Ctrl+C/q twice (the global arms handle that).
             if st.restore_running {
                 st.msg = "restore running — Ctrl+C (or q) twice to interrupt".into();
@@ -860,11 +861,10 @@ pub(crate) fn run_loop(
             KeyCode::Char('2') => st.tab = 1,
             KeyCode::Char('3') => st.tab = 2,
             KeyCode::Char('4') => st.tab = 3,
-            KeyCode::Char('5') => st.tab = 4,
-            KeyCode::Left => st.tab = (st.tab + 4) % 5,
-            KeyCode::Right => st.tab = (st.tab + 1) % 5,
-            KeyCode::Tab => st.tab = (st.tab + 1) % 5,
-            KeyCode::BackTab => st.tab = (st.tab + 4) % 5,
+            KeyCode::Left => st.tab = (st.tab + 3) % 4,
+            KeyCode::Right => st.tab = (st.tab + 1) % 4,
+            KeyCode::Tab => st.tab = (st.tab + 1) % 4,
+            KeyCode::BackTab => st.tab = (st.tab + 3) % 4,
 
             KeyCode::Char('i') | KeyCode::Char('I') => {
                 st.cap_show_hidden = !st.cap_show_hidden;
@@ -939,8 +939,6 @@ pub(crate) fn run_loop(
                 } else if st.tab == 1 {
                     plan_up(&mut st);
                 } else if st.tab == 2 {
-                    st.profile_scroll = st.profile_scroll.saturating_sub(1);
-                } else if st.tab == 3 {
                     if st.log_scroll == usize::MAX {
                         // was following the bottom → step one line up from
                         // the last full page (log_bottom = what the last
@@ -964,13 +962,11 @@ pub(crate) fn run_loop(
                 } else if st.tab == 1 {
                     plan_down(&mut st);
                 } else if st.tab == 2 {
-                    st.profile_scroll += 1;
-                } else if st.tab == 3 {
                     st.log_scroll = usize::MAX; // follow to bottom
                 }
             }
             KeyCode::Enter => {
-                if st.tab == 3 && !st.running {
+                if st.tab == 2 && !st.running {
                     st.confirm_start = true;
                 }
             }

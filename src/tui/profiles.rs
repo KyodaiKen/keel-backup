@@ -68,7 +68,6 @@ pub(crate) fn picker_stamp(st: &mut State) {
             st.plan_err = Some(format!("{e:#}"));
         }
     }
-    st.profile_yaml = serde_yaml::to_string(prof).unwrap_or_else(|_| "<profile>".into());
     st.picker = None;
     // NOT saved here — the stamp only touches the in-memory profile and sets
     // profile_dirty. The user commits with `s` (save_profile); the quit guard
@@ -104,7 +103,6 @@ pub(crate) fn load_suggested_into(st: &mut State, pp: PathBuf) -> Result<(), Str
         Ok(p) => st.plan = Some(p),
         Err(e) => st.plan_err = Some(format!("{e:#}")),
     }
-    st.profile_yaml = sug.yaml.clone();
     st.profile = Some((pp.clone(), prof));
     st.profile_err = None;
     st.seeded = Some(sug.yaml);

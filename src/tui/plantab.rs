@@ -348,9 +348,53 @@ pub(crate) fn toggle_method_at(st: &mut State, idx: usize, name: &str) {
 /// rows get the editor-style blue background — visible on disabled entries
 /// too (Kyo, 2026-12-14).
 pub(crate) fn render_plan(f: &mut Frame, st: &State, area: ratatui::layout::Rect) {
-    let title = "backup plan";
+    // A seeded-but-unsaved onboarding profile (#14) must not look like a
+    // saved one — the title says so until `s` commits it.
+    let title = if st.seeded.is_some() {
+        "backup plan — SEEDED, NOT SAVED — s writes it"
+    } else {
+        "backup plan"
+    };
     match &st.plan {
         None => {
+            // Fresh machine, no profile at all: the old profile tab's
+            // onboarding panel (#14) — #05 removed that tab, so this is
+            // where the first-run guidance lives now. (run_app auto-seeds
+            // when it can; this is the visible fallback.)
+            if st.profile.is_none() && st.plan_err.is_none() && st.profile_err.is_none() {
+                let mut lines = Vec::new();
+                lines.push(Line::styled(
+                    "   No profile loaded — this is where keel starts on a fresh machine.",
+                    Style::default().add_modifier(Modifier::BOLD),
+                ));
+                lines.push(Line::from(Span::raw("")));
+                lines.push(Line::styled(
+                    "   [o]  seed a starting profile from this host's detection",
+                    Style::default().fg(Color::Green),
+                ));
+                lines.push(Line::styled(
+                    "        (root fs + subvolumes, /boot, ESP, GPT — what `keel suggest` prints)",
+                    Style::default().fg(Color::DarkGray),
+                ));
+                lines.push(Line::styled(
+                    "   [1]  review what this system can back up (capabilities/doctor)",
+                    Style::default().fg(Color::Green),
+                ));
+                lines.push(Line::styled(
+                    "   [2]  seed, then [d] pick the destination device",
+                    Style::default().fg(Color::Green),
+                ));
+                lines.push(Line::styled(
+                    "   [s]  saves — nothing is ever written without you pressing s",
+                    Style::default().fg(Color::DarkGray),
+                ));
+                f.render_widget(
+                    Paragraph::new(lines)
+                        .block(Block::default().borders(ratatui::widgets::Borders::ALL).title(title)),
+                    area,
+                );
+                return;
+            }
             // A failed profile load lands here too — show ITS reason, not a
             // bare "no plan" (Kyo, 2026-12-14: a corrupted profile gave no
             // clue where the user actually was).

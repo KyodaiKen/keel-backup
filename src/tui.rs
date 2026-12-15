@@ -1,8 +1,10 @@
-//! keel TUI — capabilities, plan, profile, live log, restore.
+//! keel TUI — capabilities, plan, backup (live run output), restore.
+//! (#05, Kyo 2026-12-15: the read-only profile-YAML tab was removed —
+//! profile editing lives in the `e` field editor; "log" renamed "backup".)
 //!
 //! Keys:
-//!   1-5 / ← →   tabs          i            toggle hidden capabilities
-//!   ↑ ↓         select/scroll Enter        start run (log tab — elevates
+//!   1-4 / ← →   tabs          i            toggle hidden capabilities
+//!   ↑ ↓         select/scroll Enter        start run (backup tab — elevates
 //!                                           via sudo when unprivileged, #11)
 //!                                           / pick device
 //!   d           destination device picker (stamps a candidate into the
@@ -10,7 +12,7 @@
 //!   y / n       confirm / cancel  r        reload profile
 //!   q or Esc    quit (press twice while a run is going)
 //!
-//! The restore tab (5, P8 8e) has its own key set — d day-dir prompt,
+//! The restore tab (4, P8 8e) has its own key set — d day-dir prompt,
 //! space include, m method, t target — see tui::restoretab.
 
 mod state;

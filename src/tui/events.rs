@@ -93,7 +93,7 @@ pub(crate) fn apply_event(st: &mut State, e: &RunEvent) {
 pub(crate) fn spawn_run(shared: Arc<Mutex<State>>) -> Result<()> {
     let (_pp, prof) = {
         let st = shared.lock().expect("state lock");
-        st.profile.clone().ok_or_else(|| anyhow!("no profile loaded — see the profile tab"))?
+        st.profile.clone().ok_or_else(|| anyhow!("no profile loaded — see the plan tab"))?
     };
     let p = {
         let st = shared.lock().expect("state lock");
@@ -162,7 +162,7 @@ pub(crate) fn finish_run(st: &mut State, result: &anyhow::Result<()>) {
 }
 
 /// #11: red failure note into the log (elevation problems). The TUI redraws
-/// after run_app re-enters the loop, so the note is visible on the log tab.
+/// after run_app re-enters the loop, so the note is visible on the backup tab.
 pub(crate) fn fail_log(shared: &Arc<Mutex<State>>, text: &str) {
     if let Ok(mut st) = shared.lock() {
         st.events.push(Line::styled(
@@ -317,7 +317,7 @@ pub(crate) fn spawn_elevated_run(shared: Arc<Mutex<State>>) -> Result<()> {
 /// Start a native restore as a CHILD process. Why a child and not an
 /// in-process thread: the runners print (plan render, ✔/✘/⊘ status lines)
 /// and drive indicatif — both would garble the alt screen. The child owns
-/// the terminal-free work; its plain-text output streams into the log tab
+/// the terminal-free work; its plain-text output streams into the backup tab
 /// here, one styled line per output line.
 ///
 /// `sel_file`: the one-shot JSON selection handoff (the TUI wrote it; the
@@ -411,8 +411,8 @@ pub(crate) fn start_restore(
         st.restore_running = true;
         st.restore_pid = Some(pid);
         st.restore_interrupt = false;
-        // The child's output lands in the log tab — take the user there.
-        st.tab = 3;
+        // The child's output lands in the backup tab — take the user there.
+        st.tab = 2;
         st.msg = if elevated {
             "elevated restore started — streaming…".into()
         } else {
@@ -443,7 +443,7 @@ pub(crate) fn start_restore(
     });
 }
 
-/// One pipe of the restore child → the log tab. Empty lines are dropped;
+/// One pipe of the restore child → the backup tab. Empty lines are dropped;
 /// everything else becomes a styled line (see [`style_restore_line`]).
 fn pump_child_output(shared: Arc<Mutex<State>>, pipe: impl Read) {
     for line in BufReader::new(pipe).lines() {
