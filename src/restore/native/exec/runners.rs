@@ -4,6 +4,7 @@
 //! overview.
 
 use std::io::{Read, Write};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -121,6 +122,194 @@ pub(super) fn run_tar(step: &Step, root: bool, mp: &MultiProgress) -> Result<()>
     Ok(())
 }
 
+/// `zstd -dc <art> | btrfs receive <target>`, then the received-subvol
+/// rename: btrfs-progs has NO `subvolume rename`, so the received copy is
+/// moved to its captured name via an instant CoW snapshot + delete — the
+/// Rust twin of the shell `keel_recv_rename` idiom (helpers.rs). The new
+/// subvolume is identified by diffing `btrfs subvolume list` before/after,
+/// robust even when the target top level already holds other subvolumes.
+/// Multi-level target names (mnt/data) get their parent dirs created.
+/// A received copy whose delete fails is kept as leftover with a WARN —
+/// never abort the restore over it.
+pub(super) fn run_btrfs(step: &Step, mp: &MultiProgress) -> Result<()> {
+    let art = step.payload.as_deref().context("no payload for btrfs-send step")?;
+    let finite = step.raw_total.filter(|t| *t > 0);
+    let bar = mp.add(ProgressBar::new(finite.unwrap_or(u64::MAX)));
+    bar.set_style(
+        ProgressStyle::with_template(match finite {
+            Some(_) => "{spinner} {msg}  |  {bytes} / {total}  ETA {eta}  →  {prefix}",
+            None => "{spinner} {msg}  |  {bytes} received  →  {prefix}",
+        })
+        .unwrap()
+        .tick_chars(TICKS),
+    );
+    bar.set_message(format!("receiving {} (btrfs)", step.name));
+    bar.set_prefix(step.target.display().to_string());
+
+    // Before-list: tolerate failure (target not a btrfs mount yet, no
+    // permission) — an empty baseline just means "nothing to diff against";
+    // the receive itself reports any real problem.
+    let before = subvol_list(&step.target);
+
+    let mut zstd = Command::new("zstd")
+        .arg("-dc")
+        .arg(art)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("failed to spawn zstd")?;
+    let mut recv = Command::new("btrfs")
+        .args(["receive"])
+        .arg(&step.target)
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("failed to spawn btrfs receive")?;
+
+    let mut z_out = zstd.stdout.take().expect("stdout piped");
+    let mut r_in = recv.stdin.take().expect("stdin piped");
+    let raw = Arc::new(AtomicU64::new(0));
+
+    // Pump thread: decompressed stream → btrfs receive, counting as it flows.
+    let raw_pump = raw.clone();
+    let pump = std::thread::spawn(move || {
+        let mut buf = [0u8; 1 << 16];
+        loop {
+            match z_out.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if r_in.write_all(&buf[..n]).is_err() {
+                        break; // btrfs receive died
+                    }
+                    raw_pump.fetch_add(n as u64, Ordering::Relaxed);
+                }
+                Err(_) => break,
+            }
+        }
+        // r_in dropped here → btrfs receive sees EOF.
+    });
+
+    loop {
+        if zstd.try_wait().ok().flatten().is_some() {
+            break;
+        }
+        bar.set_position(raw.load(Ordering::Relaxed));
+        std::thread::sleep(Duration::from_millis(120));
+    }
+
+    let r_err_h = recv.stderr.take();
+    let r_status = recv.wait().context("waiting for btrfs receive")?;
+    let r_err = r_err_h.map(|mut h| stderr_text(&mut h)).unwrap_or_default();
+    let pump_res = pump.join();
+    let z_err_h = zstd.stderr.take();
+    let z_status = zstd.wait().context("waiting for zstd")?;
+    let z_err = z_err_h.map(|mut h| stderr_text(&mut h)).unwrap_or_default();
+
+    bar.set_position(raw.load(Ordering::Relaxed));
+    bar.finish_and_clear();
+
+    if pump_res.is_err() {
+        bail!("pipe pump thread panicked while receiving {}", art.display());
+    }
+    if !r_status.success() {
+        bail!(
+            "`btrfs receive {}` failed ({}): {}",
+            step.target.display(),
+            r_status.code().map(|c| c.to_string()).unwrap_or_default(),
+            r_err.trim()
+        );
+    }
+    if !z_status.success() {
+        bail!("zstd decompression failed: {}", z_err.trim());
+    }
+
+    // Rename: the receive created the subvolume under its captured name
+    // (e.g. `.keel-home-2026-12-14T…`); move it to the manifest's subvol.
+    let Some(sv) = step.subvol.as_deref().filter(|s| !s.is_empty()) else {
+        eprintln!(
+            "  WARN: {} has no subvol name in the manifest — the received subvolume keeps its captured name; place it manually",
+            step.name
+        );
+        return Ok(());
+    };
+    let after = subvol_list(&step.target);
+    let Some(new) = pick_received_subvol(&before, &after) else {
+        eprintln!(
+            "  WARN: could not identify the received subvolume for '{}' — place it manually (btrfs subvolume list {})",
+            sv, step.target.display()
+        );
+        return Ok(());
+    };
+    // Multi-level target names (mnt/data) need their parent to exist.
+    let dest = step.target.join(sv);
+    if let Some(parent) = dest.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let snap = Command::new("btrfs")
+        .args(["subvolume", "snapshot"])
+        .arg(step.target.join(&new))
+        .arg(&dest)
+        .stderr(Stdio::piped())
+        .output()
+        .context("failed to spawn `btrfs subvolume snapshot`")?;
+    if !snap.status.success() {
+        bail!(
+            "rename of received subvolume '{new}' → '{sv}' failed: {}",
+            String::from_utf8_lossy(&snap.stderr).trim()
+        );
+    }
+    // A leftover received copy is harmless; never abort the restore over it.
+    let del = Command::new("btrfs")
+        .args(["subvolume", "delete"])
+        .arg(step.target.join(&new))
+        .stderr(Stdio::piped())
+        .output()
+        .context("failed to spawn `btrfs subvolume delete`")?;
+    if !del.status.success() {
+        eprintln!(
+            "  WARN: received subvolume '{new}' kept as leftover (delete failed: {})",
+            String::from_utf8_lossy(&del.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
+/// `btrfs subvolume list <path>` → the subvolume paths (last field of each
+/// line). Failure (not a btrfs mount, no permission) yields an empty list —
+/// the caller treats that as an empty baseline/successor, same as the
+/// shell idiom's `2>/dev/null`.
+fn subvol_list(target: &Path) -> Vec<String> {
+    Command::new("btrfs")
+        .args(["subvolume", "list"])
+        .arg(target)
+        .output()
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .filter_map(|l| l.split_whitespace().last())
+                .filter(|p| !p.is_empty())
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The subvolume a receive just created: in `after` but not `before`,
+/// top-level only (no `/` in the name), first one wins. Pure — the shell
+/// twin is `comm -13 <(before|sort) <(after|sort) | awk -F/ 'NF==1' | head -n1`.
+fn pick_received_subvol(before: &[String], after: &[String]) -> Option<String> {
+    let mut b: Vec<&str> = before.iter().map(String::as_str).collect();
+    let mut a: Vec<&str> = after.iter().map(String::as_str).collect();
+    b.sort_unstable();
+    a.sort_unstable();
+    a.iter()
+        .copied()
+        .filter(|p| !b.contains(p))
+        .filter(|p| !p.contains('/'))
+        .next()
+        .map(String::from)
+}
+
 /// `unsquashfs -d <target> <art>` — spinner, no byte signal (the tool
 /// writes files directly; its own progress goes to stdout, discarded).
 /// Non-root gets `-no-xattrs`: security.* labels need CAP_FSETID, and
@@ -211,4 +400,44 @@ pub(super) fn current_uid() -> Option<u32> {
         .ok()
         .filter(|o| o.status.success())
         .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse().ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pick_received_subvol;
+
+    fn v(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn picks_the_new_top_level_subvolume() {
+        // shell twin: comm -13 sorted before/after, top-level only, first wins
+        let before = v(&["home", "root", "snap1"]);
+        let after = v(&[".keel-home-2026-12-14T22-00", "home", "root", "snap1"]);
+        assert_eq!(pick_received_subvol(&before, &after).as_deref(), Some(".keel-home-2026-12-14T22-00"));
+    }
+
+    #[test]
+    fn ignores_nested_and_preexisting_names() {
+        let before = v(&["home", "root"]);
+        // nested new subvol (contains '/') → not a top-level receive result
+        let after = v(&["home", "root", "mnt/data"]);
+        assert_eq!(pick_received_subvol(&before, &after), None);
+        // pre-existing names are not "new"
+        let after2 = v(&["home", "root", "snap1"]);
+        assert_eq!(pick_received_subvol(&before, &after2).as_deref(), Some("snap1"));
+    }
+
+    #[test]
+    fn empty_baselines_and_no_change() {
+        // first receive on an empty target: everything in `after` is new
+        assert_eq!(pick_received_subvol(&[], &v(&["root"])).as_deref(), Some("root"));
+        // nothing changed → nothing to rename
+        let before = v(&["home", "root"]);
+        assert_eq!(pick_received_subvol(&before, &before), None);
+        // multiple new: first in sorted order wins (deterministic)
+        let after = v(&["zz-new", "aa-new", "home", "root"]);
+        assert_eq!(pick_received_subvol(&before, &after).as_deref(), Some("aa-new"));
+    }
 }

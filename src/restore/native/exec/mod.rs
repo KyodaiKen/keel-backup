@@ -1,9 +1,9 @@
-//! Native restore execution (P8 Inc 8b): tar / plain / squashfs run via
-//! `std::process::Command`, with the same progress-bar idiom `keel run`
-//! uses (indicatif MultiProgress, one bar per step). btrfs-send (8c) and
-//! borg (8d) are reported as deferred with a pointer — never silently
-//! fallen back to another engine (the methods differ semantically: a btrfs
-//! stream recreates subvolume structure, tar does not).
+//! Native restore execution (P8 Inc 8b/8c): tar / plain / squashfs /
+//! btrfs-send run via `std::process::Command`, with the same progress-bar
+//! idiom `keel run` uses (indicatif MultiProgress, one bar per step). borg
+//! (8d) is reported as deferred with a pointer — never silently fallen back
+//! to another engine (the methods differ semantically: a btrfs stream
+//! recreates subvolume structure, tar does not).
 //!
 //! Pipeline shapes mirror the RESTORE.sh generator (gen/content.rs) and the
 //! dry-run renderer, so the preview never lies about the run:
@@ -44,6 +44,9 @@ struct Step {
     payload: Option<PathBuf>,
     /// Resolved target dir (`--target-dir` override, else captured path).
     target: PathBuf,
+    /// btrfs-send only: the subvolume name to place the received stream
+    /// under (manifest `subvol:`) — the rename target of `keel_recv_rename`.
+    subvol: Option<String>,
     /// Manifest `raw_bytes` — the finite progress-bar total for tar.
     raw_total: Option<u64>,
 }
@@ -124,6 +127,7 @@ fn build_steps(day: &NativeDay, opts: &NativeOpts) -> Result<Vec<Step>> {
             engine: m.engine.clone(),
             payload: m.payload.clone(),
             target: PathBuf::from(dryrun::target_of(src, opts)),
+            subvol: src.subvol.clone(),
             raw_total: m.raw_bytes,
         });
     }
@@ -230,9 +234,11 @@ entries:
         let names: Vec<&str> = steps.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(names, vec!["root", "home", "creds"]);
         assert_eq!(steps[0].engine, "btrfs-send", "root prefers btrfs-send (ENGINE_ORDER)");
+        assert_eq!(steps[0].subvol.as_deref(), Some("root"), "btrfs rename target rides along");
         assert_eq!(steps[1].engine, "tar");
         assert_eq!(steps[1].raw_total, Some(2048), "manifest raw_bytes feeds the bar total");
         assert_eq!(steps[2].engine, "plain");
+        assert_eq!(steps[2].subvol, None, "non-btrfs steps carry no subvol");
         // targets: captured paths without override
         assert_eq!(steps[0].target, PathBuf::from("/"));
         assert_eq!(steps[2].target, PathBuf::from("creds"));
@@ -288,7 +294,9 @@ entries:
 
     #[test]
     fn deferred_engines_report_their_increment() {
-        // borg-only source (repo exists → restorable) + btrfs-send-only source
+        // borg-only sources (repo exists → restorable): borg is the only
+        // engine still deferred after 8c — execute must refuse to run them
+        // and say where they land, never silently substituting another one.
         let repo = std::env::temp_dir().join(format!("keel-exec-borgrepo-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&repo);
         std::fs::create_dir_all(&repo).unwrap();
@@ -314,13 +322,15 @@ entries:
   kind: tree
   subvol: root
   methods:
-  - engine: btrfs-send
+  - engine: borg
     ok: true
-    stream_rel: os/rootfs.zst
+    stream_rel: null
+    archive: root-2026-12-14
+    repo: {repo}
 ",
             repo = repo.display()
         );
-        let day = synth("deferred", &manifest, &["os/rootfs.zst"]);
+        let day = synth("deferred", &manifest, &[]);
         let d = load_day(&day).unwrap();
         let steps = build_steps(&d, &NativeOpts::default()).unwrap();
         assert_eq!(steps.len(), 2, "deferred engines stay as steps");
@@ -329,7 +339,7 @@ entries:
         let _ = std::fs::remove_dir_all(&dest);
         let err = execute(&d, &NativeOpts { target_dir: Some(dest.clone()), ..Default::default() }).unwrap_err();
         let msg = format!("{err:#}");
-        assert!(msg.contains("1 failed") || msg.contains("deferred"), "summary counts deferrals: {msg}");
+        assert!(msg.contains("2 deferred"), "summary counts deferrals: {msg}");
         assert!(msg.contains("restore incomplete"));
         // explicit pick of a deferred engine → same honest refusal
         let err = build_steps(&d, &NativeOpts { source: Some("home".into()), ..Default::default() }).unwrap();
@@ -337,6 +347,24 @@ entries:
         std::fs::remove_dir_all(&day).ok();
         std::fs::remove_dir_all(&repo).ok();
         std::fs::remove_dir_all(&dest).ok();
+    }
+
+    #[test]
+    fn btrfs_send_is_no_longer_deferred() {
+        // 8c guard: btrfs-send steps are runnable now — they must NOT be
+        // classified deferred (the dry-run marker + executor pointer keys
+        // off DEFERRED_ENGINES, so this pins the regression).
+        assert!(
+            !super::super::DEFERRED_ENGINES.iter().any(|(e, _)| *e == "btrfs-send"),
+            "btrfs-send executed since 8c"
+        );
+        let day = synth("btrfs-live", &full_manifest(), ALL_FILES);
+        let d = load_day(&day).unwrap();
+        let steps = build_steps(&d, &NativeOpts { source: Some("root".into()), method: Some("btrfs-send".into()), ..Default::default() }).unwrap();
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0].engine, "btrfs-send");
+        assert_eq!(steps[0].subvol.as_deref(), Some("root"));
+        std::fs::remove_dir_all(&day).ok();
     }
 
     /// Recursive tree comparison: dirs, file bytes, symlink targets.

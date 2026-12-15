@@ -5,8 +5,9 @@
 //! `load_day` reads the manifest, resolves every method's payload against
 //! the day dir, and `preferred_method` picks the default method per source
 //! (generator priority order). `dryrun` renders what *would* run; `exec`
-//! runs it — tar/plain/squashfs live since 8b, btrfs receive (8c) and borg
-//! (8d) are deferred with pointers, the TUI lands in 8e.
+//! runs it — tar/plain/squashfs live since 8b, btrfs receive + subvol
+//! rename since 8c, borg (8d) is deferred with a pointer, the TUI lands
+//! in 8e.
 
 use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
@@ -25,8 +26,7 @@ pub(crate) const ENGINE_ORDER: [&str; 5] = ["btrfs-send", "squashfs", "tar", "bo
 /// Engines whose native execution lands in a later P8 increment — the
 /// dry-run marks them, the executor reports them as deferred (with this
 /// pointer) instead of running or silently falling back to another engine.
-pub(crate) const DEFERRED_ENGINES: [(&str, &str); 2] = [
-    ("btrfs-send", "Inc 8c (btrfs receive + subvol rename)"),
+pub(crate) const DEFERRED_ENGINES: [(&str, &str); 1] = [
     ("borg", "Inc 8d (borg extract + passphrase handling)"),
 ];
 

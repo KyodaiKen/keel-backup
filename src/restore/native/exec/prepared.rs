@@ -7,7 +7,7 @@ use std::path::Path;
 use anyhow::{bail, Result};
 use indicatif::MultiProgress;
 
-use super::runners::{current_uid, run_plain, run_squashfs, run_tar};
+use super::runners::{current_uid, run_btrfs, run_plain, run_squashfs, run_tar};
 use super::{build_steps, Step};
 use crate::detect::which;
 use crate::restore::native::dryrun::NativeOpts;
@@ -25,9 +25,8 @@ struct Skipped {
     reason: String,
 }
 
-/// Resolved execution: the steps split into deferred (engines landing in
-/// Inc 8c/8d), root-skipped (target not writable — probed in `prepare`),
-/// and runnable. `announce` prints the no-root warning + skip list BEFORE
+/// Resolved execution: the steps split into deferred (borg, Inc 8d),
+/// root-skipped (target not writable — probed in `prepare`), and runnable. `announce` prints the no-root warning + skip list BEFORE
 /// anything runs (the confirm prompt in main.rs comes after it, so the
 /// user consents with full knowledge); `run` executes.
 pub(crate) struct Prepared {
@@ -46,7 +45,8 @@ impl Prepared {
         if !self.root {
             eprintln!(
                 "note: running as {} (not root) — tar extracts without --same-owner (files get your uid); \
-                 squashfs restores skip xattrs (SELinux labels); plain copies may warn about ownership",
+                 squashfs restores skip xattrs (SELinux labels); plain copies may warn about ownership; \
+                 btrfs receive needs root and a btrfs mount at the target",
                 self.uid.map(|u| u.to_string()).unwrap_or_else(|| "?".into())
             );
         }
@@ -97,6 +97,7 @@ impl Prepared {
         for step in &self.runnable {
             let need: &[&str] = match step.engine.as_str() {
                 "tar" => &["zstd", "tar"],
+                "btrfs-send" => &["btrfs", "zstd"],
                 "squashfs" => &["unsquashfs"],
                 "plain" => &["cp"],
                 other => {
@@ -123,6 +124,7 @@ impl Prepared {
 
             let res = match step.engine.as_str() {
                 "tar" => run_tar(step, root, &mp),
+                "btrfs-send" => run_btrfs(step, &mp),
                 "squashfs" => run_squashfs(step, root, &mp),
                 "plain" => run_plain(step, &mp),
                 _ => unreachable!("engines filtered above"),
