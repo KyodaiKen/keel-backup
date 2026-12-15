@@ -85,6 +85,15 @@ destructive and script-shaped by design), borg *repo* management (keep/compact
   reusable. Non-root native restore works only for targets the user owns
   (e.g. `/mnt/rescue`) — detect and warn, don't hard-fail.
 
+## Update (2026-12-15, Kyo)
+
+Restore-entry detection ("keel notices it stands in/near a backup and offers
+restore") moved out of P8 into **P9** (README later-phases #22): the keel
+executable sits — or is automatically placed by `run` — in the **backup root**
+(the dir holding the day dirs), and keel scans it for backup days to list and
+offer. The 8a cwd fallback and the 8e day-dir input stay as they are; P9 adds
+the discovery layer on top.
+
 ## Increments (smallest steps, one commit each, tests after every step)
 
 ### Inc 8a — native day-dir model + CLI skeleton
