@@ -8,7 +8,7 @@ mod capture;
 mod format;
 mod pgdump;
 mod podman;
-mod proc;
+pub(crate) mod proc;
 mod send;
 mod squashfs;
 mod stream;

@@ -23,6 +23,10 @@ pub(crate) struct MMethod {
     /// Error text when `ok` is false (shown in the native dry-run).
     #[serde(default)]
     pub(crate) error: Option<String>,
+    /// Raw (uncompressed) bytes the method captured — feeds the native
+    /// restore's finite progress bar. keel/2 manifests lack it (default).
+    #[serde(default)]
+    pub(crate) raw_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

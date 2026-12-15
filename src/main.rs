@@ -7,7 +7,9 @@
 //!   keel plan            show the backup plan for the profile (no writes)
 //!   keel run             run the backup (needs root; sudo keel run)
 //!   keel restore         default: generate the self-contained RESTORE.sh for
-//!                        a day dir; `--native`: the Rust-driven restore plan
+//!                        a day dir; `--native`: the Rust-driven restore —
+//!                        plan first, then execute (tar/plain/squashfs; btrfs
+//!                        receive + borg land in P8 8c/8d)
 //!
 //! No machine-specific facts live in this binary: paths, UUIDs, users,
 //! services all come from the profile file (and runtime detection).
@@ -27,7 +29,7 @@ mod tui;
 mod borg;
 
 use std::collections::BTreeMap;
-use std::io::Write as _;
+use std::io::{IsTerminal as _, Write as _};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -93,8 +95,9 @@ enum Cmd {
         /// Explicit script generation (the default mode; alias for symmetry)
         #[arg(long)]
         emit_script: bool,
-        /// Native restore: print the per-source plan (Rust-driven restore,
-        /// execution lands in later increments)
+        /// Native restore: print the per-source plan, then run it —
+        /// tar/plain/squashfs execute now; btrfs receive lands in 8c, borg
+        /// in 8d (both reported as deferred, never silently substituted)
         #[arg(long)]
         native: bool,
         /// Native: restore every source into this dir (overrides the
@@ -108,7 +111,7 @@ enum Cmd {
         /// squashfs, tar, borg, plain)
         #[arg(long, value_name = "ENGINE")]
         method: Option<String>,
-        /// Native: skip the confirmation prompt (execution lands in Inc 8b)
+        /// Native: skip the confirmation prompt and execute immediately
         #[arg(short = 'y', long)]
         yes: bool,
     },
@@ -221,9 +224,11 @@ fn cmd_restore(a: &RestoreArgs) -> Result<()> {
     Ok(())
 }
 
-/// Native restore (P8): load the day, render the per-source plan. Inc 8a is
-/// plan-only — `--yes` stops here with a clear pointer to 8b instead of
-/// silently doing nothing.
+/// Native restore (P8): load the day, render the per-source plan, then
+/// execute it. `--yes` runs straight away; interactively the same
+/// `Proceed? [y/N]` confirm `keel run` uses gates the run; piped/CI
+/// invocations (no terminal on stdin) get the plan and stop — the behavior
+/// scripts relied on since 8a.
 fn cmd_restore_native(a: &RestoreArgs) -> Result<()> {
     let day = match a.day {
         Some(d) => resolve_day_dir(d)?,
@@ -237,10 +242,22 @@ fn cmd_restore_native(a: &RestoreArgs) -> Result<()> {
     };
     let text = restore::native::dryrun::render(&d, &opts)?;
     println!("{text}");
-    if a.yes {
-        bail!("--yes: native execution lands in Inc 8b — this build plans only");
+    if !a.yes {
+        if !std::io::stdin().is_terminal() {
+            println!("(plan only — re-run with --yes to execute)");
+            return Ok(());
+        }
+        print!("Proceed? [y/N] ");
+        std::io::stdout().flush().ok();
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line)?;
+        let t = line.trim();
+        if !t.eq_ignore_ascii_case("y") && !t.eq_ignore_ascii_case("yes") {
+            println!("aborted — nothing was restored");
+            return Ok(());
+        }
     }
-    Ok(())
+    restore::native::exec::execute(&d, &opts)
 }
 
 fn cmd_doctor() -> Result<()> {

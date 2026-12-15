@@ -1,11 +1,12 @@
-//! Native restore (P8): the day-dir read model and the per-source restore
-//! plan, built on the existing `restore::model` manifest reader.
+//! Native restore (P8): the day-dir read model, the per-source restore
+//! plan, and the executor — built on the existing `restore::model` manifest
+//! reader.
 //!
-//! 8a is load + plan only: `load_day` reads the manifest, resolves every
-//! method's payload against the day dir, and `preferred_method` picks the
-//! default method per source (generator priority order). `dryrun` renders
-//! what *would* run; execution lands in 8b+ (tar/plain/squashfs → btrfs
-//! receive → borg), the TUI in 8e.
+//! `load_day` reads the manifest, resolves every method's payload against
+//! the day dir, and `preferred_method` picks the default method per source
+//! (generator priority order). `dryrun` renders what *would* run; `exec`
+//! runs it — tar/plain/squashfs live since 8b, btrfs receive (8c) and borg
+//! (8d) are deferred with pointers, the TUI lands in 8e.
 
 use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
@@ -13,12 +14,21 @@ use anyhow::{Context, Result};
 use super::model::{MManifest, MMethod, MSource};
 
 pub(crate) mod dryrun;
+pub(crate) mod exec;
 
 /// Engine preference for the default method pick: the generator's order
 /// (btrfs-send > squashfs > tar, see `gen::collect`) extended with borg
 /// (offsite by design — needs repo + passphrase) and plain (capture-dir
 /// copy, the only method for kind sources like creds) as last resorts.
 pub(crate) const ENGINE_ORDER: [&str; 5] = ["btrfs-send", "squashfs", "tar", "borg", "plain"];
+
+/// Engines whose native execution lands in a later P8 increment — the
+/// dry-run marks them, the executor reports them as deferred (with this
+/// pointer) instead of running or silently falling back to another engine.
+pub(crate) const DEFERRED_ENGINES: [(&str, &str); 2] = [
+    ("btrfs-send", "Inc 8c (btrfs receive + subvol rename)"),
+    ("borg", "Inc 8d (borg extract + passphrase handling)"),
+];
 
 /// Source kinds whose content is bare-metal disk layout — recreating the
 /// GPT/partitions is RESTORE.sh's job and a P8 non-goal, so native restore
@@ -48,6 +58,9 @@ pub(crate) struct NativeMethod {
     pub(crate) archive: Option<String>,
     /// Manifest error text when `ok` is false.
     pub(crate) error: Option<String>,
+    /// Raw bytes the method captured (manifest `raw_bytes`) — the executor
+    /// uses it as the finite progress-bar total for tar extraction.
+    pub(crate) raw_bytes: Option<u64>,
 }
 
 impl NativeMethod {
@@ -167,6 +180,7 @@ fn load_method(day_dir: &Path, m: &MMethod) -> NativeMethod {
         repo,
         archive: m.archive.clone(),
         error: m.error.clone(),
+        raw_bytes: m.raw_bytes,
     }
 }
 

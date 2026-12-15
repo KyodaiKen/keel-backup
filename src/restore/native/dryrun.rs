@@ -1,8 +1,8 @@
 //! Native restore dry-run: renders the per-source restore plan — method,
 //! payload, captured path, default target, and the engine command that
-//! *would* run. No execution here (8b+); this is the reviewable output of
-//! `keel restore --native` without `--yes`, and the pre-execution preview
-//! with it.
+//! *would* run. Execution lives in `exec` (8b+); this is the reviewable
+//! output of `keel restore --native` and the pre-execution preview with
+//! `--yes`.
 //!
 //! The command strings mirror what the RESTORE.sh generator does per engine
 //! (gen/content.rs), so the dry-run never lies about the pipeline shape.
@@ -43,8 +43,9 @@ pub(crate) fn resolve_source(day: &NativeDay, sel: &str) -> Result<usize> {
 }
 
 /// Default target for a source: the `--target-dir` override, else the
-/// captured path from the manifest.
-fn target_of(src: &NativeSource, opts: &NativeOpts) -> String {
+/// captured path from the manifest. Shared with `exec` so the preview and
+/// the run can never disagree about where a source lands.
+pub(crate) fn target_of(src: &NativeSource, opts: &NativeOpts) -> String {
     match &opts.target_dir {
         Some(t) => t.display().to_string(),
         None => src.captured.clone(),
@@ -138,7 +139,14 @@ pub(crate) fn render(day: &NativeDay, opts: &NativeOpts) -> Result<String> {
             } else if !m.payload_present {
                 "✘ payload missing (pruned?)".to_string()
             } else {
-                "✔ ok".to_string()
+                // Deferred engines get their increment right on the state
+                // line — the plan must not promise what this build cannot run.
+                let deferred = super::DEFERRED_ENGINES
+                    .iter()
+                    .find(|(e, _)| *e == m.engine)
+                    .map(|(_, inc)| format!(" · exec: {inc}"))
+                    .unwrap_or_default();
+                format!("✔ ok{deferred}")
             };
             out.push_str(&format!("    {mark} method: {:<11}{state}\n", m.engine));
             match (&m.payload, &m.repo) {
@@ -183,7 +191,6 @@ pub(crate) fn render(day: &NativeDay, opts: &NativeOpts) -> Result<String> {
         restorable.len(),
         if restorable.is_empty() { String::new() } else { format!(" — {}", restorable.join(", ")) }
     ));
-    out.push_str("execution lands in Inc 8b+ — this build plans only (drop --yes to keep it that way)\n");
     Ok(out)
 }
 
