@@ -6,7 +6,8 @@
 //!   keel suggest         print a starting profile YAML for this host
 //!   keel plan            show the backup plan for the profile (no writes)
 //!   keel run             run the backup (needs root; sudo keel run)
-//!   keel restore         generate the self-contained RESTORE.sh for a day dir
+//!   keel restore         default: generate the self-contained RESTORE.sh for
+//!                        a day dir; `--native`: the Rust-driven restore plan
 //!
 //! No machine-specific facts live in this binary: paths, UUIDs, users,
 //! services all come from the profile file (and runtime detection).
@@ -81,14 +82,35 @@ enum Cmd {
     },
     /// Interactive TUI
     Tui,
-    /// Generate the self-contained RESTORE.sh for one backup day
+    /// Restore one backup day — script generation (default) or native plan
     Restore {
         /// Day dir (…/YYYY-MM-DD) — or its manifest.yaml — or any dir inside it
         #[arg(long)]
         day: Option<std::path::PathBuf>,
-        /// Output path (default: <daydir>/RESTORE.sh)
+        /// Output path (default: <daydir>/RESTORE.sh) — script mode only
         #[arg(long, short = 'o')]
         out: Option<std::path::PathBuf>,
+        /// Explicit script generation (the default mode; alias for symmetry)
+        #[arg(long)]
+        emit_script: bool,
+        /// Native restore: print the per-source plan (Rust-driven restore,
+        /// execution lands in later increments)
+        #[arg(long)]
+        native: bool,
+        /// Native: restore every source into this dir (overrides the
+        /// manifest's captured paths)
+        #[arg(long, value_name = "DIR")]
+        target_dir: Option<std::path::PathBuf>,
+        /// Native: only this source — 1-based index or exact name
+        #[arg(long, value_name = "N|NAME")]
+        source: Option<String>,
+        /// Native: only this method engine for --source (btrfs-send,
+        /// squashfs, tar, borg, plain)
+        #[arg(long, value_name = "ENGINE")]
+        method: Option<String>,
+        /// Native: skip the confirmation prompt (execution lands in Inc 8b)
+        #[arg(short = 'y', long)]
+        yes: bool,
     },
 }
 
@@ -102,17 +124,37 @@ fn main() -> Result<()> {
         Some(Cmd::Run { dry_run, yes, json_events }) => {
             cmd_run(cli.profile.as_deref(), dry_run, yes, json_events)
         }
-        Some(Cmd::Restore { day, out }) => cmd_restore(day.as_deref(), out.as_deref()),
+        Some(Cmd::Restore { day, out, emit_script, native, target_dir, source, method, yes }) => {
+            cmd_restore(&RestoreArgs {
+                day: day.as_deref(),
+                out: out.as_deref(),
+                emit_script,
+                native,
+                target_dir: target_dir.as_deref(),
+                source: source.as_deref(),
+                method: method.as_deref(),
+                yes,
+            })
+        }
     }
 }
 
-fn cmd_restore(day: Option<&std::path::Path>, out: Option<&std::path::Path>) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt as _;
+/// One `keel restore` invocation — script mode (default) or native.
+struct RestoreArgs<'a> {
+    day: Option<&'a std::path::Path>,
+    out: Option<&'a std::path::Path>,
+    emit_script: bool,
+    native: bool,
+    target_dir: Option<&'a std::path::Path>,
+    source: Option<&'a str>,
+    method: Option<&'a str>,
+    yes: bool,
+}
 
-    let mut day: std::path::PathBuf = match day {
-        Some(d) => d.to_path_buf(),
-        None => std::env::current_dir().context("no --day given and no cwd")?,
-    };
+/// Resolve a user-supplied path to the day dir: accepts the day dir
+/// itself, its manifest.yaml, or any path inside it.
+fn resolve_day_dir(day: &std::path::Path) -> Result<std::path::PathBuf> {
+    let mut day = day.to_path_buf();
     let in_day = |p: &std::path::Path| p.join("manifest.yaml").is_file();
     if !in_day(&day) {
         if day.is_file() {
@@ -132,9 +174,43 @@ fn cmd_restore(day: Option<&std::path::Path>, out: Option<&std::path::Path>) -> 
     if !in_day(&day) {
         bail!("{} has no manifest.yaml — is this a keel day dir? (or pass --day)", day.display());
     }
+    Ok(day)
+}
+
+fn cmd_restore(a: &RestoreArgs) -> Result<()> {
+    // Flag validation: the two modes are mutually exclusive, and the
+    // native-only flags mean nothing without --native (never silently
+    // ignored).
+    if a.native && a.emit_script {
+        bail!("--native and --emit-script are mutually exclusive — pick one mode");
+    }
+    for (flag, given) in [
+        ("--target-dir", a.target_dir.is_some()),
+        ("--source", a.source.is_some()),
+        ("--method", a.method.is_some()),
+        ("--yes", a.yes),
+    ] {
+        if given && !a.native {
+            bail!("{flag} needs --native (script mode just writes RESTORE.sh)");
+        }
+    }
+    if a.out.is_some() && a.native {
+        bail!("--out is script-mode only (where to write RESTORE.sh)");
+    }
+
+    if a.native {
+        return cmd_restore_native(a);
+    }
+
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let day = match a.day {
+        Some(d) => resolve_day_dir(d)?,
+        None => resolve_day_dir(&std::env::current_dir().context("no --day given and no cwd")?)?,
+    };
 
     let script = restore::generate(&day)?;
-    let out: std::path::PathBuf = out.map(std::path::Path::to_path_buf).unwrap_or_else(|| day.join("RESTORE.sh"));
+    let out: std::path::PathBuf = a.out.map(std::path::Path::to_path_buf).unwrap_or_else(|| day.join("RESTORE.sh"));
     std::fs::write(&out, &script).with_context(|| format!("writing {}", out.display()))?;
     std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o755)).ok();
 
@@ -142,6 +218,28 @@ fn cmd_restore(day: Option<&std::path::Path>, out: Option<&std::path::Path>) -> 
     println!();
     println!("  sanity check:  bash -n {}", out.display());
     println!("  on the live image (as root):\n    cd {}\n    ./RESTORE.sh --disk /dev/<target-disk> [--yes]", day.display());
+    Ok(())
+}
+
+/// Native restore (P8): load the day, render the per-source plan. Inc 8a is
+/// plan-only — `--yes` stops here with a clear pointer to 8b instead of
+/// silently doing nothing.
+fn cmd_restore_native(a: &RestoreArgs) -> Result<()> {
+    let day = match a.day {
+        Some(d) => resolve_day_dir(d)?,
+        None => resolve_day_dir(&std::env::current_dir().context("no --day given and no cwd")?)?,
+    };
+    let d = restore::load_day(&day)?;
+    let opts = restore::native::dryrun::NativeOpts {
+        target_dir: a.target_dir.map(std::path::Path::to_path_buf),
+        source: a.source.map(str::to_string),
+        method: a.method.map(str::to_string),
+    };
+    let text = restore::native::dryrun::render(&d, &opts)?;
+    println!("{text}");
+    if a.yes {
+        bail!("--yes: native execution lands in Inc 8b — this build plans only");
+    }
     Ok(())
 }
 

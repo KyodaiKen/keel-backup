@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use serde::Deserialize;
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub(crate) struct MMethod {
     pub(crate) engine: String,
     #[serde(default)]
@@ -13,6 +13,16 @@ pub(crate) struct MMethod {
     pub(crate) stream_rel: Option<String>,
     #[serde(default)]
     pub(crate) extra: BTreeMap<String, String>,
+    /// keel/3 borg: archive name inside the repo (MethodEntry top-level
+    /// field — the native restore needs it for `borg extract`).
+    #[serde(default)]
+    pub(crate) archive: Option<String>,
+    /// keel/3 borg: repo holding the archive.
+    #[serde(default)]
+    pub(crate) repo: Option<String>,
+    /// Error text when `ok` is false (shown in the native dry-run).
+    #[serde(default)]
+    pub(crate) error: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -153,8 +163,8 @@ mod tests {
             fs: None,
             subvol: None,
             methods: vec![
-                MMethod { engine: "tar".into(), ok: false, stream_rel: None, extra: Default::default() },
-                MMethod { engine: "btrfs-send".into(), ok: true, stream_rel: Some("os/rootfs.zst".into()), extra: Default::default() },
+                MMethod { engine: "tar".into(), ok: false, stream_rel: None, ..Default::default() },
+                MMethod { engine: "btrfs-send".into(), ok: true, stream_rel: Some("os/rootfs.zst".into()), ..Default::default() },
             ],
         };
         let entries = vec![m];
@@ -179,6 +189,7 @@ mod tests {
                 ok: true,
                 stream_rel: None,
                 extra: std::collections::BTreeMap::from([("capture_rel".into(), "extra/creds".into())]),
+                ..Default::default()
             }],
         };
         assert!(first_ok_artifact(&s).is_none(), "plain has no artifact");

@@ -19,5 +19,7 @@ mod aux;
 mod gen;
 mod helpers;
 mod model;
+pub(crate) mod native;
 
 pub use gen::generate;
+pub(crate) use native::load_day;

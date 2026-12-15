@@ -328,6 +328,7 @@ mod tests {
                 ok,
                 stream_rel: if ok { Some("data/x.zst".into()) } else { None },
                 extra: Default::default(),
+                ..Default::default()
             }],
         }
     }
@@ -382,6 +383,7 @@ mod tests {
             ok: true,
             stream_rel: Some("data/home.squashfs".into()),
             extra: Default::default(),
+            ..Default::default()
         });
         let plans = plan_aux(&[src], Some(ROOT_UUID));
         assert!(matches!(plans[0], AuxPlan::IntoRoot { .. }), "got {:?}", plans[0]);
@@ -551,10 +553,10 @@ mod tests {
         let mut s = tree_src("srv", "/srv", Some(fs), None, "squashfs", true);
         s.methods.insert(
             0,
-            MMethod { engine: "squashfs".into(), ok: true, stream_rel: Some("extra/srv.squashfs".into()), extra: Default::default() },
+            MMethod { engine: "squashfs".into(), ok: true, stream_rel: Some("extra/srv.squashfs".into()), extra: Default::default(), ..Default::default() },
         );
         // methods = [squashfs(manifest-first), tar]; tar must still win.
-        s.methods.push(MMethod { engine: "tar".into(), ok: true, stream_rel: Some("extra/srv.tar.zst".into()), extra: Default::default() });
+        s.methods.push(MMethod { engine: "tar".into(), ok: true, stream_rel: Some("extra/srv.tar.zst".into()), extra: Default::default(), ..Default::default() });
         let plans = plan_aux(&[s], Some(ROOT_UUID));
         match &plans[0] {
             AuxPlan::FreshGeneric { engine, .. } => assert_eq!(engine, "tar", "tar preferred over squashfs"),
