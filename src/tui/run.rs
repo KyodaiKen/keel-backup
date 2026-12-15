@@ -128,7 +128,7 @@ pub(crate) fn run_loop(
             continue;
         }
 
-        term.draw(|f| render(f, &shared.lock().expect("state lock")))?;
+        term.draw(|f| render(f, &mut shared.lock().expect("state lock")))?;
 
         if !event::poll(Duration::from_millis(60))? {
             continue;
@@ -881,8 +881,10 @@ pub(crate) fn run_loop(
                     st.profile_scroll = st.profile_scroll.saturating_sub(1);
                 } else if st.tab == 3 {
                     if st.log_scroll == usize::MAX {
-                        // was following the bottom → jump there, then step up one
-                        st.log_scroll = st.events.len().saturating_sub(1);
+                        // was following the bottom → step one line up from
+                        // the last full page (log_bottom = what the last
+                        // draw computed; the view height is only known there).
+                        st.log_scroll = st.log_bottom.saturating_sub(1);
                     } else {
                         st.log_scroll = st.log_scroll.saturating_sub(1);
                     }

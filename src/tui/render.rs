@@ -23,7 +23,7 @@ pub(crate) fn msg_style(running: bool, run_done: Option<bool>) -> Style {
     Style::default().fg(fg).add_modifier(Modifier::BOLD)
 }
 
-pub(crate) fn render(f: &mut Frame, st: &State) {
+pub(crate) fn render(f: &mut Frame, st: &mut State) {
     let tabs = Tabs::new(TABS).select(st.tab).style(
         Style::default()
             .fg(Color::DarkGray)
@@ -398,7 +398,7 @@ pub(crate) fn render_profile(f: &mut Frame, st: &State, area: ratatui::layout::R
     );
 }
 
-pub(crate) fn render_log(f: &mut Frame, st: &State, area: ratatui::layout::Rect) {
+pub(crate) fn render_log(f: &mut Frame, st: &mut State, area: ratatui::layout::Rect) {
     let mut lines: Vec<Line> = Vec::new();
     if st.events.is_empty() && !st.running {
         lines.push(Line::from(Span::raw("   no run yet.")));
@@ -450,12 +450,8 @@ pub(crate) fn render_log(f: &mut Frame, st: &State, area: ratatui::layout::Rect)
     // so it stays visible no matter which tab is active.
 
     let inner_h = (area.height as usize).saturating_sub(4);
-    let n = lines.len();
-    let offset = if st.log_scroll == usize::MAX {
-        n.saturating_sub(1).min(inner_h.saturating_sub(1))
-    } else {
-        st.log_scroll.min(n.saturating_sub(1)).min(inner_h.saturating_sub(1))
-    };
+    let (offset, bottom) = log_view_offset(st.log_scroll, lines.len(), inner_h);
+    st.log_bottom = bottom;
     f.render_widget(
         Paragraph::new(lines)
             .block(Block::default().borders(ratatui::widgets::Borders::ALL).title("log — live run output"))
@@ -464,9 +460,41 @@ pub(crate) fn render_log(f: &mut Frame, st: &State, area: ratatui::layout::Rect)
     );
 }
 
+/// Log-view scroll math: `usize::MAX` in `scroll` = follow the bottom
+/// (offset = last full page). Manual scrolls clamp at the bottom page so
+/// the tail stays reachable. Returns (offset, bottom) — `bottom` is stored
+/// in `State::log_bottom` so the Up key can step one line up from the
+/// followed bottom (the view height is only known at draw time).
+fn log_view_offset(scroll: usize, n: usize, inner_h: usize) -> (usize, usize) {
+    let bottom = n.saturating_sub(inner_h);
+    let offset = if scroll == usize::MAX { bottom } else { scroll.min(bottom) };
+    (offset, bottom)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bottom-follow: content shorter than the view shows from the top
+    /// (offset 0 — the old `n-1` pinned the LAST line to the window top
+    /// with padding below, the 8e.2 smoke find); longer content shows the
+    /// last full page, not a mid-slice.
+    #[test]
+    fn log_view_offset_follow_bottom() {
+        assert_eq!(log_view_offset(usize::MAX, 10, 44), (0, 0));
+        assert_eq!(log_view_offset(usize::MAX, 100, 44), (56, 56));
+        assert_eq!(log_view_offset(usize::MAX, 44, 44), (0, 0));
+        assert_eq!(log_view_offset(usize::MAX, 45, 44), (1, 1));
+    }
+
+    /// Manual scroll passes through below the bottom page and clamps at it.
+    #[test]
+    fn log_view_offset_manual_clamps_at_bottom() {
+        assert_eq!(log_view_offset(10, 100, 44), (10, 56));
+        assert_eq!(log_view_offset(56, 100, 44), (56, 56));
+        assert_eq!(log_view_offset(99, 100, 44), (56, 56));
+        assert_eq!(log_view_offset(5, 10, 44), (0, 0)); // short content: bottom=0, everything pinned visible
+    }
 
     /// The core #7a bug: `plan::run` returned Err before emitting any event
     /// (e.g. the root check). The Err used to be dropped, leaving an EMPTY

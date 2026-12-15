@@ -176,6 +176,10 @@ pub(crate) struct State {
     pub(crate) confirm_start: bool,
     pub(crate) quit_confirm: bool,
     pub(crate) log_scroll: usize,
+    /// Last-rendered bottom offset of the log view (n - inner_h, see
+    /// `log_view_offset`) — lets the Up key step one line up from the
+    /// followed bottom without knowing the view height here.
+    pub(crate) log_bottom: usize,
     pub(crate) msg: String,
     // destination picker (#5b) + unsaved-profile flag
     pub(crate) picker: Option<Pick>,
@@ -267,6 +271,7 @@ impl State {
             confirm_start: false,
             quit_confirm: false,
             log_scroll: 0,
+            log_bottom: 0,
             msg: String::new(),
             picker: None,
             switcher: None,
