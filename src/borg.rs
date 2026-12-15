@@ -175,6 +175,9 @@ fn bootstrap_passphrase(file: &Path) -> Result<String> {
 /// Env-agnostic passphrase resolution for `file`/`repo` — the thin legacy
 /// core (no env sources); [`create`] uses the env-aware [`resolve_capture_pass`].
 /// Returns `(passphrase, bootstrapped)`; the value is never logged.
+/// Test-only since the #11 (c) refactor: production always goes through the
+/// env-aware path, but the tests exercise this thin wrapper.
+#[cfg(test)]
 pub fn load_or_bootstrap_passphrase(file: &Path, repo: &Path) -> Result<(String, bool)> {
     match resolve_capture_pass(None, None, file, repo_exists(repo))? {
         PassResolution::Value(p, _) => Ok((p, false)),
