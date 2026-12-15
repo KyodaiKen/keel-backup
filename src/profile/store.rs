@@ -19,18 +19,25 @@ fn profile_homes() -> Vec<PathBuf> {
         .ok()
         .filter(|u| !u.is_empty() && u != "root")
     {
-        if let Ok(out) = std::process::Command::new("getent").args(["passwd", &user]).output() {
-            if let Some(line) = String::from_utf8_lossy(&out.stdout).lines().next() {
-                if let Some(home) = line.split(':').nth(5) {
-                    let hb = PathBuf::from(home);
-                    if !homes.contains(&hb) {
-                        homes.push(hb);
-                    }
-                }
+        if let Some(hb) = user_home_via_getent(&user) {
+            if !homes.contains(&hb) {
+                homes.push(hb);
             }
         }
     }
     homes
+}
+
+/// Resolve a user's (name or UID) home directory via `getent` — NSS-aware,
+/// unlike a raw /etc/passwd parse (which misses LDAP/systemd-homed users).
+fn user_home_via_getent(user: &str) -> Option<PathBuf> {
+    let out = std::process::Command::new("getent").args(["passwd", user]).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let line = std::str::from_utf8(&out.stdout).ok()?.trim_end();
+    // passwd field 6 = home directory
+    line.split(':').nth(5).filter(|h| !h.is_empty()).map(PathBuf::from)
 }
 
 /// True when ANY profile exists for this user — the default
@@ -235,6 +242,36 @@ pub fn load_env_file(path: &Path) -> Result<Vec<String>> {
     Ok(keys)
 }
 
+/// Expand a leading `~/` in a profile-supplied path (e.g. `env_file`).
+///
+/// Under `sudo`, `HOME` is reset to the target user's home (/root), but the
+/// `~` in a profile belongs to the user who STARTED keel (field-test bug
+/// #11: `~/secrets/keel.env` resolved to `/root/secrets/keel.env` → "not
+/// found"). `SUDO_UID` names the invoking user when elevated; otherwise
+/// plain `HOME` is the right answer.
+pub fn expand_home(p: &Path) -> PathBuf {
+    expand_home_with(p, invoking_home().as_deref())
+}
+
+fn invoking_home() -> Option<PathBuf> {
+    if let Some(uid) = std::env::var_os("SUDO_UID") {
+        if let Some(home) = uid.to_str().and_then(user_home_via_getent) {
+            return Some(home);
+        }
+        // getent failed (unknown uid?) — fall through to HOME rather than guess.
+    }
+    std::env::var_os("HOME").filter(|h| !h.is_empty()).map(PathBuf::from)
+}
+
+fn expand_home_with(p: &Path, home: Option<&Path>) -> PathBuf {
+    if let Some(rest) = p.to_str().and_then(|s| s.strip_prefix("~/")) {
+        if let Some(home) = home {
+            return home.join(rest);
+        }
+    }
+    p.to_path_buf()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -290,5 +327,33 @@ sources:
 "#;
         let p: Profile = serde_yaml::from_str(other).unwrap();
         assert!(!root_source_without_gpt(&p));
+    }
+
+    #[test]
+    fn expand_home_uses_invoking_user_home_under_sudo() {
+        // Field-test bug #11: the elevated run goes through `sudo`, which
+        // resets HOME to the target user's home — `~/secrets/keel.env` then
+        // resolved to /root/secrets/keel.env ("not found"). The pure helper
+        // takes the already-resolved invoking-user home; `invoking_home()`
+        // gets it from SUDO_UID+getent when sudo is in play, else HOME.
+        assert_eq!(
+            expand_home_with(Path::new("~/secrets/keel.env"), Some(Path::new("/home/kyo"))),
+            PathBuf::from("/home/kyo/secrets/keel.env")
+        );
+        // No home resolvable → path untouched (previous behaviour).
+        assert_eq!(
+            expand_home_with(Path::new("~/secrets/keel.env"), None),
+            PathBuf::from("~/secrets/keel.env")
+        );
+        // Absolute paths pass through unchanged.
+        assert_eq!(
+            expand_home_with(Path::new("/home/kyo/x"), Some(Path::new("/root"))),
+            PathBuf::from("/home/kyo/x")
+        );
+        // Bare `~` (no slash) is not a file path — left alone.
+        assert_eq!(
+            expand_home_with(Path::new("~"), Some(Path::new("/home/kyo"))),
+            PathBuf::from("~")
+        );
     }
 }

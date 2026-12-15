@@ -113,46 +113,6 @@ pub(crate) fn describe_method(m: &Method, profile: &Profile) -> String {
     }
 }
 
-pub(crate) fn expand_home(p: &Path) -> PathBuf {
-    expand_home_with(p, invoking_home().as_deref())
-}
-
-/// Home of the user who STARTED keel — not the home of the running process.
-/// Under `sudo`, `HOME` is reset to the target user's home (/root), but the
-/// `~` in a profile belongs to the invoking user (field-test bug #11:
-/// `~/secrets/keel.env` was looked up as `/root/secrets/keel.env` → "not
-/// found"). `SUDO_UID` names the invoking user; `getent` resolves their home
-/// NSS-style (a raw /etc/passwd parse would miss LDAP/systemd-homed users).
-fn invoking_home() -> Option<PathBuf> {
-    if let Some(uid) = std::env::var_os("SUDO_UID") {
-        let out = std::process::Command::new("getent")
-            .arg("passwd")
-            .arg(&uid)
-            .output()
-            .ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        let line = std::str::from_utf8(&out.stdout).ok()?.trim_end();
-        // passwd field 6 = home directory
-        return line
-            .split(':')
-            .nth(5)
-            .filter(|h| !h.is_empty())
-            .map(PathBuf::from);
-    }
-    std::env::var_os("HOME").filter(|h| !h.is_empty()).map(PathBuf::from)
-}
-
-fn expand_home_with(p: &Path, home: Option<&Path>) -> PathBuf {
-    if let Some(rest) = p.to_str().and_then(|s| s.strip_prefix("~/")) {
-        if let Some(home) = home {
-            return home.join(rest);
-        }
-    }
-    p.to_path_buf()
-}
-
 /// Decide a `kind: path` destination candidate. An existing directory is
 /// used as-is; a missing one is created (keel runs under `sudo`, and a path
 /// candidate points at a directory the user already chose — creating it is
@@ -639,31 +599,4 @@ entries:
         assert!(!b2.contains("Sources with failed methods"), "empty list adds no line");
     }
 
-    #[test]
-    fn expand_home_uses_invoking_user_home_under_sudo() {
-        // Field-test bug #11: the elevated run goes through `sudo`, which
-        // resets HOME to the target user's home — `~/secrets/keel.env` then
-        // resolved to /root/secrets/keel.env ("not found"). The pure helper
-        // takes the already-resolved invoking-user home; `invoking_home()`
-        // gets it from SUDO_UID+getent when sudo is in play, else HOME.
-        assert_eq!(
-            expand_home_with(Path::new("~/secrets/keel.env"), Some(Path::new("/home/kyo"))),
-            PathBuf::from("/home/kyo/secrets/keel.env")
-        );
-        // No home resolvable → path untouched (previous behaviour).
-        assert_eq!(
-            expand_home_with(Path::new("~/secrets/keel.env"), None),
-            PathBuf::from("~/secrets/keel.env")
-        );
-        // Absolute paths pass through unchanged.
-        assert_eq!(
-            expand_home_with(Path::new("/home/kyo/x"), Some(Path::new("/root"))),
-            PathBuf::from("/home/kyo/x")
-        );
-        // Bare `~` (no slash) is not a file path — left alone.
-        assert_eq!(
-            expand_home_with(Path::new("~"), Some(Path::new("/home/kyo"))),
-            PathBuf::from("~")
-        );
-    }
 }

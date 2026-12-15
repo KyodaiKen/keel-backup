@@ -343,6 +343,15 @@ pub(crate) fn start_restore(
     } else {
         Command::new(&exe)
     };
+    // #04: tell the child WHICH profile is active — it needs the profile's
+    // env_file for the borg passphrase (sudo strips any exported env, so
+    // the child must read the file itself; same pattern as the run child).
+    {
+        let st = shared.lock().expect("state lock");
+        if let Some(p) = &st.active_ref {
+            cmd.args(["--profile", p]);
+        }
+    }
     cmd.arg("restore")
         .arg("--day")
         .arg(&day_dir)

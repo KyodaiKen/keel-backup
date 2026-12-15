@@ -11,7 +11,7 @@ use crate::profile::{Profile, SourceSpec};
 
 use super::capture::{capture_source, spec_kind, Capture};
 use super::methods::run_methods;
-use super::support::{describe_method, engine_label, expand_home, mount_destination, nested_send_targets, prune_old, seal_artifacts, sh, sudo_owner, write_restore_script};
+use super::support::{describe_method, engine_label, mount_destination, nested_send_targets, prune_old, seal_artifacts, sh, sudo_owner, write_restore_script};
 use super::types::{emit, EventArc, MethodKind, Plan, PlanItem, RunEvent};
 
 /// Cumulative bytes moved by ONE source's streams — the run-total bar's
@@ -44,7 +44,7 @@ pub fn run(plan: &Plan, profile: &Profile, ev: &EventArc, dry_run: bool) -> Resu
     // Secrets from the locked-away env file, if configured. Values are never
     // logged; only key count and file path.
     if let Some(envf) = &profile.env_file {
-        let p = expand_home(envf);
+        let p = crate::profile::expand_home(envf);
         let keys = crate::profile::load_env_file(&p)?;
         emit(
             ev,

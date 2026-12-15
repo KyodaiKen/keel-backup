@@ -101,8 +101,10 @@ enum Cmd {
         emit_script: bool,
         /// Native restore: print the per-source plan, then run it — all
         /// five engines execute natively (tar/plain/squashfs/btrfs receive/
-        /// borg extract; borg needs BORG_PASSPHRASE/BORG_PASSCOMMAND in the
-        /// environment — keel does not prompt).
+        /// borg extract; borg secrets come from the profile's env_file —
+        /// loaded automatically (or via --profile) — or from
+        /// BORG_PASSPHRASE/BORG_PASSCOMMAND in the environment; keel does
+        /// not prompt).
         /// Without root, steps whose target you can't write are gracefully
         /// skipped (warned before the confirm prompt, shown as ⊘ at runtime)
         /// and the rest still runs if you wish.
@@ -143,6 +145,7 @@ fn main() -> Result<()> {
         }
         Some(Cmd::Restore { day, out, emit_script, native, target_dir, source, method, selection, yes }) => {
             cmd_restore(&RestoreArgs {
+                profile: cli.profile.as_deref(),
                 day: day.as_deref(),
                 out: out.as_deref(),
                 emit_script,
@@ -159,6 +162,7 @@ fn main() -> Result<()> {
 
 /// One `keel restore` invocation — script mode (default) or native.
 struct RestoreArgs<'a> {
+    profile: Option<&'a str>,
     day: Option<&'a std::path::Path>,
     out: Option<&'a std::path::Path>,
     emit_script: bool,
@@ -240,6 +244,33 @@ fn cmd_restore(a: &RestoreArgs) -> Result<()> {
     Ok(())
 }
 
+/// Load the profile's `env_file` secrets into the environment, so borg
+/// steps find BORG_PASSPHRASE/BORG_PASSCOMMAND (field-test bug #04).
+///
+/// Explicit `--profile`: a missing/broken profile is a hard error — the
+/// user asked for it. No `--profile`: native restore stays self-contained
+/// (the day dir is the input), but when a default profile exists and names
+/// an env_file, its secrets are loaded — the same posture `keel run` takes.
+fn load_profile_secrets(profile_ref: Option<&str>) -> Result<()> {
+    let prof = match profile_ref {
+        Some(_) => Some(profile::load(profile_ref)?.1),
+        None => profile::load(None).map(|(_, p)| p).ok(),
+    };
+    let Some(prof) = prof else { return Ok(()) };
+    let Some(envf) = &prof.env_file else { return Ok(()) };
+    // expand_home: under sudo, HOME is /root — `~` must resolve against the
+    // INVOKING user's home (#11, same fix as the run path).
+    let p = profile::expand_home(envf);
+    let keys = profile::load_env_file(&p)?;
+    eprintln!(
+        "env file loaded: {} ({} secret key{})",
+        p.display(),
+        keys.len(),
+        if keys.len() == 1 { "" } else { "s" }
+    );
+    Ok(())
+}
+
 /// Native restore (P8): load the day, render the per-source plan, then
 /// execute it. `--yes` runs straight away; interactively the same
 /// `Proceed? [y/N]` confirm `keel run` uses gates the run; piped/CI
@@ -256,6 +287,10 @@ fn cmd_restore_native(a: &RestoreArgs) -> Result<()> {
         Some(d) => resolve_day_dir(d)?,
         None => resolve_day_dir(&std::env::current_dir().context("no --day given and no cwd")?)?,
     };
+    // #04 (bedroom-pc field test): the borg step needs BORG_PASSPHRASE —
+    // `keel run` loads it from the profile's env_file, restore never did.
+    // Load BEFORE the plan renders so every borg-touching step sees it.
+    load_profile_secrets(a.profile)?;
     let d = restore::load_day(&day)?;
     // 8e.2: the TUI's per-source selection arrives as a JSON file. Read it
     // once, then delete it — it's a one-shot handoff, not a config file.
