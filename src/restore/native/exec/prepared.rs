@@ -19,10 +19,10 @@ use crate::restore::native::{DEFERRED_ENGINES, NativeDay};
 /// `⊘` status lines at runtime — and everything that CAN run proceeds if
 /// the user wishes. Skips are not failures: they never stop the run and
 /// (on their own) never make the exit code non-zero.
-struct Skipped {
-    name: String,
-    engine: String,
-    reason: String,
+pub(crate) struct Skipped {
+    pub(crate) name: String,
+    pub(crate) engine: String,
+    pub(crate) reason: String,
 }
 
 /// Resolved execution: the steps split into deferred (none since 8d — the
@@ -39,6 +39,13 @@ pub(crate) struct Prepared {
 }
 
 impl Prepared {
+    /// 8e.2 (TUI): the confirm overlay needs what `announce` would say —
+    /// the skip list (name/engine/reason) and the runnable count — so the
+    /// user consents BEFORE the run starts (Kyo's root-skip requirement).
+    pub(crate) fn skipped(&self) -> &[Skipped] {
+        &self.skipped
+    }
+
     /// stderr announcement: the non-root fidelity note (when applicable) +
     /// the skip list. The plan itself went to stdout; warnings stay on
     /// stderr so pipes/CI logs keep them separate.

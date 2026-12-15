@@ -10,7 +10,7 @@ use crate::detect::{self, Capability};
 use crate::plan::{self, Plan};
 use crate::profile;
 use crate::tui::fields::FieldId;
-use crate::tui::restoretab::{RestoreDay, RestorePrompt};
+use crate::tui::restoretab::{RestoreConfirm, RestoreDay, RestorePrompt};
 use crate::tui::srcfields::SrcFieldId;
 
 pub(crate) const TABS: [&str; 5] = [" capabilities ", " plan ", " profile ", " log ", " restore "];
@@ -225,6 +225,16 @@ pub(crate) struct State {
     pub(crate) restore: Option<RestoreDay>,
     pub(crate) restore_prompt: Option<RestorePrompt>,
     pub(crate) last_restore_day: Option<PathBuf>,
+    // P8 8e.2 — restore EXECUTION: the confirm overlay (Enter on the
+    // restore tab; carries what `prepare` would skip so the user consents
+    // with full knowledge), the running restore child's pid (for the
+    // process-group interrupt), the interrupt flag, and the payload for
+    // the post-`sudo -v` elevated spawn.
+    pub(crate) restore_confirm: Option<RestoreConfirm>,
+    pub(crate) restore_running: bool,
+    pub(crate) restore_pid: Option<u32>,
+    pub(crate) restore_interrupt: bool,
+    pub(crate) pending_restore_elevated: Option<(PathBuf, PathBuf)> // (day dir, selection file)
 }
 
 impl State {
@@ -273,6 +283,11 @@ impl State {
             restore: None,
             restore_prompt: None,
             last_restore_day: None,
+            restore_confirm: None,
+            restore_running: false,
+            restore_pid: None,
+            restore_interrupt: false,
+            pending_restore_elevated: None,
         };
         st.reload();
         st

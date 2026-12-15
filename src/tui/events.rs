@@ -3,9 +3,10 @@
 //! the child's JSON event protocol.
 
 use std::io::{BufRead, BufReader, Read};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use anyhow::{anyhow, Context, Result};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Line;
@@ -301,6 +302,288 @@ pub(crate) fn spawn_elevated_run(shared: Arc<Mutex<State>>) -> Result<()> {
     Ok(())
 }
 
+// ---- P8 8e.2: the restore child ---------------------------------------------
+
+/// Start a native restore as a CHILD process. Why a child and not an
+/// in-process thread: the runners print (plan render, ✔/✘/⊘ status lines)
+/// and drive indicatif — both would garble the alt screen. The child owns
+/// the terminal-free work; its plain-text output streams into the log tab
+/// here, one styled line per output line.
+///
+/// `sel_file`: the one-shot JSON selection handoff (the TUI wrote it; the
+/// child reads it once, then deletes it). `elevated`: spawn via `sudo --`
+/// (auth already happened via `sudo -v` — stdin is null so a mid-run
+/// prompt can never garble raw mode).
+///
+/// The child gets its OWN process group (`process_group(0)` → pid ==
+/// pgid), so [`interrupt_restore`] can SIGINT/SIGKILL the whole tree —
+/// zstd/tar/btrfs/borg/cp grandchildren included. Under sudo the group
+/// belongs to sudo; sudo's signal forwarding covers the keel child (the
+/// use_pty-sudoers corner is designed around, Kyo verifies at P8).
+///
+/// Never returns Err to the caller — every failure lands in the log (red)
+/// and clears the running flags (#7a philosophy: nothing vanishes).
+pub(crate) fn start_restore(
+    shared: Arc<Mutex<State>>,
+    day_dir: PathBuf,
+    sel_file: PathBuf,
+    elevated: bool,
+) {
+    let exe = match std::env::current_exe() {
+        Ok(e) => e,
+        Err(e) => {
+            fail_restore_log(&shared, &format!("locating own binary: {e}"));
+            return;
+        }
+    };
+    let mut cmd = if elevated {
+        let mut c = Command::new("sudo");
+        c.arg("--").arg(&exe);
+        c
+    } else {
+        Command::new(&exe)
+    };
+    cmd.arg("restore")
+        .arg("--day")
+        .arg(&day_dir)
+        .arg("--native")
+        .arg("--yes")
+        .arg("--selection")
+        .arg(&sel_file);
+    // stdin closed = fail fast; the child never prompts (--yes + the
+    // TUI's confirm already happened).
+    cmd.stdin(Stdio::null());
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // Pure fork-time knob — makes the child a group leader so the
+        // interrupt can signal the whole tree (pid == pgid). Safe fn on
+        // this toolchain (no unsafe needed).
+        cmd.process_group(0);
+    }
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            fail_restore_log(
+                &shared,
+                &format!("spawning restore child: {e}"),
+            );
+            return;
+        }
+    };
+    let pid = child.id();
+    let Some(stdout) = child.stdout.take() else {
+        fail_restore_log(&shared, "restore child: stdout pipe missing");
+        return;
+    };
+    let Some(stderr) = child.stderr.take() else {
+        fail_restore_log(&shared, "restore child: stderr pipe missing");
+        return;
+    };
+
+    // Mark running BEFORE the pump threads exist — a fast child could
+    // otherwise finish (finalizer clears the flags) before this function
+    // returns and re-set them, leaving the UI stuck on RUNNING… (#11 race).
+    {
+        let mut st = shared.lock().expect("state lock");
+        st.running = true;
+        st.restore_running = true;
+        st.restore_pid = Some(pid);
+        st.restore_interrupt = false;
+        // The child's output lands in the log tab — take the user there.
+        st.tab = 3;
+        st.msg = if elevated {
+            "elevated restore started — streaming…".into()
+        } else {
+            "restore started — streaming…".into()
+        };
+    }
+
+    // stdout/stderr pumps: every line becomes a styled log line (EOF ends
+    // the thread — the child closed its output or died).
+    let s2 = shared.clone();
+    let out_join = std::thread::spawn(move || pump_child_output(s2, stdout));
+    let s3 = shared.clone();
+    let err_join = std::thread::spawn(move || pump_child_output(s3, stderr));
+
+    // Finalizer: owns the Child. Joins the pumps (EOF = output done), then
+    // waits for the exit and resolves the outcome. `restore_interrupt` is
+    // read HERE (after the pumps) — the interrupt sets it BEFORE signalling,
+    // so a SIGINT'd child always reports interrupted, not failed.
+    let s4 = shared.clone();
+    std::thread::spawn(move || {
+        let _ = out_join.join();
+        let _ = err_join.join();
+        let interrupted = s4.lock().map(|st| st.restore_interrupt).unwrap_or(false);
+        let status = child.wait();
+        if let Ok(mut st) = s4.lock() {
+            finish_restore(&mut st, status, interrupted);
+        }
+    });
+}
+
+/// One pipe of the restore child → the log tab. Empty lines are dropped;
+/// everything else becomes a styled line (see [`style_restore_line`]).
+fn pump_child_output(shared: Arc<Mutex<State>>, pipe: impl Read) {
+    for line in BufReader::new(pipe).lines() {
+        let Ok(line) = line else { break };
+        if line.trim().is_empty() {
+            continue;
+        }
+        if let Ok(mut st) = shared.lock() {
+            st.events.push(style_restore_line(&line));
+        }
+    }
+}
+
+/// One child output line → a styled log line. The child prints the plan
+/// (dry-run render) and the run's status lines; the announcement (non-root
+/// note, skip list) and anyhow's `Error:` chain come on stderr. Colour by
+/// prefix — anything else stays default so the plan stays readable.
+fn style_restore_line(line: &str) -> Line<'static> {
+    let t = line.trim_start();
+    let style = if t.starts_with('✔') {
+        Style::default().fg(Color::Green)
+    } else if t.starts_with('✘') || t.starts_with("Error:") {
+        Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
+    } else if t.starts_with('⊘') {
+        Style::default().fg(Color::Yellow)
+    } else if t.starts_with('▶') || t.starts_with('▸') {
+        Style::default().fg(Color::Cyan)
+    } else if t.starts_with("warning:") || t.starts_with("WARN") {
+        Style::default().fg(Color::Yellow)
+    } else if t.starts_with("note:") || t.starts_with("hint:") {
+        Style::default().fg(Color::DarkGray)
+    } else if t.starts_with("restored:") {
+        Style::default().add_modifier(Modifier::BOLD)
+    } else {
+        Style::default()
+    };
+    Line::styled(format!("   {line}"), style)
+}
+
+/// End-of-restore finalization (the finalizer thread owns this). Kyo's
+/// exit-code principle: interrupted = PARTIAL, non-zero, NO rollback —
+/// whatever landed stays (a half-restored system is the user's call to
+/// finish or redo, not keel's to unwind). Ok = complete; anything else =
+/// errors (the per-source ✘ lines above already say which).
+pub(crate) fn finish_restore(
+    st: &mut State,
+    status: std::io::Result<std::process::ExitStatus>,
+    interrupted: bool,
+) {
+    st.restore_running = false;
+    st.restore_pid = None;
+    st.running = false;
+    if interrupted {
+        st.events.push(Line::styled(
+            "   ⚠ restore interrupted — PARTIAL (no rollback; whatever landed stays)".to_string(),
+            Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+        ));
+        st.run_done = Some(false);
+        st.msg = "restore interrupted — partial — see log".into();
+        return;
+    }
+    match status {
+        Ok(s) if s.success() => {
+            st.events
+                .push(Line::styled("   ✔ restore complete", Style::default().fg(Color::Green)));
+            st.run_done = Some(true);
+            st.msg = "restore complete ✔ — see log".into();
+        }
+        Ok(s) => {
+            st.events.push(Line::styled(
+                format!("   ✘ restore finished with errors — exit {s}"),
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            ));
+            st.run_done = Some(false);
+            st.msg = "restore finished with errors ✘ — see log".into();
+        }
+        Err(e) => {
+            st.events.push(Line::styled(
+                format!("   ✘ restore: waiting for the child failed: {e}"),
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            ));
+            st.run_done = Some(false);
+            st.msg = "restore finished with errors ✘ — see log".into();
+        }
+    }
+}
+
+/// Restore failed to START (spawn/pipes) — red note in the log, flags
+/// cleared, message set. Same philosophy as [`fail_log`] (#11): nothing
+/// vanishes silently.
+fn fail_restore_log(shared: &Arc<Mutex<State>>, text: &str) {
+    if let Ok(mut st) = shared.lock() {
+        st.events.push(Line::styled(
+            format!("   ✘ {text}"),
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        ));
+        st.restore_running = false;
+        st.restore_pid = None;
+        st.running = false;
+        st.msg = "restore failed to start — see log".into();
+    }
+}
+
+/// 8e.2: interrupt the running restore — SIGINT the child AND its process
+/// group (spawned with `process_group(0)`: pid == pgid, so the group kill
+/// also catches the zstd/tar/btrfs/borg/cp grandchildren). A child that
+/// ignores SIGINT gets SIGKILL after 2 s (watchdog thread).
+///
+/// PID-reuse note: between the SIGINT and the watchdog's check, the pid
+/// could theoretically be recycled — the window is microseconds and the
+/// consequence (signalling an unrelated process) is the accepted trade-off
+/// of every hand-rolled killer. No libc dep: `kill` is declared as raw FFI
+/// (libc is always linked on Linux/BSD — the crate is Linux/BSD-only).
+pub(crate) fn interrupt_restore(shared: &Arc<Mutex<State>>) {
+    let pid = {
+        let mut st = shared.lock().expect("state lock");
+        st.restore_interrupt = true;
+        st.restore_pid
+    };
+    let Some(pid) = pid else { return; };
+    #[cfg(unix)]
+    {
+        // SAFETY: libc kill — the pid was live a moment ago; signalling a
+        // dead pid just returns ESRCH (ignored).
+        unsafe {
+            kill(pid as i32, SIGINT);
+            kill(-(pid as i32), SIGINT);
+        }
+        // Watchdog: 2 s for SIGINT to land; a child still running then
+        // ignores signals or sits in an uninterruptible syscall → SIGKILL
+        // the whole group.
+        let s = shared.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(2));
+            let still = s.lock().map(|st| st.restore_running).unwrap_or(false);
+            if still {
+                // SAFETY: same as above — the flags said this pid was the
+                // restore child (or was, microseconds ago).
+                unsafe {
+                    kill(pid as i32, SIGKILL);
+                    kill(-(pid as i32), SIGKILL);
+                }
+            }
+        });
+    }
+    if let Ok(mut st) = shared.lock() {
+        st.msg = "interrupting the restore… (SIGINT; SIGKILL after 2 s if it ignores)".into();
+    }
+}
+
+#[cfg(unix)]
+extern "C" {
+    fn kill(pid: i32, sig: i32) -> i32;
+}
+#[cfg(unix)]
+const SIGINT: i32 = 2;
+#[cfg(unix)]
+const SIGKILL: i32 = 9;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -430,5 +713,76 @@ mod tests {
         finish_run(&mut st, &ok);
         assert_eq!(st.run_done, Some(true));
         assert!(st.msg.contains("✔"), "got: {}", st.msg);
+    }
+
+    // ---- 8e.2: restore finalization + log styling --------------------------
+
+    fn restore_state() -> State {
+        let mut st = State::new(None);
+        st.running = true;
+        st.restore_running = true;
+        st.restore_pid = Some(4242);
+        st
+    }
+
+    fn events_text(st: &State) -> String {
+        st.events.iter().map(line_text).collect::<Vec<_>>().join("\n")
+    }
+
+    /// Interrupted = PARTIAL: non-zero outcome, flags cleared, NO rollback
+    /// (Kyo's exit-code principle — whatever landed stays).
+    #[test]
+    fn finish_restore_interrupted_is_partial() {
+        let ok = std::process::Command::new("true").status().unwrap();
+        let mut st = restore_state();
+        finish_restore(&mut st, Ok(ok), true);
+        assert!(!st.restore_running && !st.running && st.restore_pid.is_none());
+        assert_eq!(st.run_done, Some(false));
+        let text = events_text(&st);
+        assert!(text.contains("interrupted — PARTIAL"), "{text}");
+        assert!(st.msg.contains("interrupted"), "{}", st.msg);
+    }
+
+    /// Ok-success / Ok-failure / wait-error — each lands its own line +
+    /// run_done; the flags are ALWAYS cleared.
+    #[test]
+    fn finish_restore_outcomes() {
+        let ok = std::process::Command::new("true").status().unwrap();
+        let mut st = restore_state();
+        finish_restore(&mut st, Ok(ok), false);
+        assert_eq!(st.run_done, Some(true));
+        assert!(events_text(&st).contains("restore complete"));
+
+        let bad = std::process::Command::new("false").status().unwrap();
+        let mut st = restore_state();
+        finish_restore(&mut st, Ok(bad), false);
+        assert_eq!(st.run_done, Some(false));
+        let text = events_text(&st);
+        assert!(text.contains("finished with errors — exit"), "{text}");
+
+        let mut st = restore_state();
+        finish_restore(&mut st, Err(std::io::Error::new(std::io::ErrorKind::Other, "wait broke")), false);
+        assert_eq!(st.run_done, Some(false));
+        assert!(events_text(&st).contains("waiting for the child failed"));
+    }
+
+    /// Log styling by prefix: the child's status lines get their colours,
+    /// everything else stays default (the plan stays readable).
+    #[test]
+    fn style_restore_line_colors_by_prefix() {
+        // ratatui 0.29: `Line::styled` sets the LINE-level style (spans stay
+        // default; they're patched at render time) — assert on `line.style`.
+        let fg = |l: &str| style_restore_line(l).style.fg;
+        assert_eq!(fg("   ✔ root restored"), Some(Color::Green));
+        assert_eq!(fg("    ✔ ok"), Some(Color::Green), "leading space trimmed");
+        assert_eq!(fg("✘ home failed"), Some(Color::Red));
+        assert_eq!(fg("Error: boom"), Some(Color::Red));
+        assert_eq!(fg("⊘ home skipped — needs root"), Some(Color::Yellow));
+        assert_eq!(fg("▶ root …"), Some(Color::Cyan));
+        assert_eq!(fg("warning: something"), Some(Color::Yellow));
+        assert_eq!(fg("note: hint-ish"), Some(Color::DarkGray));
+        assert_eq!(fg("keel restore --native — plan for /x"), None, "plain stays default");
+        let done = style_restore_line("restored: /home");
+        assert!(done.style.add_modifier.contains(Modifier::BOLD));
     }
 }

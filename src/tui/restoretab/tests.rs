@@ -304,3 +304,197 @@ fn non_day_dir_rejected() {
     assert!(s.msg.contains("manifest.yaml"), "{}", s.msg);
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// Set the target override for the source under the cursor via the edit
+/// prompt (clears the prefill first, like a user would).
+fn set_target(s: &mut State, text: &str) {
+    restore_begin_target_edit(s);
+    let p = s.restore_prompt.as_mut().unwrap();
+    p.chars.clear();
+    p.cursor = 0;
+    for c in text.chars() {
+        let p = s.restore_prompt.as_mut().unwrap();
+        p.chars.insert(p.cursor, c);
+        p.cursor += 1;
+    }
+    restore_prompt_submit(s);
+    assert!(s.restore_prompt.is_none());
+}
+
+/// 8e.2: the child's selection — included sources only, active method +
+/// target override; bare-metal never appears.
+#[test]
+fn selection_from_day_covers_included_only() {
+    let day = synth("selfrom", MANIFEST, FILES);
+    let mut s = st();
+    loaded(&mut s, &day);
+    restore_toggle(&mut s); // root out (cursor starts on its source row)
+    let sel = selection_from_day(s.restore.as_ref().unwrap());
+    let names: Vec<&str> = sel.iter().map(|x| x.name.as_str()).collect();
+    assert_eq!(names, vec!["home", "creds"], "root out, gpt (bare-metal) never in");
+    assert_eq!(sel[0].method, "tar");
+    assert_eq!(sel[0].target, None, "None = captured path");
+    // target override rides along
+    cursor_to_source(&mut s, 1); // home
+    set_target(&mut s, "mnt/rescue");
+    let sel = selection_from_day(s.restore.as_ref().unwrap());
+    assert_eq!(sel[0].target, Some(PathBuf::from("mnt/rescue")));
+    std::fs::remove_dir_all(&day).ok();
+}
+
+/// The handoff file: unique path per write, JSON round trip, pretty.
+#[test]
+fn write_selection_file_roundtrip() {
+    let sel = vec![
+        SelectedSource { name: "root".into(), method: "tar".into(), target: Some(PathBuf::from("/mnt/x")) },
+        SelectedSource { name: "creds".into(), method: "plain".into(), target: None },
+    ];
+    let p1 = write_selection_file(sel.clone()).unwrap();
+    let p2 = write_selection_file(sel.clone()).unwrap();
+    assert_ne!(p1, p2, "unique per write (pid + nanos)");
+    let json = std::fs::read_to_string(&p1).unwrap();
+    let back: SelectionFile = serde_json::from_str(&json).unwrap();
+    assert_eq!(back.sources, sel);
+    assert!(json.contains('\n'), "pretty-printed for inspection");
+    std::fs::remove_file(&p1).ok();
+    std::fs::remove_file(&p2).ok();
+}
+
+/// Spawn inputs: None until a day is loaded; then day dir + selection.
+#[test]
+fn restore_spawn_inputs_needs_a_day() {
+    let mut s = st();
+    assert!(restore_spawn_inputs(&s).is_none());
+    let day = synth("spawn", MANIFEST, FILES);
+    loaded(&mut s, &day);
+    let (dir, sel) = restore_spawn_inputs(&s).unwrap();
+    assert_eq!(dir, day);
+    assert_eq!(sel.len(), 3, "root, home, creds included by default");
+    std::fs::remove_dir_all(&day).ok();
+}
+
+/// Confirm-overlay keys: y/elevate/s/n decisions, with and without root
+/// on the table; cancel clears the overlay and says nothing ran.
+#[test]
+fn restore_confirm_key_decisions() {
+    let mut s = st();
+    let confirm = |offer_root: bool| RestoreConfirm {
+        included: vec![("root".into(), "tar".into(), "/".into())],
+        skipped: vec![("home".into(), "tar".into(), "not writable".into())],
+        offer_root,
+        sudo_note: false,
+    };
+    // root on the table (non-root user, something skipped)
+    s.restore_confirm = Some(confirm(true));
+    assert!(matches!(restore_confirm_key(&mut s, KeyCode::Char('y')), ConfirmKeyResult::Elevate));
+    assert!(matches!(restore_confirm_key(&mut s, KeyCode::Char('s')), ConfirmKeyResult::Spawn));
+    assert!(matches!(restore_confirm_key(&mut s, KeyCode::Char('n')), ConfirmKeyResult::Stay));
+    assert!(s.restore_confirm.is_none(), "cancel clears the overlay");
+    assert!(s.msg.contains("cancelled"), "{}", s.msg);
+    // no root on the table: y spawns, s is a no-op with a message
+    s.restore_confirm = Some(confirm(false));
+    assert!(matches!(restore_confirm_key(&mut s, KeyCode::Char('y')), ConfirmKeyResult::Spawn));
+    s.restore_confirm = Some(confirm(false));
+    assert!(matches!(restore_confirm_key(&mut s, KeyCode::Char('s')), ConfirmKeyResult::Stay));
+    assert!(s.msg.contains("no root option"), "{}", s.msg);
+    // Esc cancels too
+    s.restore_confirm = Some(confirm(true));
+    assert!(matches!(restore_confirm_key(&mut s, KeyCode::Esc), ConfirmKeyResult::Stay));
+    assert!(s.restore_confirm.is_none());
+}
+
+/// Enter guards: no day / nothing selected / already running — each with
+/// its own message; the overlay never opens on a guard.
+#[test]
+fn begin_confirm_guards() {
+    let mut s = st();
+    restore_begin_confirm(&mut s);
+    assert!(s.msg.contains("no day loaded"), "{}", s.msg);
+    assert!(s.restore_confirm.is_none());
+
+    let day = synth("guards", MANIFEST, FILES);
+    loaded(&mut s, &day);
+    // toggle every includable source out (root, home, creds)
+    for idx in 0..3 {
+        cursor_to_source(&mut s, idx);
+        restore_toggle(&mut s);
+    }
+    restore_begin_confirm(&mut s);
+    assert!(s.msg.contains("nothing selected"), "{}", s.msg);
+    assert!(s.restore_confirm.is_none());
+    // the running guard wins over everything
+    s.restore_running = true;
+    restore_begin_confirm(&mut s);
+    assert!(s.msg.contains("already running"), "{}", s.msg);
+    std::fs::remove_dir_all(&day).ok();
+}
+
+/// Happy path: Enter prepares the selection (targets probed as the current
+/// uid) and the overlay lists included + skipped. `/proc/...` targets are
+/// never creatable (even as root) → deterministic skip; a borg source in
+/// the selection sets sudo_note when not root.
+#[test]
+fn begin_confirm_happy_and_skip_listing() {
+    let ok_target = std::env::temp_dir().join(format!("keel-8e-ok-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&ok_target);
+    let repo = std::env::temp_dir().join(format!("keel-8e-borgrepo-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&repo);
+    std::fs::create_dir_all(&repo).unwrap();
+    let manifest = format!(
+        "\
+host: testbox
+completed_utc: 2026-12-14T22:00:00Z
+complete: true
+entries:
+- name: ok
+  source: /srv/ok
+  category: data
+  kind: tree
+  methods:
+  - engine: tar
+    ok: true
+    stream_rel: ok.tar.zst
+    raw_bytes: 64
+- name: locked
+  source: /srv/locked
+  category: data
+  kind: tree
+  methods:
+  - engine: tar
+    ok: true
+    stream_rel: locked.tar.zst
+    raw_bytes: 64
+- name: borgsrc
+  source: /srv/borgsrc
+  category: data
+  kind: tree
+  methods:
+  - engine: borg
+    ok: true
+    stream_rel: null
+    archive: borgsrc-2026-12-14
+    repo: {repo}
+",
+        repo = repo.display()
+    );
+    let day = synth("confirm", &manifest, &["ok.tar.zst", "locked.tar.zst"]);
+    let mut s = st();
+    loaded(&mut s, &day);
+    // target overrides: ok → temp (runnable everywhere), locked → /proc
+    // (never creatable, even as root), borgsrc keeps its captured path.
+    cursor_to_source(&mut s, 0);
+    set_target(&mut s, &ok_target.to_string_lossy());
+    cursor_to_source(&mut s, 1);
+    set_target(&mut s, "/proc/keel-restore-test-skip");
+    restore_begin_confirm(&mut s);
+    let c = s.restore_confirm.as_ref().expect("overlay open");
+    assert_eq!(c.included.len(), 3, "all three included");
+    assert!(c.skipped.iter().any(|x| x.0 == "locked"), "proc target skipped: {:?}", c.skipped);
+    assert!(!c.skipped.iter().any(|x| x.0 == "ok"), "temp target runnable");
+    assert_eq!(c.offer_root, !s.is_root && !c.skipped.is_empty());
+    assert_eq!(c.sudo_note, !s.is_root, "borg in selection + not root");
+    assert!(s.msg.contains("confirm"), "{}", s.msg);
+    std::fs::remove_dir_all(&day).ok();
+    std::fs::remove_dir_all(&ok_target).ok();
+    std::fs::remove_dir_all(&repo).ok();
+}

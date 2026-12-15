@@ -118,6 +118,12 @@ enum Cmd {
         /// squashfs, tar, borg, plain)
         #[arg(long, value_name = "ENGINE")]
         method: Option<String>,
+        /// Native: a per-source selection file (JSON) — the TUI restore tab
+        /// writes one listing exactly which sources restore with which
+        /// method/target. Mutually exclusive with --source/--method/
+        /// --target-dir. The child reads it once, then deletes it.
+        #[arg(long, value_name = "FILE")]
+        selection: Option<std::path::PathBuf>,
         /// Native: skip the confirmation prompt and execute immediately
         #[arg(short = 'y', long)]
         yes: bool,
@@ -134,7 +140,7 @@ fn main() -> Result<()> {
         Some(Cmd::Run { dry_run, yes, json_events }) => {
             cmd_run(cli.profile.as_deref(), dry_run, yes, json_events)
         }
-        Some(Cmd::Restore { day, out, emit_script, native, target_dir, source, method, yes }) => {
+        Some(Cmd::Restore { day, out, emit_script, native, target_dir, source, method, selection, yes }) => {
             cmd_restore(&RestoreArgs {
                 day: day.as_deref(),
                 out: out.as_deref(),
@@ -143,6 +149,7 @@ fn main() -> Result<()> {
                 target_dir: target_dir.as_deref(),
                 source: source.as_deref(),
                 method: method.as_deref(),
+                selection: selection.as_deref(),
                 yes,
             })
         }
@@ -158,6 +165,7 @@ struct RestoreArgs<'a> {
     target_dir: Option<&'a std::path::Path>,
     source: Option<&'a str>,
     method: Option<&'a str>,
+    selection: Option<&'a std::path::Path>,
     yes: bool,
 }
 
@@ -248,10 +256,24 @@ fn cmd_restore_native(a: &RestoreArgs) -> Result<()> {
         None => resolve_day_dir(&std::env::current_dir().context("no --day given and no cwd")?)?,
     };
     let d = restore::load_day(&day)?;
+    // 8e.2: the TUI's per-source selection arrives as a JSON file. Read it
+    // once, then delete it — it's a one-shot handoff, not a config file.
+    let selection = match a.selection {
+        Some(p) => {
+            let raw = std::fs::read_to_string(p)
+                .with_context(|| format!("reading --selection {}", p.display()))?;
+            let sf: restore::native::dryrun::SelectionFile = serde_json::from_str(&raw)
+                .with_context(|| format!("parsing --selection {}", p.display()))?;
+            let _ = std::fs::remove_file(p);
+            Some(sf.sources)
+        }
+        None => None,
+    };
     let opts = restore::native::dryrun::NativeOpts {
         target_dir: a.target_dir.map(std::path::Path::to_path_buf),
         source: a.source.map(str::to_string),
         method: a.method.map(str::to_string),
+        selection,
     };
     let text = restore::native::dryrun::render(&d, &opts)?;
     println!("{text}");

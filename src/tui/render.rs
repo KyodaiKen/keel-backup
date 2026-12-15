@@ -101,6 +101,12 @@ pub(crate) fn render(f: &mut Frame, st: &State) {
         crate::tui::restoretab::render_restore_prompt(f, st, chunks[1]);
     }
 
+    // P8 8e.2: the restore confirm overlay (what will run / what gets
+    // skipped for lack of root / y·s·n keys) — on top of the prompt.
+    if st.restore_confirm.is_some() {
+        crate::tui::restoretab::render_restore_confirm(f, st, chunks[1]);
+    }
+
     let profile_s = match &st.profile {
         Some((pp, p)) => format!("{} ({})", p.name, pp.display()),
         None => "— no profile —".to_string(),

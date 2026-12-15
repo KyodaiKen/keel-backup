@@ -72,6 +72,12 @@ struct Step {
 ///   printed before the run already said so) and KEEPS deferred engines as
 ///   steps — `execute` reports them as deferred instead of killing the run.
 fn build_steps(day: &NativeDay, opts: &NativeOpts) -> Result<Vec<Step>> {
+    dryrun::validate_opts(opts)?;
+    // 8e.2: the TUI's per-source selection replaces the CLI flags entirely
+    // — every entry is resolved (and re-validated) against the day on disk.
+    if let Some(sel) = &opts.selection {
+        return build_steps_selected(day, sel);
+    }
     let sel_idx = match &opts.source {
         Some(s) => Some(dryrun::resolve_source(day, s)?),
         None => None,
@@ -137,6 +143,78 @@ fn build_steps(day: &NativeDay, opts: &NativeOpts) -> Result<Vec<Step>> {
             engine: m.engine.clone(),
             payload: m.payload.clone(),
             target: PathBuf::from(dryrun::target_of(src, opts)),
+            subvol: src.subvol.clone(),
+            repo: m.repo.clone(),
+            archive: m.archive.clone(),
+            kind: src.kind.clone(),
+            raw_total: m.raw_bytes,
+        });
+    }
+    Ok(steps)
+}
+
+/// The selection branch of `build_steps` (8e.2): one step per selection
+/// entry, resolved by name against the day and re-validated exactly like
+/// the explicit `--source --method` path (the file may be stale — a
+/// hand-edited selection or a day changed under the TUI). Duplicate names
+/// would restore the same source twice — rejected.
+fn build_steps_selected(day: &NativeDay, sel: &[dryrun::SelectedSource]) -> Result<Vec<Step>> {
+    let mut steps = Vec::new();
+    let mut seen: Vec<&str> = Vec::new();
+    for s in sel {
+        if seen.contains(&s.name.as_str()) {
+            bail!("selection: source '{}' listed twice", s.name);
+        }
+        seen.push(&s.name);
+        let src = day
+            .sources
+            .iter()
+            .find(|x| x.name == s.name)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "selection: no source '{}' in this day — options: {}",
+                    s.name,
+                    day.sources.iter().map(|x| x.name.as_str()).collect::<Vec<_>>().join(", ")
+                )
+            })?;
+        if src.bare_metal {
+            bail!(
+                "selection: '{}' is a bare-metal item (gpt/efi) — RESTORE.sh territory, native restore has nothing to do here",
+                src.name
+            );
+        }
+        let m = src
+            .methods
+            .iter()
+            .find(|m| m.engine == s.method)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "selection: source '{}' has no method '{}' — options: {}",
+                    src.name,
+                    s.method,
+                    src.methods.iter().map(|m| m.engine.as_str()).collect::<Vec<_>>().join(", ")
+                )
+            })?;
+        if !m.ok {
+            bail!(
+                "source '{}': method {} failed at backup time{}",
+                src.name,
+                m.engine,
+                m.error.as_deref().map(|e| format!(" ({e})")).unwrap_or_default()
+            );
+        }
+        if !m.payload_present {
+            bail!("source '{}': method {} — payload missing (pruned?)", src.name, m.engine);
+        }
+        let target = s
+            .target
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(&src.captured));
+        steps.push(Step {
+            name: src.name.clone(),
+            engine: m.engine.clone(),
+            payload: m.payload.clone(),
+            target,
             subvol: src.subvol.clone(),
             repo: m.repo.clone(),
             archive: m.archive.clone(),
@@ -529,5 +607,73 @@ entries:
         execute(&d, &NativeOpts { target_dir: Some(dest.clone()), ..Default::default() }).expect("squashfs restore failed");
         assert_tree_eq(&tree, &dest);
         std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// 8e.2: the selection-file branch — one step per entry, resolved by
+    /// name; the selection's method (not the preferred pick) and the
+    /// per-source target override win; captured path is the fallback.
+    #[test]
+    fn build_steps_selected_happy() {
+        let day = synth("selhappy", &full_manifest(), ALL_FILES);
+        let d = load_day(&day).unwrap();
+        let sel = vec![
+            dryrun::SelectedSource { name: "root".into(), method: "tar".into(), target: None },
+            dryrun::SelectedSource { name: "home".into(), method: "tar".into(), target: Some(PathBuf::from("/mnt/rescue/home")) },
+            dryrun::SelectedSource { name: "creds".into(), method: "plain".into(), target: None },
+        ];
+        let steps = build_steps(&d, &NativeOpts { selection: Some(sel), ..Default::default() }).unwrap();
+        assert_eq!(steps.len(), 3);
+        assert_eq!(steps[0].engine, "tar", "the selection's method, not the preferred btrfs-send");
+        assert_eq!(steps[0].target, PathBuf::from("/"), "None = captured path");
+        assert_eq!(steps[1].target, PathBuf::from("/mnt/rescue/home"));
+        assert_eq!(steps[2].engine, "plain");
+        // mutual exclusion is checked before anything else
+        let one = || vec![dryrun::SelectedSource { name: "root".into(), method: "tar".into(), target: None }];
+        let err = build_steps(&d, &NativeOpts { selection: Some(one()), source: Some("1".into()), ..Default::default() }).unwrap_err();
+        assert!(err.to_string().contains("--selection cannot be combined"), "{err}");
+        std::fs::remove_dir_all(&day).ok();
+    }
+
+    /// Every stale-selection failure mode bails with a naming message —
+    /// the child must never restore something the user didn't pick.
+    #[test]
+    fn build_steps_selected_bails() {
+        let day = synth("selbail", &full_manifest(), ALL_FILES);
+        let d = load_day(&day).unwrap();
+        let one = |name: &str, method: &str| {
+            vec![dryrun::SelectedSource { name: name.into(), method: method.into(), target: None }]
+        };
+        // unknown name — options listed
+        let err = build_steps(&d, &NativeOpts { selection: Some(one("nope", "tar")), ..Default::default() }).unwrap_err();
+        assert!(err.to_string().contains("no source 'nope'"), "{err}");
+        assert!(err.to_string().contains("root"), "options listed: {err}");
+        // duplicate name would restore the same source twice
+        let dup = vec![
+            dryrun::SelectedSource { name: "root".into(), method: "tar".into(), target: None },
+            dryrun::SelectedSource { name: "root".into(), method: "tar".into(), target: None },
+        ];
+        let err = build_steps(&d, &NativeOpts { selection: Some(dup), ..Default::default() }).unwrap_err();
+        assert!(err.to_string().contains("listed twice"), "{err}");
+        // unknown method on the source
+        let err = build_steps(&d, &NativeOpts { selection: Some(one("root", "borg")), ..Default::default() }).unwrap_err();
+        assert!(err.to_string().contains("has no method 'borg'"), "{err}");
+        // bare-metal
+        let err = build_steps(&d, &NativeOpts { selection: Some(one("gpt", "plain")), ..Default::default() }).unwrap_err();
+        assert!(err.to_string().contains("bare-metal"), "{err}");
+        // payload pruned
+        let err = build_steps(&d, &NativeOpts { selection: Some(one("gone", "tar")), ..Default::default() }).unwrap_err();
+        assert!(err.to_string().contains("payload missing"), "{err}");
+        // method failed at backup time
+        let manifest = full_manifest().replace(
+            "  - engine: tar\n    ok: true\n    stream_rel: home/home.tar.zst\n    raw_bytes: 2048\n",
+            "  - engine: tar\n    ok: false\n    error: disk full\n    stream_rel: home/home.tar.zst\n",
+        );
+        let day2 = synth("selfailed", &manifest, ALL_FILES);
+        let d2 = load_day(&day2).unwrap();
+        let err = build_steps(&d2, &NativeOpts { selection: Some(one("home", "tar")), ..Default::default() }).unwrap_err();
+        assert!(err.to_string().contains("failed at backup time"), "{err}");
+        assert!(err.to_string().contains("disk full"), "{err}");
+        std::fs::remove_dir_all(&day).ok();
+        std::fs::remove_dir_all(&day2).ok();
     }
 }

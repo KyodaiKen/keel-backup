@@ -11,7 +11,7 @@ use crossterm::terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScree
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 use crate::profile;
-use crate::tui::events::{elevate_auth, finish_run, spawn_elevated_run, spawn_run};
+use crate::tui::events::{elevate_auth, finish_run, interrupt_restore, spawn_elevated_run, spawn_run, start_restore};
 use crate::tui::field_editor::{apply_field_edit, open_field_editor};
 use crate::tui::fields::{FieldId, field_value, visible_fields};
 use crate::tui::profile_save::{save_profile, save_profile_named};
@@ -19,8 +19,9 @@ use crate::tui::profiles::{create_profile_named, open_picker, open_switcher, pic
 use crate::tui::plantab::{plan_down, plan_toggle, plan_up};
 use crate::tui::render::render;
 use crate::tui::restoretab::{
-    open_restore_day_prompt, restore_begin_target_edit, restore_cycle_method, restore_down,
-    restore_prompt_submit, restore_reload_day, restore_toggle, restore_up,
+    open_restore_day_prompt, restore_begin_confirm, restore_begin_target_edit, restore_confirm_key,
+    restore_cycle_method, restore_down, restore_prompt_submit, restore_reload_day, restore_spawn_inputs,
+    restore_toggle, restore_up, write_selection_file, ConfirmKeyResult,
 };
 use crate::tui::srcdrill::{apply_src_field_edit, apply_src_list_edit, back_from_source, begin_src_edit, drill_into_source};
 use crate::tui::srcfields::src_fields;
@@ -72,8 +73,20 @@ pub fn run_app(profile_ref: Option<String>) -> Result<()> {
                 // confirmation). The State survives the teardown, so nothing
                 // is lost. On failure, elevate_auth already logged the
                 // reason — the loop just re-enters with the note visible.
+                //
+                // 8e.2: the elevation may be for a RESTORE (the selection
+                // file is stashed in `pending_restore_elevated`) — run_loop
+                // checks that FIRST, so pending_elevated (the backup run)
+                // must stay clear while a restore payload is pending.
                 if elevate_auth(&shared) {
-                    shared.lock().expect("state lock").pending_elevated = true;
+                    let mut st = shared.lock().expect("state lock");
+                    if st.pending_restore_elevated.is_none() {
+                        st.pending_elevated = true;
+                    }
+                } else {
+                    // Auth failed — drop the restore payload (the reason is
+                    // already in the log via fail_log).
+                    shared.lock().expect("state lock").pending_restore_elevated = None;
                 }
             }
         }
@@ -85,6 +98,19 @@ pub(crate) fn run_loop(
     shared: &Arc<Mutex<State>>,
 ) -> Result<LoopAction> {
     loop {
+        // P8 8e.2: `sudo -v` succeeded for a RESTORE — spawn the elevated
+        // restore child (the selection file was written before the terminal
+        // went to sudo). Checked BEFORE pending_elevated: run_app only sets
+        // pending_elevated when no restore payload is pending.
+        let restore_payload = {
+            let mut st = shared.lock().expect("state lock");
+            st.pending_restore_elevated.take()
+        };
+        if let Some((day_dir, sel_file)) = restore_payload {
+            start_restore(shared.clone(), day_dir, sel_file, true);
+            continue;
+        }
+
         // #11: `sudo -v` succeeded and run_app re-entered the loop — start
         // the elevated run now (no second confirmation).
         let want_elevated = {
@@ -604,9 +630,52 @@ pub(crate) fn run_loop(
             continue;
         }
 
+        // P8 8e.2: the restore confirm overlay — swallows its own keys
+        // (house pattern). y = start (elevating via `sudo -v` first when
+        // root is on the table), s = start unprivileged, n/Esc = cancel
+        // (consent-abort: nothing ran).
+        if st.restore_confirm.is_some() {
+            let action = restore_confirm_key(&mut st, ev.code);
+            if let ConfirmKeyResult::Stay = action {
+                continue;
+            }
+            let Some((day_dir, sel)) = restore_spawn_inputs(&st) else {
+                st.msg = "no day loaded — press d first".into();
+                st.restore_confirm = None;
+                continue;
+            };
+            let sel_file = match write_selection_file(sel) {
+                Ok(f) => f,
+                Err(e) => {
+                    st.msg = format!("selection file: {e:#}");
+                    continue;
+                }
+            };
+            st.restore_confirm = None;
+            if matches!(action, ConfirmKeyResult::Elevate) {
+                // Root is on the table: hand the terminal to `sudo -v`
+                // (clean prompt), then run_loop re-enters and spawns the
+                // elevated child from the stashed payload.
+                st.pending_restore_elevated = Some((day_dir, sel_file));
+                drop(st);
+                return Ok(LoopAction::Elevate);
+            }
+            let shared_c = shared.clone();
+            drop(st);
+            start_restore(shared_c, day_dir, sel_file, false);
+            continue;
+        }
+
         // P8 8e: restore-tab keys (tab 5). Consumed keys stop here; the
         // rest (1-5, q, s, Ctrl+C …) fall through to the global match.
         if st.tab == 4 {
+            // P8 8e.2: while a restore child runs the tab is a spectator —
+            // its output streams to the log tab; the interrupt is
+            // Ctrl+C/q twice (the global arms handle that).
+            if st.restore_running {
+                st.msg = "restore running — Ctrl+C (or q) twice to interrupt".into();
+                continue;
+            }
             let handled = match ev.code {
                 KeyCode::Up => { restore_up(&mut st); true }
                 KeyCode::Down => { restore_down(&mut st); true }
@@ -630,6 +699,11 @@ pub(crate) fn run_loop(
                     restore_reload_day(&mut st);
                     true
                 }
+                // Some terminals/SSH stacks report Enter as CR/LF — accept all.
+                KeyCode::Enter | KeyCode::Char('\r') | KeyCode::Char('\n') => {
+                    restore_begin_confirm(&mut st);
+                    true
+                }
                 _ => false,
             };
             if handled {
@@ -639,6 +713,21 @@ pub(crate) fn run_loop(
 
         // quit handling (double-press guard while running)
         if ev.code == KeyCode::Char('q') || ev.code == KeyCode::Esc {
+            // P8 8e.2: a running RESTORE is interrupted, not abandoned —
+            // quitting would SIGPIPE the child mid-restore (its pipes die
+            // with the UI). First q/Esc arms, second interrupts the child
+            // and STAYS in the TUI.
+            if st.restore_running {
+                if !st.quit_confirm {
+                    st.quit_confirm = true;
+                    st.msg = "interrupt the running restore? press q again to confirm".into();
+                    continue;
+                }
+                st.quit_confirm = false;
+                drop(st);
+                interrupt_restore(shared);
+                continue;
+            }
             if st.running && !st.quit_confirm {
                 st.quit_confirm = true;
                 st.msg = "abort the running backup? press q again to confirm, any key to cancel".into();
@@ -662,7 +751,15 @@ pub(crate) fn run_loop(
             st.quit_confirm = false;
             continue;
         }
-        st.quit_confirm = false;
+        // Any key cancels a pending arm — EXCEPT Ctrl+C itself: the
+        // double-press interrupt guard (restore AND backup) must survive
+        // its own arming key, or the second Ctrl+C re-arms instead of
+        // firing (8e.2 smoke caught exactly that).
+        let is_ctrl_c = ev.code == KeyCode::Char('c')
+            && ev.modifiers.contains(crossterm::event::KeyModifiers::CONTROL);
+        if !is_ctrl_c {
+            st.quit_confirm = false;
+        }
 
         // confirmation layer
         if st.confirm_start {
@@ -815,6 +912,19 @@ pub(crate) fn run_loop(
                 }
             }
             KeyCode::Char('c') if ev.modifiers.contains(crossterm::event::KeyModifiers::CONTROL) => {
+                // P8 8e.2: same as q/Esc — interrupt the restore, don't
+                // abandon it (see the quit-handling comment above).
+                if st.restore_running {
+                    if !st.quit_confirm {
+                        st.quit_confirm = true;
+                        st.msg = "interrupt the running restore? press Ctrl+C again to confirm".into();
+                        continue;
+                    }
+                    st.quit_confirm = false;
+                    drop(st);
+                    interrupt_restore(shared);
+                    continue;
+                }
                 if st.running && !st.quit_confirm {
                     st.quit_confirm = true;
                     st.msg = "abort the running backup? press Ctrl+C again to confirm".into();

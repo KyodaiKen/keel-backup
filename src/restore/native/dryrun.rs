@@ -8,19 +8,56 @@
 //! (gen/content.rs), so the dry-run never lies about the pipeline shape.
 
 use anyhow::{bail, Result};
+use serde::{Deserialize, Serialize};
 
 use super::{NativeDay, NativeMethod, NativeSource};
+
+/// One source inside a [`SelectionFile`]: the TUI restore tab's per-source
+/// pick — which method to use and an optional target override. The child
+/// (`keel restore --native --selection <FILE>`) re-resolves every entry
+/// against the day on disk, so a stale selection fails fast instead of
+/// restoring something the user didn't pick.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct SelectedSource {
+    pub(crate) name: String,
+    pub(crate) method: String,
+    /// None = the captured path from the manifest.
+    pub(crate) target: Option<std::path::PathBuf>,
+}
+
+/// The `--selection` file: JSON, written by the TUI restore tab (one entry
+/// per INCLUDED source), consumed once by the restore child and deleted.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct SelectionFile {
+    pub(crate) sources: Vec<SelectedSource>,
+}
 
 /// CLI-level selection for one native restore invocation.
 #[derive(Debug, Default)]
 pub(crate) struct NativeOpts {
     /// Global target override: every source restores here (instead of its
-    /// captured path). Per-source overrides come with the TUI (8e).
+    /// captured path).
     pub(crate) target_dir: Option<std::path::PathBuf>,
     /// Restrict to one source: 1-based index or exact name.
     pub(crate) source: Option<String>,
     /// Restrict to one method engine (only meaningful with `source`).
     pub(crate) method: Option<String>,
+    /// Per-source selection (8e.2, the TUI): exactly these sources with
+    /// these methods/targets. Mutually exclusive with the three flags above
+    /// — [`validate_opts`] enforces it.
+    pub(crate) selection: Option<Vec<SelectedSource>>,
+}
+
+/// The selection shapes can't be mixed: `--selection` IS the selection, the
+/// three CLI flags narrow it further. Called by both `build_steps` and
+/// `render` so the plan and the run agree on what's valid.
+pub(crate) fn validate_opts(opts: &NativeOpts) -> Result<()> {
+    if opts.selection.is_some()
+        && (opts.source.is_some() || opts.method.is_some() || opts.target_dir.is_some())
+    {
+        bail!("--selection cannot be combined with --source/--method/--target-dir");
+    }
+    Ok(())
 }
 
 /// Resolve `--source` to an index (1-based). Accepts a decimal number or
@@ -42,14 +79,30 @@ pub(crate) fn resolve_source(day: &NativeDay, sel: &str) -> Result<usize> {
         })
 }
 
-/// Default target for a source: the `--target-dir` override, else the
-/// captured path from the manifest. Shared with `exec` so the preview and
-/// the run can never disagree about where a source lands.
+/// Default target for a source: a per-source selection override first,
+/// then the `--target-dir` override, else the captured path from the
+/// manifest. Shared with `exec` so the preview and the run can never
+/// disagree about where a source lands.
 pub(crate) fn target_of(src: &NativeSource, opts: &NativeOpts) -> String {
+    if let Some(sel) = &opts.selection {
+        if let Some(e) = sel.iter().find(|s| s.name == src.name) {
+            if let Some(t) = &e.target {
+                return t.display().to_string();
+            }
+        }
+    }
     match &opts.target_dir {
         Some(t) => t.display().to_string(),
         None => src.captured.clone(),
     }
+}
+
+/// The selection entry for a source (8e.2), if any. First match wins —
+/// duplicate names in one selection file are rejected by `build_steps`.
+fn selection_entry<'a>(src: &NativeSource, opts: &'a NativeOpts) -> Option<&'a SelectedSource> {
+    opts.selection
+        .as_deref()
+        .and_then(|sel| sel.iter().find(|s| s.name == src.name))
 }
 
 /// The engine command that would run for `m` restoring `src` into `target`
@@ -102,6 +155,7 @@ fn would_run(m: &NativeMethod, src: &NativeSource, target: &str) -> String {
 /// Render the full dry-run plan. Pure text — the CLI prints it, tests
 /// assert on it.
 pub(crate) fn render(day: &NativeDay, opts: &NativeOpts) -> Result<String> {
+    validate_opts(opts)?;
     // Selection: which sources (and which single method) to show.
     let sel_idx = match &opts.source {
         Some(s) => Some(resolve_source(day, s)?),
@@ -128,6 +182,12 @@ pub(crate) fn render(day: &NativeDay, opts: &NativeOpts) -> Result<String> {
                 continue;
             }
         }
+        // 8e.2: a selection file replaces the whole loop's filtering — only
+        // its sources (with exactly their method) are shown.
+        let sel_entry = selection_entry(src, opts);
+        if opts.selection.is_some() && sel_entry.is_none() {
+            continue;
+        }
         let kind = if src.kind.is_empty() { "keel/2".to_string() } else { src.kind.clone() };
         out.push_str(&format!("\n[{}] {} · {} · {}\n", i + 1, src.name, kind, src.category));
         out.push_str(&format!("    captured: {}\n", src.captured));
@@ -146,6 +206,11 @@ pub(crate) fn render(day: &NativeDay, opts: &NativeOpts) -> Result<String> {
         for m in &src.methods {
             if let Some(want) = &opts.method {
                 if m.engine != *want {
+                    continue;
+                }
+            }
+            if let Some(e) = sel_entry {
+                if m.engine != e.method {
                     continue;
                 }
             }
@@ -174,7 +239,7 @@ pub(crate) fn render(day: &NativeDay, opts: &NativeOpts) -> Result<String> {
                 (None, Some(r)) => out.push_str(&format!("         repo:     {r} :: {}\n", m.archive.as_deref().unwrap_or("?"))),
                 (None, None) => {}
             }
-            if m.restorable() && (preferred == Some(m) || opts.method.is_some()) {
+            if m.restorable() && (preferred == Some(m) || opts.method.is_some() || sel_entry.is_some()) {
                 out.push_str(&format!("         would run: {}", would_run(m, src, &target_of(src, opts))));
                 if preferred == Some(m) && opts.method.is_none() {
                     out.push('\n');
@@ -182,14 +247,19 @@ pub(crate) fn render(day: &NativeDay, opts: &NativeOpts) -> Result<String> {
             }
         }
         if !shown_method {
+            // A selection entry whose method vanished from the manifest
+            // (stale file) — the run bails on it too; the preview must not
+            // silently show an empty source.
+            let want = opts.method.as_deref().or_else(|| sel_entry.map(|e| e.method.as_str()));
             bail!(
-                "--method {}: source '{}' has no such method — options: {}",
-                opts.method.as_deref().unwrap_or("?"),
+                "{}: source '{}' has no method '{}' — options: {}",
+                if opts.method.is_some() { "--method" } else { "selection" },
                 src.name,
+                want.unwrap_or("?"),
                 src.methods.iter().map(|m| m.engine.as_str()).collect::<Vec<_>>().join(", ")
             );
         }
-        if preferred.is_none() && opts.method.is_none() {
+        if preferred.is_none() && opts.method.is_none() && sel_entry.is_none() {
             out.push_str("    note:     no restorable method — every method failed or its payload is gone\n");
         }
     }
@@ -200,6 +270,7 @@ pub(crate) fn render(day: &NativeDay, opts: &NativeOpts) -> Result<String> {
         .iter()
         .enumerate()
         .filter(|(i, _)| sel_idx.map(|si| *i == si).unwrap_or(true))
+        .filter(|(_, s)| selection_entry(s, opts).is_some() || opts.selection.is_none())
         .filter(|(_, s)| s.restorable())
         .map(|(_, s)| s.name.as_str())
         .collect();
@@ -363,9 +434,11 @@ entries:
         // method without source errors
         let err = render(&d, &NativeOpts { method: Some("tar".into()), ..Default::default() }).unwrap_err();
         assert!(err.to_string().contains("--method needs --source"));
-        // wrong method name for the source errors with options
+        // wrong method name for the source errors with options (8e.2: the
+        // unified "has no method" bail covers --method AND the selection)
         let err = render(&d, &NativeOpts { source: Some("home".into()), method: Some("borg".into()), ..Default::default() }).unwrap_err();
-        assert!(err.to_string().contains("no such method"));
+        assert!(err.to_string().contains("has no method 'borg'"), "{err}");
+        assert!(err.to_string().contains("options: tar"), "{err}");
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -480,5 +553,43 @@ entries:
         let gen_order = ["btrfs-send", "squashfs", "tar"];
         let pos: Vec<usize> = gen_order.iter().map(|e| ENGINE_ORDER.iter().position(|x| x == e).unwrap()).collect();
         assert!(pos.windows(2).all(|w| w[0] < w[1]), "ENGINE_ORDER preserves generator priority");
+    }
+
+    /// 8e.2: a selection file replaces the loop filtering — only its
+    /// sources with exactly their method show; stale methods bail.
+    #[test]
+    fn render_selection_shows_only_picked() {
+        let (dir, d) = day("selrender");
+        let sel = vec![
+            SelectedSource { name: "root".into(), method: "tar".into(), target: Some("/mnt/rescue".into()) },
+            SelectedSource { name: "creds".into(), method: "plain".into(), target: None },
+        ];
+        let text = render(&d, &NativeOpts { selection: Some(sel), ..Default::default() }).unwrap();
+        assert!(text.contains("[1] root"));
+        assert!(text.contains("target:   /mnt/rescue"), "per-source override: {text}");
+        assert!(text.contains("method: tar"));
+        assert!(!text.contains("btrfs receive"), "only the selected method shows");
+        assert!(text.contains("[3] creds"));
+        assert!(!text.contains("[2] home"), "unselected sources filtered out");
+        assert!(text.contains("restorable now: 2 source(s) — root, creds"), "{text}");
+        // stale method → bail naming the options
+        let stale = vec![SelectedSource { name: "root".into(), method: "borg".into(), target: None }];
+        let err = render(&d, &NativeOpts { selection: Some(stale), ..Default::default() }).unwrap_err();
+        assert!(err.to_string().contains("has no method 'borg'"), "{err}");
+        assert!(err.to_string().contains("btrfs-send"), "options listed: {err}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// validate_opts: the selection shapes can't mix — both `render` and
+    /// `build_steps` gate on it, so plan and run agree.
+    #[test]
+    fn validate_opts_rejects_mixed_selection_shapes() {
+        let sel = || vec![SelectedSource { name: "root".into(), method: "tar".into(), target: None }];
+        assert!(validate_opts(&NativeOpts { selection: Some(sel()), ..Default::default() }).is_ok());
+        assert!(validate_opts(&NativeOpts { selection: Some(sel()), source: Some("1".into()), ..Default::default() }).is_err());
+        assert!(validate_opts(&NativeOpts { selection: Some(sel()), method: Some("tar".into()), ..Default::default() }).is_err());
+        assert!(validate_opts(&NativeOpts { selection: Some(sel()), target_dir: Some("/x".into()), ..Default::default() }).is_err());
+        let err = validate_opts(&NativeOpts { selection: Some(sel()), source: Some("1".into()), ..Default::default() }).unwrap_err();
+        assert!(err.to_string().contains("--selection cannot be combined"), "{err}");
     }
 }
