@@ -152,6 +152,10 @@ pub(crate) struct State {
     pub(crate) profile_err: Option<String>,
     pub(crate) plan: Option<Plan>,
     pub(crate) plan_err: Option<String>,
+    // Plan-tab scroll (#01): desired top line of the plan content (same
+    // shape as `cap_scroll`); the renderer clamps it and keeps the
+    // selected row visible.
+    pub(crate) plan_scroll: usize,
     // Source-selection cursor on the plan tab (#14; checkbox rework Kyo
     // 2026-12-14): flat ROW index — source rows + method rows, see
     // tui::plantab::plan_rows.
@@ -263,6 +267,7 @@ impl State {
             profile_err: None,
             plan: None,
             plan_err: None,
+            plan_scroll: 0,
             plan_sel: 0,
             events: Vec::new(),
             bars: BTreeMap::new(),

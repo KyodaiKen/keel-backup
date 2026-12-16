@@ -347,6 +347,25 @@ pub(crate) fn toggle_method_at(st: &mut State, idx: usize, name: &str) {
 /// their applicable method rows nested underneath), then hints. Selected
 /// rows get the editor-style blue background — visible on disabled entries
 /// too (Kyo, 2026-12-14).
+/// Plan-tab scroll math (#01; mirrors `render.rs::log_view_offset`):
+/// `scroll` = desired top line (header lines included), `row_line` = the
+/// selected row's line, `total` = all content lines, `inner_h` = viewport
+/// height. Clamps so the selection stays visible and the scroll stays
+/// inside the content (footer reachable). Pure for testability.
+fn plan_view_offset(scroll: usize, row_line: usize, total: usize, inner_h: usize) -> usize {
+    let max_off = total.saturating_sub(inner_h);
+    let mut offset = scroll.min(max_off);
+    if row_line < offset {
+        // A stale scroll past the selection pulls the view back to it.
+        offset = row_line.min(max_off);
+    }
+    if row_line >= offset + inner_h {
+        // Selection below the fold: scroll just enough to show it.
+        offset = (row_line + 1 - inner_h).min(max_off);
+    }
+    offset
+}
+
 pub(crate) fn render_plan(f: &mut Frame, st: &State, area: ratatui::layout::Rect) {
     // A seeded-but-unsaved onboarding profile (#14) must not look like a
     // saved one — the title says so until `s` commits it.
@@ -447,6 +466,7 @@ pub(crate) fn render_plan(f: &mut Frame, st: &State, area: ratatui::layout::Rect
                 })
                 .max()
                 .unwrap_or(4);
+            let header_len = lines.len();
             for (ri, row) in rows.iter().enumerate() {
                 let sel = ri == st.plan_sel;
                 match row {
@@ -566,13 +586,19 @@ pub(crate) fn render_plan(f: &mut Frame, st: &State, area: ratatui::layout::Rect
                 Style::default().fg(Color::DarkGray),
             ));
             lines.push(Line::styled(
-                "   sources: [↑↓] select · [space] on a source: toggle active · on a method: toggle method · [s] save · [r] reload",
+                "   sources: [↑↓] select — the list scrolls with the cursor · [space] on a source: toggle active · on a method: toggle method · [s] save · [r] reload",
                 Style::default().fg(Color::DarkGray),
             ));
+            // #01: the flat row list overflows the viewport — scroll it
+            // like the caps/log tabs, keeping `plan_sel` visible.
+            let inner_h = (area.height as usize).saturating_sub(4);
+            let row_line = header_len + st.plan_sel.min(rows.len().saturating_sub(1));
+            let offset = plan_view_offset(st.plan_scroll, row_line, lines.len(), inner_h);
             f.render_widget(
                 Paragraph::new(lines)
                     .block(Block::default().borders(ratatui::widgets::Borders::ALL).title(title))
-                    .wrap(ratatui::widgets::Wrap { trim: false }),
+                    .wrap(ratatui::widgets::Wrap { trim: false })
+                    .scroll((offset as u16, 0)),
                 area,
             );
         }
@@ -812,5 +838,24 @@ sources:
         assert_eq!(canonical_kind("btrfs-send"), Some(MethodKind::Btrfs));
         assert_eq!(canonical_kind("squash"), Some(MethodKind::Squashfs));
         assert_eq!(canonical_kind("nope"), None);
+    }
+
+    #[test]
+    fn plan_view_offset_keeps_selection_visible() {
+        // header 4 + 40 rows + footer 3 = 47 lines; viewport 20.
+        // Selection at the top: no scroll needed.
+        assert_eq!(plan_view_offset(0, 4, 47, 20), 0);
+        // Selection below the fold: scroll just enough to show it
+        // (row_line 30 → offset 30+1-20 = 11; row sits at viewport pos 19).
+        assert_eq!(plan_view_offset(0, 30, 47, 20), 11);
+        // Desired scroll past the bottom clamps to the last full page
+        // (footer reachable); selection on the last row stays visible.
+        assert_eq!(plan_view_offset(100, 46, 47, 20), 27);
+        // A stale scroll past the selection pulls the view back to it.
+        assert_eq!(plan_view_offset(100, 4, 47, 20), 4);
+        // Content shorter than the viewport never scrolls.
+        assert_eq!(plan_view_offset(5, 3, 10, 20), 0);
+        // Degenerate tiny viewport: selection still wins over scroll.
+        assert_eq!(plan_view_offset(0, 9, 20, 1), 9);
     }
 }

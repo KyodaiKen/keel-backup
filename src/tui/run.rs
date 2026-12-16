@@ -938,6 +938,9 @@ pub(crate) fn run_loop(
                     }
                 } else if st.tab == 1 {
                     plan_up(&mut st);
+                    if st.plan_sel < st.plan_scroll {
+                        st.plan_scroll = st.plan_sel;
+                    }
                 } else if st.tab == 2 {
                     if st.log_scroll == usize::MAX {
                         // was following the bottom → step one line up from
@@ -961,6 +964,10 @@ pub(crate) fn run_loop(
                     }
                 } else if st.tab == 1 {
                     plan_down(&mut st);
+                    let inner_h = 30; // good enough heuristic; clamped at render
+                    if st.plan_sel >= st.plan_scroll + inner_h {
+                        st.plan_scroll = st.plan_sel;
+                    }
                 } else if st.tab == 2 {
                     st.log_scroll = usize::MAX; // follow to bottom
                 }
