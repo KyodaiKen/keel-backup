@@ -152,7 +152,8 @@ pub(crate) fn render_bars(f: &mut Frame, st: &State, area: ratatui::layout::Rect
     }
     let w = area.width as usize;
     // Label column fixed, bytes+ETA right-ish; the bar itself flexes.
-    let bar_w = w.saturating_sub(64).clamp(8, 48);
+    // 84 reserved for label + live text (`%`, raw/total, written, ETA).
+    let bar_w = w.saturating_sub(84).clamp(8, 48);
     let mut lines: Vec<Line> = Vec::new();
 
     for (idx, (raw, written)) in &st.bars {
@@ -187,10 +188,15 @@ pub(crate) fn render_bars(f: &mut Frame, st: &State, area: ratatui::layout::Rect
                             .unwrap_or_else(|| "—".into())
                     })
                     .unwrap_or_else(|| "—".into());
+                // `written` = image bytes so far (compressed — NOT on the
+                // same scale as raw/total, so it is never a %): shown as the
+                // liveness signal while the counter-driven bar lags
+                // (field-test bug #3 heartbeat).
                 text.push_str(&format!(
-                    "  {p:>3.0}%  {} / {}  ETA {eta_s}",
+                    "  {p:>3.0}%  {} / {}  written {}  ETA {eta_s}",
                     human(*raw),
-                    total.map(human).unwrap_or_else(|| "?".into())
+                    total.map(human).unwrap_or_else(|| "?".into()),
+                    human(*written)
                 ));
             }
             None => {

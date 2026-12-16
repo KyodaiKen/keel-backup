@@ -67,12 +67,14 @@ pub struct SquashfsConfig<'a> {
     /// zstd level for `-Xcompression-level` (mksquashfs bundles zstd).
     pub zstd_level: u8,
     /// raw bytes moved (estimate × finished block fraction), image bytes so
-    /// far. Driven by `mksquashfs -progress` on stdout — but that only
-    /// reaches a pipe INCREMENTALLY when stdout is unbuffered: `stdbuf -o0`
-    /// (Linux, probed 2026-12-13: `[===|===] 19200/29473 65%` mid-run) or a
-    /// TTY. Without it (e.g. BSD, no stdbuf) the callback never fires and
-    /// the UI bar stays indeterminate until the stream finishes — the
-    /// preflight SourceTotal estimate still weights the run-total bar.
+    /// far. The `raw` side is driven by `mksquashfs -progress` on stdout —
+    /// but that only reaches a pipe INCREMENTALLY when stdout is unbuffered:
+    /// `stdbuf -o0` (Linux, probed 2026-12-13: `[===|===] 19200/29473 65%`
+    /// mid-run) or a TTY. Without it (e.g. BSD, no stdbuf) the counter side
+    /// never advances. The callback fires on every poll tick (~120 ms) as a
+    /// heartbeat regardless — `written` then keeps showing image growth even
+    /// when no counter pair arrived (field-test bug #3); the preflight
+    /// SourceTotal estimate still weights the run-total bar.
     pub on_progress: &'a dyn Fn(u64, u64),
 }
 
@@ -201,26 +203,33 @@ pub fn squashfs(cfg: &SquashfsConfig) -> Result<SentStream> {
         }
     });
 
-    // Poll until the image is written, turning progress pairs into callbacks.
+    // Poll until the image is written. mksquashfs counter lines are bursty
+    // (probed 2026-12-16: ~every 10 s on throttled runs, and only once at
+    // the very end on fast multi-processor runs) — so the callback fires on
+    // EVERY tick as a heartbeat (field-test bug #3: the TUI bar froze
+    // between counter lines). `raw` (estimate × counter fraction) moves only
+    // when a counter pair lands; `written` (output-file size) is re-read
+    // every tick and shows the image growing while the counter side lags.
     let out_p = cfg.out.to_path_buf();
+    let mut last_raw: u64 = 0;
     loop {
         if mksq.try_wait().ok().flatten().is_some() {
             break;
         }
         while let Ok((done, total)) = prx.try_recv() {
-            let raw = ((raw_estimate as u128) * (done as u128) / (total as u128)) as u64;
-            let written = std::fs::metadata(&out_p).map(|m| m.len()).unwrap_or(0);
-            (cfg.on_progress)(raw.min(raw_estimate), written);
+            last_raw = ((raw_estimate as u128) * (done as u128) / (total as u128)) as u64;
         }
+        let written = std::fs::metadata(&out_p).map(|m| m.len()).unwrap_or(0);
+        (cfg.on_progress)(last_raw.min(raw_estimate), written);
         std::thread::sleep(std::time::Duration::from_millis(120));
     }
     // Process gone: drain whatever the reader still holds (the 100% line),
-    // then make sure it exited cleanly.
+    // then fire one final progress with the true end state.
     while let Ok((done, total)) = prx.recv() {
-        let raw = ((raw_estimate as u128) * (done as u128) / (total as u128)) as u64;
-        let written = std::fs::metadata(&out_p).map(|m| m.len()).unwrap_or(0);
-        (cfg.on_progress)(raw.min(raw_estimate), written);
+        last_raw = ((raw_estimate as u128) * (done as u128) / (total as u128)) as u64;
     }
+    let written = std::fs::metadata(&out_p).map(|m| m.len()).unwrap_or(0);
+    (cfg.on_progress)(last_raw.min(raw_estimate), written);
     let _ = reader.join();
 
     let e_h = mksq.stderr.take();
