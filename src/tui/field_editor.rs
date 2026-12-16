@@ -64,8 +64,15 @@ pub(crate) fn apply_field_edit(st: &mut State) {
         // Borg staging-only edit: the profile is untouched (repo or
         // passphrase_file still missing), so no dirty/touched/plan work —
         // just close the input and say what happens next.
+        // #11 trap: an env-shaped passphrase_file is refused at run time;
+        // say where it belongs while the user is still in the editor.
+        let env_note = if id == FieldId::BorgPassphraseFile {
+            " (raw one-line file — KEY=*** files belong in profile env_file)"
+        } else {
+            ""
+        };
         st.msg = format!(
-            "{label} staged — the borg block materialises once repo + passphrase_file are both set"
+            "{label} staged — the borg block materialises once repo + passphrase_file are both set{env_note}"
         );
         if let Some(fe) = st.field_editor.as_mut() {
             fe.editing = None;
