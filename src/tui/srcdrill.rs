@@ -298,11 +298,11 @@ sources:
         assert!(st.profile.is_some(), "profile must load: {:?}", st.profile_err);
         assert_eq!(st.profile.as_ref().unwrap().1.sources.len(), 1);
 
-        // Open the editor; the source row sits after the 9 static fields
+        // Open the editor; the source row sits after the 10 static fields
         // (no borg method → borg fields hidden).
         open_field_editor(&mut st);
         let nfields = visible_fields(&st.profile.as_ref().unwrap().1).len();
-        assert_eq!(nfields, 9);
+        assert_eq!(nfields, 10);
         st.field_editor.as_mut().unwrap().sel = nfields;
 
         // Enter on the source row → drill into its fields.

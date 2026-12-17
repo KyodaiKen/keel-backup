@@ -21,6 +21,8 @@ pub(crate) enum FieldId {
     MountPoint,
     BackupsDir,
     MinFree,
+    /// Opens the candidate builder (#5) instead of a text edit.
+    Candidates,
     ZstdLevel,
     ZstdThreads,
     BorgRepo,
@@ -48,6 +50,7 @@ pub(crate) const FIELDS: &[FieldDef] = &[
     FieldDef { id: FieldId::MountPoint,         label: "mount_point",     section: "destination",  node: "destination", optional: false, hint: "non-empty — where the backup drive is mounted" },
     FieldDef { id: FieldId::BackupsDir,         label: "backups_dir",     section: "destination",  node: "destination", optional: false, hint: "non-empty — subdir under the mount point" },
     FieldDef { id: FieldId::MinFree,            label: "min_free",        section: "destination",  node: "destination", optional: true,  hint: "lower bound like 50G — empty unsets" },
+    FieldDef { id: FieldId::Candidates,         label: "candidates",      section: "destination",  node: "destination", optional: true,  hint: "mount candidates keel tries in order — Enter opens the builder" },
     FieldDef { id: FieldId::ZstdLevel,          label: "zstd_level",      section: "engines",      node: "engines",     optional: false, hint: "number 1..=22" },
     FieldDef { id: FieldId::ZstdThreads,        label: "zstd_threads",    section: "engines",      node: "engines",     optional: true,  hint: "number ≥1 — empty = auto (all cores)" },
     FieldDef { id: FieldId::BorgRepo,           label: "repo",            section: "methods.borg", node: "methods",     optional: false, hint: "non-empty — repo dir or ssh:// URL" },
@@ -93,6 +96,8 @@ pub(crate) fn field_value(id: FieldId, prof: &profile::Profile, stage: Option<&p
         FieldId::MountPoint => prof.destination.mount_point.display().to_string(),
         FieldId::BackupsDir => prof.destination.backups_dir.clone(),
         FieldId::MinFree => prof.destination.min_free.clone().unwrap_or_default(),
+        FieldId::Candidates =>
+            crate::tui::cands::cand_summary(&prof.destination.candidates),
         FieldId::ZstdLevel => prof.engines.zstd_level.to_string(),
         FieldId::ZstdThreads => prof.engines.zstd_threads.map(|t| t.to_string()).unwrap_or_default(),
         FieldId::BorgRepo => prof
@@ -187,6 +192,12 @@ pub(crate) fn field_apply(
         FieldId::MinFree => {
             // Stored raw ("50G", "10%", …) — the run checks it, not the editor.
             prof.destination.min_free = if t.is_empty() { None } else { Some(t.to_string()) };
+        }
+        FieldId::Candidates => {
+            // Never reached: Enter on this row opens the builder instead of
+            // a text edit (see run.rs). The builder applies via
+            // cands::apply_cand_builder.
+            return Ok(false);
         }
         FieldId::ZstdLevel => {
             let v: u8 = t

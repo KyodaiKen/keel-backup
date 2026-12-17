@@ -20,6 +20,7 @@ pub(crate) fn open_field_editor(st: &mut State) {
         src_editing: None,
         list_edit: None,
         excl_edit: None,
+        cand_edit: None,
         borg_stage: None,
         chars: Vec::new(),
         cursor: 0,
@@ -213,11 +214,11 @@ sources:
         // No borg anywhere → the six borg fields are hidden (9 of 15 left).
         let f1 = visible_fields(&no_borg);
         assert!(!f1.iter().any(|f| f.section == "methods.borg"), "no borg fields without a borg method");
-        assert_eq!(f1.len(), 9, "15 fields minus the 6 borg ones");
+        assert_eq!(f1.len(), 10, "16 fields minus the 6 borg ones");
 
-        // With a block → all fifteen are visible, including the six borg fields.
+        // With a block → all sixteen are visible, including the six borg fields.
         let f2 = visible_fields(&with_borg);
-        assert_eq!(f2.len(), 15);
+        assert_eq!(f2.len(), 16);
         for id in [
             FieldId::BorgRepo,
             FieldId::BorgPassphraseFile,
@@ -232,7 +233,7 @@ sources:
         // A source selecting borg (no block yet) → visible too: the fields
         // double as the creation flow.
         let f3 = visible_fields(&borg_source);
-        assert_eq!(f3.len(), 15, "a borg-selecting source reveals the fields");
+        assert_eq!(f3.len(), 16, "a borg-selecting source reveals the fields");
     }
 
     /// Borg staging (Inc 4d-fix): with no live block, edits land in the
@@ -319,7 +320,7 @@ sources:
         open_field_editor(&mut st);
         // The borg fields are visible (a source selects borg).
         let fields = visible_fields(&st.profile.as_ref().unwrap().1);
-        assert_eq!(fields.len(), 15);
+        assert_eq!(fields.len(), 16);
 
         // Edit repo → staged only: no dirty, no touched, no plan churn.
         let ridx = fields.iter().position(|f| f.id == FieldId::BorgRepo).unwrap();

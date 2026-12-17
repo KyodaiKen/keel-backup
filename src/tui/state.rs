@@ -86,6 +86,10 @@ pub(crate) struct FieldEditor {
     /// normalizing typed input to the portable `**/name` form. Mutually
     /// exclusive with the modes above (None = no builder open).
     pub(crate) excl_edit: Option<ExclEdit>,
+    /// Candidate builder (#5, Kyo 2026-12-17): CRUD list for
+    /// `destination.candidates` — same working-copy idiom as the excludes
+    /// builder. Mutually exclusive with the modes above (None = closed).
+    pub(crate) cand_edit: Option<CandEdit>,
     /// Half-configured borg block (Inc 4d-fix): while `methods.borg` is
     /// absent, edits to the borg fields land here; the block materialises
     /// in the profile once repo + passphrase_file are both set. Transient
@@ -137,6 +141,84 @@ pub(crate) struct ExclPrompt {
     pub(crate) editing: Option<usize>,
     pub(crate) chars: Vec<char>,
     pub(crate) cursor: usize,
+}
+
+/// Candidate builder state (#5): a working copy of `destination.candidates`
+/// — nothing touches the profile until Enter applies. `prompt` is the
+/// add/edit input with its OWN buffer + kind selector, so the list stays
+/// visible while typing (None = row mode).
+#[derive(Debug, Clone)]
+pub(crate) struct CandEdit {
+    pub(crate) items: Vec<profile::DestinationCandidate>,
+    pub(crate) sel: usize,
+    pub(crate) prompt: Option<CandPrompt>,
+}
+
+/// The candidate builder's add/edit prompt. `editing` is None when adding,
+/// Some(i) when re-editing row i. `kind` cycles with ←/→ (or Tab).
+#[derive(Debug, Clone)]
+pub(crate) struct CandPrompt {
+    pub(crate) editing: Option<usize>,
+    pub(crate) kind: CandKind,
+    pub(crate) chars: Vec<char>,
+    pub(crate) cursor: usize,
+}
+
+/// The four destination-candidate kinds (mirrors `DestinationCandidate`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CandKind {
+    Uuid,
+    Path,
+    Device,
+    Label,
+}
+
+impl CandKind {
+    pub(crate) const ALL: [CandKind; 4] = [CandKind::Uuid, CandKind::Path, CandKind::Device, CandKind::Label];
+
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            CandKind::Uuid => "uuid",
+            CandKind::Path => "path",
+            CandKind::Device => "device",
+            CandKind::Label => "label",
+        }
+    }
+
+    /// True for the kinds whose value must be an absolute path.
+    pub(crate) fn wants_path(self) -> bool {
+        matches!(self, CandKind::Path | CandKind::Device)
+    }
+
+    pub(crate) fn next(self) -> CandKind {
+        let i = CandKind::ALL.iter().position(|k| *k == self).unwrap_or(0);
+        CandKind::ALL[(i + 1) % CandKind::ALL.len()]
+    }
+
+    pub(crate) fn prev(self) -> CandKind {
+        let i = CandKind::ALL.iter().position(|k| *k == self).unwrap_or(0);
+        CandKind::ALL[(i + CandKind::ALL.len() - 1) % CandKind::ALL.len()]
+    }
+
+    pub(crate) fn make(self, value: &str) -> profile::DestinationCandidate {
+        match self {
+            CandKind::Uuid => profile::DestinationCandidate::Uuid { uuid: value.to_string() },
+            CandKind::Path => profile::DestinationCandidate::Path { path: value.into() },
+            CandKind::Device => profile::DestinationCandidate::Device { device: value.into() },
+            CandKind::Label => profile::DestinationCandidate::Label { label: value.to_string() },
+        }
+    }
+
+    /// (kind, value) of an existing candidate — for the edit prefill.
+    pub(crate) fn split(c: &profile::DestinationCandidate) -> (CandKind, String) {
+        use profile::DestinationCandidate as D;
+        match c {
+            D::Uuid { uuid } => (CandKind::Uuid, uuid.clone()),
+            D::Path { path } => (CandKind::Path, path.display().to_string()),
+            D::Device { device } => (CandKind::Device, device.display().to_string()),
+            D::Label { label } => (CandKind::Label, label.clone()),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]

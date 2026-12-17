@@ -25,6 +25,7 @@ mod srcfields;
 mod srcpickers;
 mod srcdrill;
 mod excl;
+mod cands;
 mod plantab;
 mod restoretab;
 mod render;

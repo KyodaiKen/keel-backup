@@ -354,6 +354,12 @@ pub(crate) fn render_field_editor(f: &mut Frame, st: &State, area: ratatui::layo
         return;
     }
 
+    // ---- candidate builder (#5) ------------------------------------------
+    if fe.cand_edit.is_some() {
+        render_cand_builder(f, fe, area);
+        return;
+    }
+
     // ---- list mode ------------------------------------------------------
     // Either the drilled source's fields (Inc 4c) or the main list: static
     // fields grouped by section + a sources section (one row per source).
@@ -510,6 +516,126 @@ pub(crate) fn render_field_editor(f: &mut Frame, st: &State, area: ratatui::layo
                     .border_style(Style::default().fg(Color::Cyan)),
             )
             .scroll((offset as u16, 0)),
+        parea,
+    );
+}
+
+/// The candidate builder box (#5, Kyo 2026-12-17): CRUD list of
+/// `destination.candidates` + add/edit prompt with a kind selector — same
+/// windowing idiom as the excludes builder.
+pub(crate) fn render_cand_builder(f: &mut Frame, fe: &FieldEditor, area: ratatui::layout::Rect) {
+    let Some(ce) = &fe.cand_edit else { return };
+    const MAXROWS: usize = 8;
+    const MAXW: usize = 56;
+    let w = area.width.saturating_sub(4).clamp(48, 84);
+    // Placeholder counts as one row so the empty list keeps the box height.
+    let rows_shown = ce.items.len().min(MAXROWS).max(1);
+    let prompt_open = ce.prompt.is_some();
+    // title + blank + rows + blank + borders + footer (row mode: 2 lines /
+    // prompt mode: kind line + input line + blank + hint = 4)
+    let h = (rows_shown + if prompt_open { 10 } else { 7 }) as u16;
+    let h = h.clamp(8, 28);
+    let parea = ratatui::layout::Rect {
+        x: area.x + area.width.saturating_sub(w) / 2,
+        y: area.y + area.height.saturating_sub(h) / 2,
+        width: w,
+        height: h,
+    };
+    let mut lines: Vec<Line> = Vec::new();
+    lines.push(Line::styled(
+        " destination candidates — tried in order ".to_string(),
+        Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+    ));
+    lines.push(Line::from(Span::raw("")));
+    // Window the rows so the cursor stays visible (same idiom as the others).
+    let start = ce.sel.saturating_sub(MAXROWS.saturating_sub(1));
+    if ce.items.is_empty() {
+        lines.push(Line::styled(
+            "   (no candidates — a run needs at least one)".to_string(),
+            Style::default().fg(Color::DarkGray),
+        ));
+    }
+    for (ii, item) in ce.items.iter().enumerate().skip(start).take(rows_shown) {
+        let sel = ii == ce.sel && !prompt_open;
+        let mut spans: Vec<Span> = Vec::new();
+        spans.push(Span::styled(
+            if sel { "▸  " } else { "   " },
+            Style::default().fg(Color::Yellow),
+        ));
+        spans.push(Span::styled(
+            format!("{:>2}. ", ii + 1),
+            Style::default().fg(Color::DarkGray),
+        ));
+        spans.push(Span::styled(
+            crate::tui::cands::cand_label(item),
+            Style::default().fg(if sel { Color::White } else { Color::Gray }),
+        ));
+        let mut line = Line::from(spans);
+        if sel {
+            line = line.style(Style::default().bg(Color::Blue));
+        }
+        lines.push(line);
+    }
+    lines.push(Line::from(Span::raw("")));
+    if let Some(p) = &ce.prompt {
+        // Kind selector line: the current kind stands out, the cycle hint
+        // sits next to it.
+        let mut spans: Vec<Span> = Vec::new();
+        spans.push(Span::styled("  kind: ".to_string(), Style::default().fg(Color::DarkGray)));
+        for k in [crate::tui::state::CandKind::Uuid, crate::tui::state::CandKind::Path, crate::tui::state::CandKind::Device, crate::tui::state::CandKind::Label] {
+            let cur = k == p.kind;
+            spans.push(Span::styled(
+                format!("{} ", k.name()),
+                Style::default().fg(if cur { Color::Yellow } else { Color::DarkGray })
+                    .add_modifier(if cur { Modifier::BOLD } else { Modifier::empty() }),
+            ));
+        }
+        spans.push(Span::styled(
+            "(←/→ cycle)".to_string(),
+            Style::default().fg(Color::DarkGray),
+        ));
+        lines.push(Line::from(spans));
+        // Input line: inverted block at the cursor, long buffers windowed.
+        let verb = if p.editing.is_some() { "edit" } else { "add" };
+        let cut = p.cursor.min(p.chars.len());
+        let istart = cut.saturating_sub(MAXW.saturating_sub(1));
+        let iend = (istart + MAXW).min(p.chars.len());
+        let before: String = p.chars[istart..cut].iter().collect();
+        let block = p.chars.get(cut).copied().unwrap_or(' ');
+        let after: String = p.chars[cut..iend].iter().skip(1).collect();
+        let mut spans: Vec<Span> = Vec::new();
+        spans.push(Span::styled(
+            format!("  {verb}: {before}"),
+            Style::default().fg(Color::White),
+        ));
+        spans.push(Span::styled(
+            block.to_string(),
+            Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD),
+        ));
+        spans.push(Span::styled(after, Style::default().fg(Color::White)));
+        lines.push(Line::from(spans));
+        lines.push(Line::from(Span::raw("")));
+        lines.push(Line::styled(
+            "  Enter keeps · Esc discards the input".to_string(),
+            Style::default().fg(Color::DarkGray),
+        ));
+    } else {
+        lines.push(Line::styled(
+            "  a add · e edit · d delete · Enter applies · Esc cancels".to_string(),
+            Style::default().fg(Color::DarkGray),
+        ));
+        lines.push(Line::styled(
+            "  order = trial order: the first mounted/usable candidate wins".to_string(),
+            Style::default().fg(Color::DarkGray),
+        ));
+    }
+    f.render_widget(
+        Paragraph::new(lines).block(
+            Block::default()
+                .borders(ratatui::widgets::Borders::ALL)
+                .title(" candidate builder ")
+                .border_style(Style::default().fg(Color::Cyan)),
+        ),
         parea,
     );
 }

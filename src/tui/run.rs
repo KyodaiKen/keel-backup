@@ -328,6 +328,17 @@ pub(crate) fn run_loop(
                 crate::tui::excl::excl_key(&mut st, ev.code);
                 continue;
             }
+            // Candidate builder (#5): CRUD list for destination.candidates.
+            // Swallows every key while open — same idiom as the excludes one.
+            let in_cand = st
+                .field_editor
+                .as_ref()
+                .map(|fe| fe.cand_edit.is_some())
+                .unwrap_or(false);
+            if in_cand {
+                crate::tui::cands::cand_key(&mut st, ev.code);
+                continue;
+            }
             // List-mode picker (Inc 4d): ↑↓ move, space toggles (multi) /
             // picks (single), Enter applies, Esc cancels. Swallows every
             // key while open — `q` must not close the editor mid-pick.
@@ -537,7 +548,11 @@ pub(crate) fn run_loop(
                                     });
                                 match prefill {
                                     Some((id, val)) => {
-                                        if let Some(fe) = st.field_editor.as_mut() {
+                                        if id == FieldId::Candidates {
+                                            // #5: not a text field — Enter
+                                            // opens the candidate builder.
+                                            crate::tui::cands::open_cand_builder(&mut st);
+                                        } else if let Some(fe) = st.field_editor.as_mut() {
                                             fe.editing = Some(id);
                                             fe.chars = val.chars().collect();
                                             fe.cursor = fe.chars.len();
