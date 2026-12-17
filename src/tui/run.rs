@@ -813,9 +813,13 @@ pub(crate) fn run_loop(
             // Confirmed abort of a running backup (#13): an elevated child
             // gets a real SIGINT — its handler deletes in-flight snapshots,
             // then exits 130. We STAY in the TUI so the outcome lands in the
-            // log (restore pattern). An in-process run (already-root TUI) has
-            // no child to signal — the documented "keeps running in the
-            // background" semantics apply, so we quit.
+            // log (restore pattern). An in-process run (already-root TUI)
+            // has no child to signal — and it does NOT keep running either:
+            // the run thread dies with the process, so we delete the tracked
+            // in-flight snapshots ourselves before quitting (#6, Kyo
+            // 2026-12-17: `sudo keel` + double Ctrl+C left the snapshot in /
+            // — raw-mode TUI means Ctrl+C is a KEY, the SIGINT handler never
+            // fires, and nothing else cleaned up).
             if st.running && st.quit_confirm {
                 let elevated = st.run_pid.is_some();
                 st.quit_confirm = false;
@@ -826,6 +830,7 @@ pub(crate) fn run_loop(
                     interrupt_run(shared);
                     continue;
                 }
+                crate::engine::cleanup::delete_all_tracked();
                 return Ok(LoopAction::Quit);
             }
             // Unsaved-profile guard: reachable whenever the user stamped a
@@ -1029,7 +1034,8 @@ pub(crate) fn run_loop(
                     st.msg = "abort the running backup? press Ctrl+C again to confirm".into();
                     continue;
                 }
-                // Confirmed abort (#13) — same as the q/Esc path above.
+                // Confirmed abort (#13) — same as the q/Esc path above,
+                // including the in-process snapshot cleanup (#6).
                 if st.running && st.quit_confirm {
                     let elevated = st.run_pid.is_some();
                     st.quit_confirm = false;
@@ -1038,6 +1044,7 @@ pub(crate) fn run_loop(
                         interrupt_run(shared);
                         continue;
                     }
+                    crate::engine::cleanup::delete_all_tracked();
                     return Ok(LoopAction::Quit);
                 }
                 drop(st);

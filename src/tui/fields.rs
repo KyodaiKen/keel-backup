@@ -46,7 +46,7 @@ pub(crate) struct FieldDef {
 pub(crate) const FIELDS: &[FieldDef] = &[
     FieldDef { id: FieldId::Name,               label: "name",            section: "profile",      node: "name",        optional: false, hint: "non-empty — shown in logs and the status bar" },
     FieldDef { id: FieldId::Description,        label: "description",     section: "profile",      node: "description", optional: true,  hint: "free text — empty unsets" },
-    FieldDef { id: FieldId::EnvFile,            label: "env_file",        section: "profile",      node: "env_file",    optional: true,  hint: "KEY=VALUE secrets file (BORG_PASSPHRASE=*** — empty unsets" },
+    FieldDef { id: FieldId::EnvFile,            label: "env_file",        section: "profile",      node: "env_file",    optional: true,  hint: "profile-level KEY/VALUE secrets file — NOT per-method (borg reads its passphrase from it); keel loads it before any engine starts — empty unsets" },
     FieldDef { id: FieldId::MountPoint,         label: "mount_point",     section: "destination",  node: "destination", optional: false, hint: "non-empty — where the backup drive is mounted" },
     FieldDef { id: FieldId::BackupsDir,         label: "backups_dir",     section: "destination",  node: "destination", optional: false, hint: "non-empty — subdir under the mount point" },
     FieldDef { id: FieldId::MinFree,            label: "min_free",        section: "destination",  node: "destination", optional: true,  hint: "lower bound like 50G — empty unsets" },
@@ -54,7 +54,7 @@ pub(crate) const FIELDS: &[FieldDef] = &[
     FieldDef { id: FieldId::ZstdLevel,          label: "zstd_level",      section: "engines",      node: "engines",     optional: false, hint: "number 1..=22" },
     FieldDef { id: FieldId::ZstdThreads,        label: "zstd_threads",    section: "engines",      node: "engines",     optional: true,  hint: "number ≥1 — empty = auto (all cores)" },
     FieldDef { id: FieldId::BorgRepo,           label: "repo",            section: "methods.borg", node: "methods",     optional: false, hint: "non-empty — repo dir or ssh:// URL" },
-    FieldDef { id: FieldId::BorgPassphraseFile, label: "passphrase_file", section: "methods.borg", node: "methods",     optional: true,  hint: "raw one-line passphrase file — empty unsets (BORG_PASSPHRASE via profile env_file is the primary source)" },
+    FieldDef { id: FieldId::BorgPassphraseFile, label: "passphrase_file", section: "methods.borg", node: "methods",     optional: true,  hint: "legacy raw one-line passphrase file — empty unsets; for an env file set `env_file` in the profile section (primary source)" },
     FieldDef { id: FieldId::BorgCompression,    label: "compression",     section: "methods.borg", node: "methods",     optional: false, hint: "non-empty — borg spec, e.g. zstd,6" },
     FieldDef { id: FieldId::BorgKeepDaily,      label: "keep_daily",      section: "methods.borg", node: "methods",     optional: false, hint: "number ≥0 — 0 = off; all three 0 disables pruning" },
     FieldDef { id: FieldId::BorgKeepWeekly,     label: "keep_weekly",     section: "methods.borg", node: "methods",     optional: false, hint: "number ≥0 — 0 = off; all three 0 disables pruning" },
