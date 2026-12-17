@@ -241,7 +241,10 @@ fn pad_tar_block(bytes: u64) -> u64 {
 /// engine's progress bar (keel #9 two-tier bars). Hardlinks count once per
 /// inode, apparent sizes (no sparse detection — tar to a pipe doesn't do
 /// it). `skip` = absolute paths pruned whole (the live mount points under
-/// the tree: the engines' snapshot shows them as empty dirs).
+/// the tree: the engines' snapshot shows them as empty dirs). Directories
+/// on a different st_dev (nested btrfs subvolumes, other mounts) are never
+/// descended into — the snapshot shows them as empty dirs too (bedroom-PC
+/// `/swap`: 128 GiB active swapfile, field bug 2026-12-17).
 pub fn estimate_tar_bytes(root: &Path, excludes: &[String], skip: &[PathBuf]) -> u64 {
     let Ok(root_meta) = fs::metadata(root) else {
         return 0;
@@ -251,10 +254,11 @@ pub fn estimate_tar_bytes(root: &Path, excludes: &[String], skip: &[PathBuf]) ->
         return pad_tar_block(tar_member_bytes(root_meta.len()));
     }
     let skip_set: HashSet<&Path> = skip.iter().map(|p| p.as_path()).collect();
+    let root_dev = root_meta.dev();
     let mut seen: HashSet<(u64, u64)> = HashSet::new();
     // the root `.` member's header — tar -C src . always stores it
     let mut bytes = 512u64;
-    tar_walk(root, excludes, &skip_set, &mut bytes, &mut seen, "");
+    tar_walk(root, root_dev, excludes, &skip_set, &mut bytes, &mut seen, "");
     pad_tar_block(bytes)
 }
 
@@ -266,6 +270,7 @@ pub fn estimate_tar_bytes(root: &Path, excludes: &[String], skip: &[PathBuf]) ->
 /// like tar).
 fn tar_walk(
     path: &Path,
+    root_dev: u64,
     excludes: &[String],
     skip: &HashSet<&Path>,
     bytes: &mut u64,
@@ -297,8 +302,17 @@ fn tar_walk(
         let Ok(meta) = entry.metadata() else { continue }; // lstat-based
         let ft = meta.file_type();
         if ft.is_dir() {
-            *bytes += 512; // the directory's own header
-            tar_walk(&p, excludes, skip, bytes, seen, &member);
+            *bytes += 512; // the directory's own header (tar stores the dir
+            // even where it stops — a nested subvolume shows as an empty
+            // dir in the snapshot)
+            // xdev boundary: a different st_dev = nested btrfs subvolume
+            // or other mount — the engines' snapshot shows it as an empty
+            // dir, so never descend (bedroom-PC `/swap`: a 128 GiB active
+            // swapfile in a nested subvolume inflated every live-tree
+            // estimate walk — field bug 2026-12-17).
+            if meta.dev() == root_dev {
+                tar_walk(&p, root_dev, excludes, skip, bytes, seen, &member);
+            }
         } else if ft.is_file() {
             // Hardlinks: tar stores the data once (calibrated) — count it once.
             if meta.nlink() > 1 && !seen.insert((meta.dev(), meta.ino())) {
@@ -336,7 +350,9 @@ fn tar_walk(
 /// bar (P9-B). Apparent sizes, hardlinked names counted once per inode
 /// (du semantics — borg stores hardlink items referencing the first inode).
 /// `skip` = absolute paths pruned whole (the live mount points under the
-/// tree: the engines' snapshot shows them as empty dirs).
+/// tree: the engines' snapshot shows them as empty dirs). Directories on a
+/// different st_dev (nested btrfs subvolumes, other mounts) are never
+/// descended into — same snapshot-equivalence rule as the tar walk.
 pub fn estimate_borg_bytes(root: &Path, excludes: &[String], skip: &[PathBuf]) -> u64 {
     let Ok(root_meta) = fs::metadata(root) else {
         return 0;
@@ -346,10 +362,36 @@ pub fn estimate_borg_bytes(root: &Path, excludes: &[String], skip: &[PathBuf]) -
         return count_file(&root_meta, SizeBasis::Apparent);
     }
     let skip_set: HashSet<&Path> = skip.iter().map(|p| p.as_path()).collect();
+    let root_dev = root_meta.dev();
     let mut seen: HashSet<(u64, u64)> = HashSet::new();
     let mut bytes = 0u64;
-    borg_walk(root, root, excludes, &skip_set, &mut bytes, &mut seen, "");
+    if dbg_sizing() {
+        eprintln!("[keel-walk] borg START root={} skip={}", root.display(), skip.len());
+    }
+    borg_walk(root, root, root_dev, excludes, &skip_set, &mut bytes, &mut seen, "");
+    if dbg_sizing() {
+        eprintln!("[keel-walk] borg DONE root={} visited={} bytes={}", root.display(), VISITED.with(|c| c.get()), bytes);
+        let mut tops: Vec<(String, u64)> =
+            PER_TOP.with(|m| m.borrow().iter().map(|(k, v)| (k.clone(), *v)).collect());
+        tops.sort_by(|a, b| b.1.cmp(&a.1));
+        for (k, v) in &tops {
+            eprintln!("[keel-walk]   TOP {k}: {v}");
+        }
+    }
     bytes
+}
+
+/// KEEL_DEBUG_SIZING gate for the walk tracing (stderr only; unset = zero
+/// cost beyond one cached env lookup per process).
+fn dbg_sizing() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("KEEL_DEBUG_SIZING").is_some())
+}
+
+thread_local! {
+    static VISITED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static PER_TOP: std::cell::RefCell<std::collections::HashMap<String, u64>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
 /// Accumulate apparent bytes under `path`. `prefix` is the member path of
@@ -361,6 +403,7 @@ pub fn estimate_borg_bytes(root: &Path, excludes: &[String], skip: &[PathBuf]) -
 fn borg_walk(
     root: &Path,
     path: &Path,
+    root_dev: u64,
     excludes: &[String],
     skip: &HashSet<&Path>,
     bytes: &mut u64,
@@ -377,6 +420,9 @@ fn borg_walk(
         if skip.contains(p.as_path()) {
             continue;
         }
+        if dbg_sizing() {
+            VISITED.with(|c| c.set(c.get() + 1));
+        }
         let name = entry.file_name().to_string_lossy().into_owned();
         let member = if prefix.is_empty() {
             name
@@ -390,13 +436,26 @@ fn borg_walk(
         let Ok(meta) = entry.metadata() else { continue }; // lstat-based
         let ft = meta.file_type();
         if ft.is_dir() {
-            borg_walk(root, &p, excludes, skip, bytes, seen, &member);
+            // xdev boundary — same rule as tar_walk/walk: a different
+            // st_dev is a nested subvolume or other mount; the snapshot
+            // shows it as an empty dir, so borg never sees its contents.
+            if meta.dev() == root_dev {
+                borg_walk(root, &p, root_dev, excludes, skip, bytes, seen, &member);
+            }
         } else if ft.is_file() {
             // Hardlinks: count each inode once — du semantics.
             if meta.nlink() > 1 && !seen.insert((meta.dev(), meta.ino())) {
                 continue;
             }
-            *bytes += count_file(&meta, SizeBasis::Apparent);
+            let sz = count_file(&meta, SizeBasis::Apparent);
+            if dbg_sizing() && sz >= 100_000_000 {
+                eprintln!("[keel-walk]   BIG {sz} {abs}");
+            }
+            if dbg_sizing() {
+                let top = member.split('/').next().unwrap_or("?").to_string();
+                PER_TOP.with(|m| *m.borrow_mut().entry(top).or_default() += sz);
+            }
+            *bytes += sz;
         }
         // symlinks / sockets / fifos / devices: borg archives symlinks as
         // tiny items — best-effort skip, like every other estimate walk.

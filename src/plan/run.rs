@@ -547,6 +547,19 @@ fn source_preflight(
     // The btrfs arm below builds its own SUPERSET (nested targets +
     // other sources + mounts) — it was already correct.
     let snap_excl: Vec<std::path::PathBuf> = crate::estimate::mount_points_under(src);
+    // KEEL_DEBUG_SIZING: per-method estimate dump on stderr (diagnostics for
+    // the inflated-denominator field report). stderr only — the
+    // --json-events stdout stream stays clean; unset in normal runs.
+    let dbg = std::env::var_os("KEEL_DEBUG_SIZING").is_some();
+    if dbg {
+        eprintln!(
+            "[keel-sizing] source {} src={} excludes={:?} snap_excl={:?}",
+            it.name,
+            src.display(),
+            it.excludes,
+            snap_excl
+        );
+    }
     let mut est: u64 = 0;
     if has_btrfs {
         // Deterministic exclusion set (keel #10): the tree walk must
@@ -581,14 +594,25 @@ fn source_preflight(
             basis: crate::estimate::SizeBasis::OnDisk,
             xdev: true,
         };
+        if dbg {
+            eprintln!("[keel-sizing]   btrfs excl={excl:?}");
+        }
         if let Some(tree) = &it.tree {
-            est += crate::estimate::estimate_tree_bytes_with(tree, &opts);
+            let v = crate::estimate::estimate_tree_bytes_with(tree, &opts);
+            if dbg {
+                eprintln!("[keel-sizing]   btrfs tree={} est={v}", tree.display());
+            }
+            est += v;
         }
         for t in &nested_targets {
-            est += crate::estimate::estimate_tree_bytes_with(
+            let v = crate::estimate::estimate_tree_bytes_with(
                 std::path::Path::new(&t.abs_path),
                 &opts,
             );
+            if dbg {
+                eprintln!("[keel-sizing]   btrfs nested={} est={v}", t.abs_path);
+            }
+            est += v;
         }
     }
     if it.methods.iter().any(|m| m.kind == MethodKind::Tar) {
@@ -598,7 +622,11 @@ fn source_preflight(
         // doesn't detect them). Walks what tar reads: the SNAPSHOT
         // (mount points are empty dirs there → snap_excl), with the
         // profile's tar excludes applied.
-        est += crate::estimate::estimate_tar_bytes(src, &it.excludes, &snap_excl);
+        let v = crate::estimate::estimate_tar_bytes(src, &it.excludes, &snap_excl);
+        if dbg {
+            eprintln!("[keel-sizing]   tar est={v}");
+        }
+        est += v;
     }
     if it.methods.iter().any(|m| m.kind == MethodKind::Squashfs) {
         // Matches the engine's `du -sb` raw estimate: apparent sizes,
@@ -610,7 +638,7 @@ fn source_preflight(
         // too, so denominator and numerator stay on the same basis
         // (mksquashfs prunes them from its work total — a small
         // documented drift; the bar clamps).
-        est += crate::estimate::estimate_tree_bytes_with(
+        let v = crate::estimate::estimate_tree_bytes_with(
             src,
             &crate::estimate::EstimateOpts {
                 exclude: &snap_excl,
@@ -618,6 +646,10 @@ fn source_preflight(
                 xdev: true,
             },
         );
+        if dbg {
+            eprintln!("[keel-sizing]   squashfs est={v}");
+        }
+        est += v;
     }
     if it.methods.iter().any(|m| m.kind == MethodKind::Borg) {
         // P9-B: borg's denominator. Unlike the squashfs/du basis, borg
@@ -626,7 +658,14 @@ fn source_preflight(
         // member-relative and the absolute path form). Snapshot basis
         // too: snap_excl skips the mount points (empty dirs in the
         // snapshot borg walks).
-        est += crate::estimate::estimate_borg_bytes(src, &it.excludes, &snap_excl);
+        let v = crate::estimate::estimate_borg_bytes(src, &it.excludes, &snap_excl);
+        if dbg {
+            eprintln!("[keel-sizing]   borg est={v}");
+        }
+        est += v;
+    }
+    if dbg {
+        eprintln!("[keel-sizing]   TOTAL source {} = {est}", it.name);
     }
     let total = if est > 0 { Some(est) } else { None };
     emit(ev, &RunEvent::SourceTotal { idx: it.idx, total });
