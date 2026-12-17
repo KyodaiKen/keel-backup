@@ -139,8 +139,12 @@ pub(crate) fn run_methods(
                         on_progress: &|raw, written| {
                             emit(ev, &RunEvent::Progress {
                                 idx: it.idx,
+                                // Multi-stream sources share one bar: the
+                                // written side is cumulative too (a second
+                                // method must show the first one's bytes as
+                                // well, not replace them).
                                 raw: progress.raw + raw,
-                                written,
+                                written: progress.written + written,
                             });
                         },
                     })
@@ -256,7 +260,7 @@ pub(crate) fn run_methods(
                                         emit(ev, &RunEvent::Progress {
                                             idx: it.idx,
                                             raw: progress.raw + raw,
-                                            written,
+                                            written: progress.written + written,
                                         });
                                     },
                                 })
@@ -361,7 +365,7 @@ pub(crate) fn run_methods(
                             emit(ev, &RunEvent::Progress {
                                 idx: it.idx,
                                 raw: progress.raw + raw,
-                                written,
+                                written: progress.written + written,
                             });
                         },
                     })
@@ -433,10 +437,34 @@ pub(crate) fn run_methods(
                     compression: bc.compression.clone(),
                     excludes: it.excludes.clone(),
                 };
-                match crate::borg::create(&cfg) {
-                    Ok((pass, bootstrapped)) => {
+                // field bug 250454e:1 — borg used to run fully synchronous
+                // (`Command::output()`), emitting NOTHING for the whole
+                // archive: the bar froze on the previous stream's leftover
+                // values while the ETA counted up. Now borg runs with
+                // `--log-json --progress` and its stderr archive_progress
+                // stream feeds the SAME cumulative Progress path every
+                // other method uses (raw = original_size, written =
+                // deduplicated_size — what lands on the repo disk).
+                let res = (|| -> anyhow::Result<(String, bool, Option<crate::borg::BorgStats>)> {
+                    crate::borg::create(&cfg, &|raw, written| {
+                        emit(ev, &RunEvent::Progress {
+                            idx: it.idx,
+                            raw: progress.raw + raw,
+                            written: progress.written + written,
+                        });
+                    })
+                })();
+                match res {
+                    Ok((pass, bootstrapped, stats)) => {
                         state.any_borg_ok = true;
                         state.borg_pass = pass;
+                        // The bytes borg actually processed advance the
+                        // run-total numerator (SourceDone) + the manifest —
+                        // borg entries used to carry no sizes at all.
+                        if let Some(s) = &stats {
+                            progress.raw += s.original_size;
+                            progress.written += s.deduplicated_size;
+                        }
                         if bootstrapped {
                             state.borg_bootstrapped = true;
                             emit(
@@ -454,8 +482,8 @@ pub(crate) fn run_methods(
                             error: None,
                             snapshot: src.display().to_string(),
                             stream_rel: None,
-                            raw_bytes: None,
-                            size_bytes: None,
+                            raw_bytes: stats.as_ref().map(|s| s.original_size),
+                            size_bytes: stats.as_ref().map(|s| s.deduplicated_size),
                             archive: Some(m.artifact.clone()),
                             repo: Some(bc.repo.display().to_string()),
                             extra: base_extra.clone(),
@@ -465,7 +493,21 @@ pub(crate) fn run_methods(
                             &RunEvent::SourceOk {
                                 idx: it.idx,
                                 engine: "borg".into(),
-                                note: format!("archive {} in {}", m.artifact, bc.repo.display()),
+                                note: match &stats {
+                                    // "stored" = deduplicated_size: what
+                                    // actually landed on the repo disk
+                                    // (other methods show artifact size —
+                                    // same semantic).
+                                    Some(s) => format!(
+                                        "{} raw → {} stored (archive {})",
+                                        engine::human(s.original_size),
+                                        engine::human(s.deduplicated_size),
+                                        m.artifact
+                                    ),
+                                    None => {
+                                        format!("archive {} in {}", m.artifact, bc.repo.display())
+                                    }
+                                },
                             },
                         );
                     }
@@ -513,7 +555,7 @@ pub(crate) fn run_methods(
                             emit(ev, &RunEvent::Progress {
                                 idx: it.idx,
                                 raw: progress.raw + raw,
-                                written,
+                                written: progress.written + written,
                             });
                         },
                     })

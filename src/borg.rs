@@ -28,7 +28,7 @@
 //!   parses values out of it; that file belongs in the profile's `env_file`.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use anyhow::{bail, Context, Result};
 
@@ -202,6 +202,24 @@ fn borg_env(passphrase: &str) -> Vec<(&str, &str)> {
     if !passphrase.is_empty() {
         v.insert(0, ("BORG_PASSPHRASE", passphrase));
     }
+    // borg's JSON output (`--log-json` / `--json`) depends on the locale
+    // being UTF-8 — borg bug #2273: Python picks the stderr/stdout encoding
+    // from the locale, and "C"/"ASCII" locales mangle (or crash on) the
+    // non-ASCII paths a home directory full of umlauts contains. keel runs
+    // under sudo (which strips LANG/LC_* by default) or from a TUI whose
+    // env may carry no locale at all — so when NOTHING in our env declares
+    // UTF-8, force C.UTF-8 (present on every glibc system keel targets;
+    // an explicit UTF-8 locale in the env always wins).
+    let locale_utf8 = ["LC_ALL", "LC_CTYPE", "LANG"]
+        .iter()
+        .filter_map(|k| std::env::var(k).ok())
+        .any(|v| {
+            let u = v.to_ascii_uppercase();
+            u.contains("UTF-8") || u.contains("UTF8")
+        });
+    if !locale_utf8 {
+        v.push(("LC_ALL", "C.UTF-8"));
+    }
     v
 }
 
@@ -238,12 +256,64 @@ pub struct BorgCreateConfig {
     pub excludes: Vec<String>,
 }
 
+/// One parsed `archive_progress` object → `Some((raw, written))`.
+///
+/// written = deduplicated_size (what lands on the repo disk), falling
+/// back to compressed_size when absent. Keys may be missing — the
+/// `finished: true` marker line carries none (probed 2026-12-17, borg
+/// 1.4.5) — in which case there is nothing to report and we return None
+/// (the caller simply fires no event; the --json stats close the run).
+pub fn borg_progress_from(v: &serde_json::Value) -> Option<(u64, u64)> {
+    if v.get("type").and_then(|t| t.as_str()) != Some("archive_progress") {
+        return None;
+    }
+    let raw = v.get("original_size").and_then(|x| x.as_u64())?;
+    let written = v
+        .get("deduplicated_size")
+        .and_then(|x| x.as_u64())
+        .or_else(|| v.get("compressed_size").and_then(|x| x.as_u64()))
+        .unwrap_or(0);
+    Some((raw, written))
+}
+
+/// Final archive stats, from `borg create --json`'s stdout object
+/// (`archive.stats`). The authoritative end state: the last
+/// `archive_progress` line carries `finished: true` WITHOUT any size keys
+/// (probed 2026-12-17, borg 1.4.5), so live events can't provide it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BorgStats {
+    /// Size of files + metadata before compression — the bar's "raw" side.
+    pub original_size: u64,
+    /// Size after compression (all data, duplicates included).
+    pub compressed_size: u64,
+    /// Size deduplicated against the repo — what actually lands on the
+    /// backup disk (the bar's "written" side).
+    pub deduplicated_size: u64,
+    /// Number of regular files archived.
+    pub nfiles: u64,
+}
+
 /// `borg init` (only if needed) + `borg create` of one snapshot into the repo.
 ///
-/// Returns `(passphrase, bootstrapped)` so the caller can issue a loud
-/// notice when a new passphrase was generated, and reuse the passphrase for
-/// the end-of-run `borg prune`.
-pub fn create(cfg: &BorgCreateConfig) -> Result<(String, bool)> {
+/// Progress (field bug 250454e:1): the old synchronous `Command::output()`
+/// emitted NOTHING for the whole archive — the TUI bar froze while the ETA
+/// counted up. borg's documented frontend API (internals/frontends.html)
+/// is `--progress` + `--log-json`: a stream of JSON lines on stderr whose
+/// `archive_progress` objects carry `original_size` / `compressed_size` /
+/// `deduplicated_size` / `nfiles` / `path` as the archive grows. This runs
+/// borg with those flags plus `--json`, parses the stderr stream line by
+/// line, and feeds `on_progress(raw, written)` — raw = original_size (bytes
+/// processed), written = deduplicated_size (bytes landing on the repo disk,
+/// falling back to compressed_size when absent). The final stats come from
+/// the `--json` object on stdout, NOT the progress lines.
+///
+/// Returns `(passphrase, bootstrapped, stats)` so the caller can issue a
+/// loud notice when a new passphrase was generated, reuse the passphrase
+/// for the end-of-run `borg prune`, and record the archive sizes.
+pub fn create(
+    cfg: &BorgCreateConfig,
+    on_progress: &dyn Fn(u64, u64),
+) -> Result<(String, bool, Option<BorgStats>)> {
     valid_excludes(&cfg.excludes)?;
     // #11c: env-first resolution. The profile's `env_file` is already loaded
     // into this process's env before any borg step (plan/run.rs loads it at
@@ -274,7 +344,12 @@ pub fn create(cfg: &BorgCreateConfig) -> Result<(String, bool)> {
         run_borg(&init_args, &passphrase, "init")?;
     }
 
-    let mut args: Vec<String> = vec!["create".to_string(), "--stats".to_string()];
+    let mut args: Vec<String> = vec![
+        "create".to_string(),
+        "--json".to_string(),
+        "--log-json".to_string(),
+        "--progress".to_string(),
+    ];
     args.push(format!("-C{}", cfg.compression));
     for e in &cfg.excludes {
         args.push("-e".into());
@@ -288,20 +363,83 @@ pub fn create(cfg: &BorgCreateConfig) -> Result<(String, bool)> {
     for (k, v) in borg_env(&passphrase) {
         cmd.env(k, v);
     }
-    let o = cmd
-        .output()
+    // stdout must NEVER be inherited: under `keel run --json-events` the
+    // TUI's JSON protocol owns our stdout — borg's `--json` object would
+    // corrupt the event stream. Pipe and drain both ends.
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd
+        .spawn()
         .context("failed to spawn `borg create`")?;
-    if !o.status.success() {
-        let err = String::from_utf8_lossy(&o.stderr);
-        let out = String::from_utf8_lossy(&o.stdout);
+    let stdout_h = child.stdout.take().expect("stdout piped");
+    let stderr_h = child.stderr.take().expect("stderr piped");
+
+    // stdout drain thread: the --json object is small, but a full pipe
+    // would block borg — read it to completion regardless.
+    let out_join = std::thread::spawn(move || {
+        use std::io::Read as _;
+        let mut s = String::new();
+        let mut h = stdout_h;
+        let _ = h.read_to_string(&mut s);
+        s
+    });
+
+    // stderr: one JSON object per line (`--log-json`). `archive_progress`
+    // lines drive the bar; ERROR/CRITICAL log messages and non-JSON lines
+    // (borg prints argument-parse failures as plain text BEFORE the logging
+    // setup) are collected for the error message.
+    let mut err_lines: Vec<String> = Vec::new();
+    {
+        use std::io::BufRead as _;
+        let reader = std::io::BufReader::new(stderr_h);
+        for line in reader.lines() {
+            let Ok(line) = line else { break };
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else {
+                err_lines.push(line); // plain text: pre-logging failure
+                continue;
+            };
+            let ty = v.get("type").and_then(|t| t.as_str()).unwrap_or("");
+            if ty == "archive_progress" {
+                if let Some((raw, written)) = borg_progress_from(&v) {
+                    on_progress(raw, written);
+                }
+            } else if ty == "log_message" {
+                let lvl = v.get("levelname").and_then(|x| x.as_str()).unwrap_or("");
+                if lvl == "ERROR" || lvl == "CRITICAL" {
+                    if let Some(m) = v.get("message").and_then(|x| x.as_str()) {
+                        err_lines.push(m.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    let stdout_text = out_join.join().unwrap_or_default();
+    let status = child.wait().context("waiting for `borg create`")?;
+    if !status.success() {
+        let err = if err_lines.is_empty() {
+            stdout_text.trim().to_string()
+        } else {
+            err_lines.join("\n")
+        };
         bail!(
             "`borg create {}` failed ({}):\n{}",
             cfg.archive,
-            o.status.code().map(|c| c.to_string()).unwrap_or_default(),
-            if err.trim().is_empty() { out.trim() } else { err.trim() }
+            status.code().map(|c| c.to_string()).unwrap_or_default(),
+            err.trim()
         );
     }
-    Ok((passphrase, bootstrapped))
+    // Authoritative end state: the --json object's archive.stats. Missing
+    // or unparsable costs the manifest sizes only, never the run.
+    let stats = serde_json::from_str::<serde_json::Value>(&stdout_text)
+        .ok()
+        .and_then(|v| v.get("archive").and_then(|a| a.get("stats").cloned()))
+        .map(|s| BorgStats {
+            original_size: s.get("original_size").and_then(|x| x.as_u64()).unwrap_or(0),
+            compressed_size: s.get("compressed_size").and_then(|x| x.as_u64()).unwrap_or(0),
+            deduplicated_size: s.get("deduplicated_size").and_then(|x| x.as_u64()).unwrap_or(0),
+            nfiles: s.get("nfiles").and_then(|x| x.as_u64()).unwrap_or(0),
+        });
+    Ok((passphrase, bootstrapped, stats))
 }
 
 /// Prune the shared repo to the configured retention. Run once per keel run,
@@ -697,6 +835,36 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// `borg_progress_from` against the REAL probe output of 2026-12-17
+    /// (borg 1.4.5, `--log-json --progress`): the mid-run line carries the
+    /// cumulative sizes; the `finished: true` marker carries NO size keys
+    /// (→ None, no event); other types never match.
+    #[test]
+    fn borg_progress_lines_parse_as_pinned_by_probe() {
+        let mid: serde_json::Value = serde_json::from_str(
+            r#"{"original_size": 13176040, "compressed_size": 11386863, "deduplicated_size": 503, "nfiles": 277, "type": "archive_progress", "path": ""}"#,
+        ).unwrap();
+        assert_eq!(borg_progress_from(&mid), Some((13176040, 503)));
+
+        // finished marker: no sizes → nothing to report
+        let fin: serde_json::Value =
+            serde_json::from_str(r#"{"time": 1797516445.3, "type": "archive_progress", "finished": true}"#).unwrap();
+        assert_eq!(borg_progress_from(&fin), None);
+
+        // dedup absent → compressed fallback
+        let nod: serde_json::Value = serde_json::from_str(
+            r#"{"original_size": 99, "compressed_size": 50, "type": "archive_progress"}"#,
+        ).unwrap();
+        assert_eq!(borg_progress_from(&nod), Some((99, 50)));
+
+        // other types never produce progress
+        let other: serde_json::Value =
+            serde_json::from_str(r#"{"type": "progress_message", "message": "x"}"#).unwrap();
+        assert_eq!(borg_progress_from(&other), None);
+        let garbage = serde_json::Value::String("not an object".into());
+        assert_eq!(borg_progress_from(&garbage), None);
+    }
+
     #[test]
     fn archive_names_are_borg_safe() {
         let n = archive_name("home");
@@ -740,15 +908,22 @@ mod tests {
         // `borg list --short` lines.
         let listed = |excludes: &[&str], archive: &str| -> Vec<String> {
             let ex: Vec<String> = excludes.iter().map(|s| s.to_string()).collect();
-            let (passphrase, _) = create(&BorgCreateConfig {
-                repo: repo.clone(),
-                passphrase_file: bp.clone(),
-                snapshot: snap.clone(),
-                archive: archive.to_string(),
-                compression: "auto".to_string(),
-                excludes: ex,
-            })
+            let (passphrase, _, stats) = create(
+                &BorgCreateConfig {
+                    repo: repo.clone(),
+                    passphrase_file: bp.clone(),
+                    snapshot: snap.clone(),
+                    archive: archive.to_string(),
+                    compression: "auto".to_string(),
+                    excludes: ex,
+                },
+                &|_raw, _written| {},
+            )
             .expect("borg create failed");
+            // The --json stats must land (manifest sizes + done line).
+            let s = stats.expect("borg create --json must yield archive.stats");
+            assert!(s.original_size > 0, "stats empty: {s:?}");
+            assert!(s.deduplicated_size <= s.compressed_size || s.nfiles == 0);
             let o = Command::new("borg")
                 .args(["list", "--short", &format!("{}::{archive}", repo.display())])
                 .env("BORG_PASSPHRASE", passphrase)
