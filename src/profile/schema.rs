@@ -164,7 +164,10 @@ pub struct BorgMethod {
     /// no repo yet: generated, written `0400`, loud notice). An env-shaped
     /// file here is REFUSED — keel never sends a whole file as a passphrase
     /// (field-test bug #11). If the repo already exists, keel never invents
-    /// a passphrase for a live repo.
+    /// a passphrase for a live repo. Empty = unset (the env_file alone is a
+    /// complete setup — Kyo 2026-12-17 #4): the key may be omitted in YAML.
+    #[serde(default)]
+    #[serde(skip_serializing_if = "is_empty_path")]
     pub passphrase_file: PathBuf,
     /// Borg compression spec, default `zstd,6`.
     #[serde(default = "default_borg_compression")]
@@ -177,6 +180,10 @@ pub struct BorgMethod {
     pub keep_weekly: u32,
     #[serde(default = "default_keep_monthly")]
     pub keep_monthly: u32,
+}
+
+pub(crate) fn is_empty_path(p: &std::path::PathBuf) -> bool {
+    p.as_os_str().is_empty()
 }
 
 pub(crate) fn default_borg_compression() -> String {

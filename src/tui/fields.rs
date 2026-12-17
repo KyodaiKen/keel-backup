@@ -51,7 +51,7 @@ pub(crate) const FIELDS: &[FieldDef] = &[
     FieldDef { id: FieldId::ZstdLevel,          label: "zstd_level",      section: "engines",      node: "engines",     optional: false, hint: "number 1..=22" },
     FieldDef { id: FieldId::ZstdThreads,        label: "zstd_threads",    section: "engines",      node: "engines",     optional: true,  hint: "number ≥1 — empty = auto (all cores)" },
     FieldDef { id: FieldId::BorgRepo,           label: "repo",            section: "methods.borg", node: "methods",     optional: false, hint: "non-empty — repo dir or ssh:// URL" },
-    FieldDef { id: FieldId::BorgPassphraseFile, label: "passphrase_file", section: "methods.borg", node: "methods",     optional: false, hint: "non-empty — raw one-line passphrase file (KEY=*** files → profile env_file)" },
+    FieldDef { id: FieldId::BorgPassphraseFile, label: "passphrase_file", section: "methods.borg", node: "methods",     optional: true,  hint: "raw one-line passphrase file — empty unsets (BORG_PASSPHRASE via profile env_file is the primary source)" },
     FieldDef { id: FieldId::BorgCompression,    label: "compression",     section: "methods.borg", node: "methods",     optional: false, hint: "non-empty — borg spec, e.g. zstd,6" },
     FieldDef { id: FieldId::BorgKeepDaily,      label: "keep_daily",      section: "methods.borg", node: "methods",     optional: false, hint: "number ≥0 — 0 = off; all three 0 disables pruning" },
     FieldDef { id: FieldId::BorgKeepWeekly,     label: "keep_weekly",     section: "methods.borg", node: "methods",     optional: false, hint: "number ≥0 — 0 = off; all three 0 disables pruning" },
@@ -211,10 +211,13 @@ pub(crate) fn field_apply(
             }
         }
         FieldId::BorgRepo | FieldId::BorgPassphraseFile | FieldId::BorgCompression => {
-            // All three refuse empty (repo + passphrase_file are required;
-            // compression too — the YAML default only applies when the key
-            // is absent).
-            if t.is_empty() {
+            // repo + compression refuse empty (compression's YAML default
+            // only applies when the key is absent). passphrase_file ACCEPTS
+            // empty = unset (Kyo 2026-12-17 #4: the env_file migration needs
+            // a way to CLEAR a legacy passphrase_file — env-supplied
+            // BORG_PASSPHRASE is the primary source, the file is the legacy
+            // fallback / bootstrap storage).
+            if t.is_empty() && id != FieldId::BorgPassphraseFile {
                 return Err(format!("borg {} must not be empty", field_label(id)));
             }
             if had_block {
@@ -269,10 +272,18 @@ pub(crate) fn field_apply(
             }
         }
     }
-    // Materialise a fully-populated stage into the profile.
+    // Materialise a fully-populated stage into the profile. The passphrase
+    // half is satisfied by EITHER a passphrase_file OR the profile env_file
+    // (env-first is the primary design — Kyo 2026-12-15; the editor must not
+    // dead-end an env_file-only setup — #4).
     if borg && completes && !had_block {
+        let pass_ok = stage
+            .as_ref()
+            .map(|s| !s.passphrase_file.as_os_str().is_empty())
+            .unwrap_or(false)
+            || prof.env_file.is_some();
         if let Some(s) = stage.as_ref() {
-            if !s.repo.as_os_str().is_empty() && !s.passphrase_file.as_os_str().is_empty() {
+            if !s.repo.as_os_str().is_empty() && pass_ok {
                 prof.methods.borg = Some(stage.take().unwrap());
             }
         }

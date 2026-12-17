@@ -72,7 +72,8 @@ pub(crate) fn apply_field_edit(st: &mut State) {
             ""
         };
         st.msg = format!(
-            "{label} staged — the borg block materialises once repo + passphrase_file are both set{env_note}"
+            "{label} staged — the borg block materialises once repo is set and \
+             passphrase_file (or the profile env_file) is set{env_note}"
         );
         if let Some(fe) = st.field_editor.as_mut() {
             fe.editing = None;
@@ -278,15 +279,20 @@ sources:
         let back: profile::Profile = serde_yaml::from_str(&y).unwrap();
         assert_eq!(back.methods.borg.as_ref().unwrap().repo, PathBuf::from("/mnt/backup/borg"));
 
-        // Required fields still refuse empty — with and without a block.
+        // repo still refuses empty — with and without a block.
         let mut stage2: Option<profile::BorgMethod> = None;
         assert!(field_apply(FieldId::BorgRepo, &mut prof, "", &mut stage2).is_err(), "empty repo refused");
+        // passphrase_file ACCEPTS blank = unset (#4, Kyo 2026-12-17): on a
+        // bare profile it stages an empty value without materialising
+        // (repo is still missing), and the profile stays untouched.
         let mut bare: profile::Profile = serde_yaml::from_str(
             "name: T\ndestination:\n  mount_point: /mnt/backup\n",
         )
         .unwrap();
-        assert!(field_apply(FieldId::BorgPassphraseFile, &mut bare, "  ", &mut stage2).is_err(), "blank passphrase_file refused");
-        assert!(stage2.is_none(), "a refused edit stages nothing");
+        let r = field_apply(FieldId::BorgPassphraseFile, &mut bare, "  ", &mut stage2);
+        assert!(r.is_ok(), "blank passphrase_file must be accepted (= unset), got: {:?}", r);
+        assert!(bare.methods.borg.is_none(), "no repo → nothing materialises");
+        assert!(stage2.as_ref().unwrap().passphrase_file.as_os_str().is_empty());
     }
 
     /// Kyo's exact dead-end (2026-12-14): a source selects borg, the plan
@@ -398,6 +404,78 @@ sources:
         let re: profile::Profile = serde_yaml::from_str(&text).unwrap();
         assert!(re.description.is_none(), "the re-parsed profile has no description");
         assert_eq!(re.name, "TEST");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// #4 (Kyo 2026-12-17): the env_file migration must be completable in
+    /// the editor. A legacy `passphrase_file` can be CLEARED (empty input =
+    /// unset, no refusal), the methods node saves, and the re-parsed file
+    /// simply omits the key (skip_serializing_if). env_file-only setups also
+    /// materialise the borg block with repo alone.
+    #[test]
+    fn borg_passphrase_file_clearable_and_envfile_materialises() {
+        let dir = std::env::temp_dir().join(format!("keel-tui-4-clear-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pp = dir.join("profile.yaml");
+        std::fs::write(
+            &pp,
+            "name: T\ndestination:\n  mount_point: /mnt/backup\n\
+             sources:\n  - path: /home\n    methods: [borg]\n\
+             methods:\n    borg:\n      repo: /mnt/backup/borg\n      passphrase_file: /home/kyo/secrets/keel.env\n",
+        )
+        .unwrap();
+        let mut st = State::new(Some(pp.display().to_string()));
+        assert!(st.profile.is_some(), "profile must load: {:?}", st.profile_err);
+
+        open_field_editor(&mut st);
+        let fields = visible_fields(&st.profile.as_ref().unwrap().1);
+        let pidx = fields.iter().position(|f| f.id == FieldId::BorgPassphraseFile).unwrap();
+        st.field_editor.as_mut().unwrap().sel = pidx;
+        st.field_editor.as_mut().unwrap().editing = Some(FieldId::BorgPassphraseFile);
+        st.field_editor.as_mut().unwrap().chars = Vec::new(); // cleared
+        st.field_editor.as_mut().unwrap().cursor = 0;
+        apply_field_edit(&mut st);
+        // No refusal: the field applied, the block survives, methods touched.
+        assert!(
+            st.profile.as_ref().unwrap().1.methods.borg.as_ref().unwrap().passphrase_file.as_os_str().is_empty(),
+            "empty input unsets passphrase_file, got: {}",
+            st.msg
+        );
+        assert!(st.profile_dirty && st.touched.contains("methods"));
+
+        st.field_editor = None;
+        save_profile(&mut st);
+        let text = std::fs::read_to_string(&pp).unwrap();
+        let re: profile::Profile = serde_yaml::from_str(&text).unwrap();
+        let b = re.methods.borg.as_ref().unwrap();
+        assert_eq!(b.repo, PathBuf::from("/mnt/backup/borg"), "repo survives");
+        assert!(b.passphrase_file.as_os_str().is_empty(), "cleared after re-parse");
+        assert!(!text.contains("passphrase_file"), "the empty key is omitted, got:\n{text}");
+
+        // env_file-only materialisation: no block, borg selected, env_file
+        // set → repo alone completes the block.
+        let pp2 = dir.join("envonly.yaml");
+        std::fs::write(
+            &pp2,
+            "name: T2\nenv_file: /home/kyo/secrets/keel.env\n\
+             destination:\n  mount_point: /mnt/backup\n\
+             sources:\n  - path: /home\n    methods: [borg]\n",
+        )
+        .unwrap();
+        let mut st2 = State::new(Some(pp2.display().to_string()));
+        assert!(st2.profile.is_some(), "profile must load: {:?}", st2.profile_err);
+        open_field_editor(&mut st2);
+        let fields2 = visible_fields(&st2.profile.as_ref().unwrap().1);
+        let ridx = fields2.iter().position(|f| f.id == FieldId::BorgRepo).unwrap();
+        st2.field_editor.as_mut().unwrap().sel = ridx;
+        st2.field_editor.as_mut().unwrap().editing = Some(FieldId::BorgRepo);
+        st2.field_editor.as_mut().unwrap().chars = "/mnt/backup/borg".chars().collect();
+        apply_field_edit(&mut st2);
+        let b2 = st2.profile.as_ref().unwrap().1.methods.borg.as_ref();
+        assert!(b2.is_some(), "repo + env_file must materialise the block, got: {}", st2.msg);
+        assert!(b2.unwrap().passphrase_file.as_os_str().is_empty());
 
         std::fs::remove_dir_all(&dir).ok();
     }

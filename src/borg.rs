@@ -116,7 +116,8 @@ pub fn resolve_capture_pass(
                 "passphrase_file {} looks like an ENV FILE (KEY=*** lines) — \
                  keel will not send the whole file as a passphrase. Put \
                  `BORG_PASSPHRASE=*** in the profile's `env_file:` \
-                 (keel loads it literally, `$`-safe) instead, or point \
+                 (keel loads it literally, `$`-safe), then clear \
+                 `passphrase_file` (empty is fine), or point \
                  `passphrase_file` at a raw one-line file.",
                 file.display()
             );
