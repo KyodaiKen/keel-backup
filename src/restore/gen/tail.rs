@@ -428,7 +428,11 @@ mod tests {
             "silent umount at FINISH must not survive"
         );
         // the log tee is in place (Kyo field request 2026-12-17)
-        assert!(s.contains("tee -a \"$PWD/restore.log\""), "restore.log tee emitted");
+        assert!(s.contains("tee >(awk \"$KEEL_AWK_FILTER\" >> \"$PWD/restore.log\")"), "restore.log tee with progress filter emitted");
+        assert!(
+            s.contains("split($0, seg, \"\\r\")"),
+            "awk filter splits on carriage returns"
+        );
         assert!(s.contains("[ -w . ]"), "log tee guarded by writability check");
         // the silent-pause message for the --no-i-r index build
         assert!(s.contains("building restore index"), "index-build message emitted");

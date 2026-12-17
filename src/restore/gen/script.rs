@@ -30,12 +30,24 @@ pub(crate) fn bash_head(ctx: &GenCtx) -> String {
     // Kyo field request 2026-12-17: the whole transcript lands in
     // restore.log next to the artifacts. Process substitution keeps the
     // script's exit status intact (no pipe); a read-only/unwritable day
-    // dir must not kill the restore, hence the writability guard. rsync
-    // progress2 rewrites one line with \r — the log carries ~100 KB of
-    // those per hour, harmless.
+    // dir must not kill the restore, hence the writability guard.
+    // Kyo round-4 request (2026-12-17): strip the \r-rewritten progress
+    // lines (rsync progress2, pv, borg) from the LOG — the terminal still
+    // shows live progress, the log keeps one line per real event plus the
+    // final state of each progress line. 70 MB of \r noise became ~1 MB.
+    // The filter lives in a variable (awk program passed as an argument —
+    // no temp file, no open race). Nested process substitution: the outer
+    // tee feeds the terminal UNFILTERED and a second copy through awk into
+    // the log; awk keeps only the final \r-state of each rewritten line.
+    s.push_str("KEEL_AWK_FILTER='{\n");
+    s.push_str("    n = split($0, seg, \"\\r\")\n");
+    s.push_str("    cur = \"\"\n");
+    s.push_str("    for (i = 1; i <= n; i++) if (seg[i] != \"\") cur = seg[i]\n");
+    s.push_str("    if (cur != \"\") print cur\n");
+    s.push_str("}'\n");
     s.push_str("if [ -w . ]; then\n");
-    s.push_str("    exec > >(tee -a \"$PWD/restore.log\") 2> >(tee -a \"$PWD/restore.log\" >&2)\n");
-    s.push_str("    echo \"logging this run to $PWD/restore.log\"\n");
+    s.push_str("    exec > >(tee >(awk \"$KEEL_AWK_FILTER\" >> \"$PWD/restore.log\")) 2> >(tee >(awk \"$KEEL_AWK_FILTER\" >> \"$PWD/restore.log\") >&2)\n");
+    s.push_str("    echo \"logging this run to $PWD/restore.log (progress lines stripped)\"\n");
     s.push_str("else\n");
     s.push_str("    echo \"note: day dir is not writable — no restore.log will be written\" >&2\n");
     s.push_str("fi\n\n");
