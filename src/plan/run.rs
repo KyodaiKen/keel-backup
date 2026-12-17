@@ -634,6 +634,9 @@ fn source_preflight(
         // the SNAPSHOT — mount points are empty dirs there — so the
         // walk skips them all (snap_excl + xdev), NOT crossing mounts
         // like the old live-tree walk did (field-test Bug 20a7115:2).
+        // Live-tree sources (non-btrfs: no snapshot) get the same gate
+        // INSIDE the engine now — `submount_excludes` + `du --exclude`
+        // (field round 4: mksquashfs imaged the mounted ESP under /boot).
         // Profile excludes are NOT pruned: du -sb counts excluded files
         // too, so denominator and numerator stay on the same basis
         // (mksquashfs prunes them from its work total — a small

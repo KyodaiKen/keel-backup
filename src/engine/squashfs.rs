@@ -165,16 +165,65 @@ pub fn parse_squashfs_tick(seg: &str) -> Option<SquashfsTick> {
     parse_squashfs_progress(t).map(|(d, tot)| SquashfsTick::Counter(d, tot))
 }
 
+/// mksquashfs CONTENTS-exclusion patterns for the live mounts under `src`.
+///
+/// mksquashfs has NO `--one-file-system` (tar/borg get theirs for free):
+/// on a LIVE-tree source — every non-btrfs filesystem and every btrfs
+/// directory that is not a subvolume root — nested mounts would be imaged
+/// as ordinary tree content (field round 4: the `/boot` capture swallowed
+/// the mounted ESP, boot.squashfs = boot.tar + ESP bytes). Snapshot
+/// sources have no mounts under them (mountinfo lists live-tree mounts
+/// only), so this is a no-op there.
+///
+/// Probed 2026-12-17 (squashfs-tools 4.7.4, `-wildcards`): `-e 'rel/*'`
+/// excludes every direct child AND prunes mksquashfs's descent into them,
+/// so ONE pattern per mount covers the whole subtree — no depth ladder
+/// needed — while the mount-point directory itself stays in the image
+/// (empty), exactly the shape tar/borg's `--one-file-system` produce.
+/// Multi-component rels (`boot/efi/*`) work the same.
+///
+/// Mount-point paths containing glob characters (`*?[]`) would leak into
+/// the pattern unescaped — pathological for real mount points, noted not
+/// handled.
+pub fn submount_excludes(src: &Path, mounts: &[std::path::PathBuf]) -> Vec<String> {
+    mounts
+        .iter()
+        .filter_map(|m| {
+            let rel = m.strip_prefix(src).ok()?;
+            let rel = rel.to_str()?;
+            if rel.is_empty() {
+                return None;
+            }
+            Some(format!("{rel}/*"))
+        })
+        .collect()
+}
+
 /// `mksquashfs <src> <out> -quiet -comp zstd -Xcompression-level N
 /// [-wildcards -e …]` → read-only image artifact.
 ///
-/// Raw bytes are estimated with `du -sb` (counts excluded files too — it is a
-/// progress estimate, like any whole-tree archive). Excluded files are never
-/// imaged (mksquashfs prunes them from the tree).
+/// Raw bytes are estimated with `du -sb` (counts profile-excluded files
+/// too — it is a progress estimate, like any whole-tree archive; live
+/// submount CONTENTS are excluded via `--exclude` so estimate and image
+/// stay on the same basis). Excluded files are never imaged (mksquashfs
+/// prunes them from the tree).
 pub fn squashfs(cfg: &SquashfsConfig) -> Result<SentStream> {
 
-    // Raw-size estimate for the progress bar.
-    let raw_estimate: u64 = match Command::new("du").args(["-sb"]).arg(cfg.src).output() {
+    // Live mounts under the source (no-op for snapshot sources — see
+    // `submount_excludes`). Gating happens HERE because mksquashfs has no
+    // xdev-style flag; tar/borg mask the same case with --one-file-system.
+    let submounts = crate::estimate::mount_points_under(cfg.src);
+    let sub_excl = submount_excludes(cfg.src, &submounts);
+
+    // Raw-size estimate for the progress bar. `du --exclude=<mount>` prunes
+    // each nested mount's subtree (probed: basename-or-path match, descent
+    // pruned) so the denominator matches what mksquashfs will image.
+    let mut du = Command::new("du");
+    du.args(["-sb"]);
+    for m in &submounts {
+        du.arg(format!("--exclude={}", m.display()));
+    }
+    let raw_estimate: u64 = match du.arg(cfg.src).output() {
         Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout)
             .split_whitespace()
             .next()
@@ -183,23 +232,7 @@ pub fn squashfs(cfg: &SquashfsConfig) -> Result<SentStream> {
         _ => 0,
     };
 
-    let mut args: Vec<String> = Vec::new();
-    args.push(cfg.src.to_string_lossy().to_string());
-    args.push(cfg.out.to_string_lossy().to_string());
-    args.push("-quiet".into());
-    // `-percentage`: one bare integer per CHANGED percent. NOT `-progress`:
-    // its pipe-mode bar throttles to multiples of 100 work units (upstream
-    // progressbar.c), so fast/medium runs emit ~2 lines (field-test Bug#2).
-    args.push("-percentage".into());
-    args.extend(["-comp".into(), "zstd".into()]);
-    args.extend(["-Xcompression-level".into(), cfg.zstd_level.to_string()]);
-    if !cfg.excludes.is_empty() {
-        args.push("-wildcards".into());
-        for e in cfg.excludes {
-            args.push("-e".into());
-            args.push(e.clone());
-        }
-    }
+    let args = mksquashfs_argv(cfg, &sub_excl);
 
     // `stdbuf -o0` when available (Linux): mksquashfs's libc buffers a
     // non-TTY stdout until exit otherwise (probed 2026-12-13), and the
@@ -214,6 +247,36 @@ pub fn squashfs(cfg: &SquashfsConfig) -> Result<SentStream> {
     };
     cmd.arg("mksquashfs").args(&args);
     run_mksquashfs(cfg, cmd, raw_estimate)
+}
+
+/// Pure: the mksquashfs argv (after the binary name). Split out so the
+/// submount-gating merge (profile excludes + `submount_excludes` patterns)
+/// is unit-testable without the binary — the container has no mksquashfs.
+fn mksquashfs_argv(cfg: &SquashfsConfig, sub_excl: &[String]) -> Vec<String> {
+    let mut args: Vec<String> = Vec::new();
+    args.push(cfg.src.to_string_lossy().to_string());
+    args.push(cfg.out.to_string_lossy().to_string());
+    args.push("-quiet".into());
+    // `-percentage`: one bare integer per CHANGED percent. NOT `-progress`:
+    // its pipe-mode bar throttles to multiples of 100 work units (upstream
+    // progressbar.c), so fast/medium runs emit ~2 lines (field-test Bug#2).
+    args.push("-percentage".into());
+    args.extend(["-comp".into(), "zstd".into()]);
+    args.extend(["-Xcompression-level".into(), cfg.zstd_level.to_string()]);
+    let all_excl: Vec<&str> = cfg
+        .excludes
+        .iter()
+        .map(|s| s.as_str())
+        .chain(sub_excl.iter().map(|s| s.as_str()))
+        .collect();
+    if !all_excl.is_empty() {
+        args.push("-wildcards".into());
+        for e in all_excl {
+            args.push("-e".into());
+            args.push(e.to_string());
+        }
+    }
+    args
 }
 
 /// Spawn and drive a prepared `mksquashfs` command (argv + stdbuf wrapper
@@ -379,6 +442,54 @@ mod tests {
             ex4,
             vec!["**/".to_string(), "**/a/".to_string(), "**/a/**/b".to_string()]
         );
+    }
+
+    #[test]
+    fn mksquashfs_argv_merges_submount_patterns() {
+        let src = std::path::Path::new("/boot");
+        let out = std::path::Path::new("/day/boot.squashfs");
+        let cfg = SquashfsConfig {
+            src,
+            excludes: &["blobs".to_string()],
+            out,
+            zstd_level: 3,
+            on_progress: &|_, _| {},
+        };
+        // no submounts → no -wildcards/-e at all when no profile excludes
+        let cfg2 = SquashfsConfig { excludes: &[], ..cfg };
+        let argv = mksquashfs_argv(&cfg2, &[]);
+        assert!(!argv.contains(&"-wildcards".to_string()));
+        assert!(!argv.iter().any(|a| a == "-e"));
+        // profile excludes + submount gating merge, -wildcards present
+        let argv = mksquashfs_argv(&cfg, &["efi/*".to_string()]);
+        let w = argv.iter().position(|a| a == "-wildcards");
+        assert!(w.is_some(), "-wildcards required once any pattern exists");
+        let es: Vec<&str> = argv
+            .iter()
+            .zip(argv.iter().skip(1))
+            .filter(|(a, _)| a.as_str() == "-e")
+            .map(|(_, b)| b.as_str())
+            .collect();
+        assert_eq!(es, vec!["blobs", "efi/*"]);
+    }
+
+    #[test]
+    fn submount_excludes_contents_only() {
+        let src = Path::new("/boot");
+        let mounts = vec![
+            std::path::PathBuf::from("/boot/efi"),
+            std::path::PathBuf::from("/boot/efi/nested"),
+            // src itself never appears (mount_points_under filters it) —
+            // the helper stays robust if it ever does:
+            std::path::PathBuf::from("/boot"),
+        ];
+        let ex = submount_excludes(src, &mounts);
+        assert_eq!(ex, vec!["efi/*".to_string(), "efi/nested/*".to_string()]);
+        // empty mount list → nothing (snapshot sources hit this path)
+        assert!(submount_excludes(src, &[]).is_empty());
+        // non-descendant mounts are skipped defensively
+        let ex2 = submount_excludes(src, &[std::path::PathBuf::from("/home")]);
+        assert!(ex2.is_empty());
     }
 
     /// Live: multi-component `**/a/b` excludes at every depth through the
