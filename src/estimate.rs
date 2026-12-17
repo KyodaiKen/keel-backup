@@ -24,6 +24,16 @@
 //! deduped per inode) matches what `btrfs send` streams — extents, not
 //! logical size — so sparse files and fs-level compression stop inflating
 //! the denominator.
+//!
+//! SNAPSHOT EQUIVALENCE (field-test Bug 20a7115:2): the engines image the
+//! CoW SNAPSHOT (`Capture::Tree::read_from`), in which every mount point
+//! under the tree is an EMPTY directory — /proc, /sys, /dev, /run, the
+//! destination mount, bind mounts. Every estimate walk therefore skips
+//! the live mount points ([`mount_points_under`] → the `skip`/`exclude`
+//! sets) and stops at the device boundary (`xdev`), or the denominator
+//! carries bytes no stream will ever move: the old live-tree walk swept
+//! /proc/kcore's 128 TiB st_size into `/`'s totals, pinning every bar
+//! at ~0% with ETAs in the hundreds of hours.
 
 use std::collections::HashSet;
 use std::fs;
@@ -53,12 +63,12 @@ pub struct EstimateOpts<'a> {
     /// Per-file counting basis (see [`SizeBasis`]).
     pub basis: SizeBasis,
     /// Stop at filesystem boundaries (only descend into directories that
-    /// share the root's `st_dev`). `true` = xdev walk (the btrfs-send
-    /// estimate: the stream owns one subvolume, mounts under it are
-    /// someone else's fs). `false` = cross mounts — what `tar`,
-    /// `mksquashfs` and `du -sb` actually do; the profile's excludes are
-    /// what keep /proc & friends out for them, exactly as they do for the
-    /// engines themselves.
+    /// share the root's `st_dev`). Every engine images the CoW SNAPSHOT,
+    /// where mounts under the tree are empty dirs — so all estimates walk
+    /// xdev-style and pair this with [`mount_points_under`] in `exclude`
+    /// (bind mounts share the root's st_dev; only the explicit set catches
+    /// them). `false` remains the escape hatch for the degraded
+    /// snapshot-failed fallback (engines read the live tree then).
     pub xdev: bool,
 }
 
@@ -138,8 +148,8 @@ fn walk(
                 total += walk(&entry.path(), root_dev, opts, excl, seen);
             }
             // different device + xdev → nested subvolume / other mount:
-            // excluded. With xdev=false (tar/squashfs/du semantics) the
-            // walk crosses freely, like the engines it estimates.
+            // excluded (the engines' snapshot shows it as an empty dir).
+            // xdev=false crosses freely — degraded snapshot-fallback only.
         } else if ft.is_file() {
             // Hardlinks: count each inode once — a tree of N links to one
             // file stores (and streams) the data once.
@@ -209,9 +219,9 @@ fn unescape_mount_point(s: &str) -> String {
 //     factor: 20 × 512 = 10240 (an empty tree archives to exactly 10240).
 // Symlinks contribute their 512-byte header (target lives in the header);
 // devices/fifos/sockets are skipped (best effort — a few hundred bytes).
-// tar has no xdev concept — it crosses mounts — so the walk does too; the
-// profile's excludes are what keep /proc & friends out, exactly as they do
-// for tar itself.
+// tar runs on the SNAPSHOT (mounts are empty dirs there), so the walk skips
+// the live mount points via the `skip` set — the profile's excludes are the
+// second pruning layer, exactly as they are for tar itself.
 
 /// tar's default blocking factor in bytes (20 × 512).
 const TAR_BLOCK: u64 = 10240;
@@ -230,8 +240,9 @@ fn pad_tar_block(bytes: u64) -> u64 {
 /// the profile's `--exclude` patterns — the finite total for the tar
 /// engine's progress bar (keel #9 two-tier bars). Hardlinks count once per
 /// inode, apparent sizes (no sparse detection — tar to a pipe doesn't do
-/// it), mounts crossed like tar itself.
-pub fn estimate_tar_bytes(root: &Path, excludes: &[String]) -> u64 {
+/// it). `skip` = absolute paths pruned whole (the live mount points under
+/// the tree: the engines' snapshot shows them as empty dirs).
+pub fn estimate_tar_bytes(root: &Path, excludes: &[String], skip: &[PathBuf]) -> u64 {
     let Ok(root_meta) = fs::metadata(root) else {
         return 0;
     };
@@ -239,10 +250,11 @@ pub fn estimate_tar_bytes(root: &Path, excludes: &[String]) -> u64 {
     if root_meta.is_file() {
         return pad_tar_block(tar_member_bytes(root_meta.len()));
     }
+    let skip_set: HashSet<&Path> = skip.iter().map(|p| p.as_path()).collect();
     let mut seen: HashSet<(u64, u64)> = HashSet::new();
     // the root `.` member's header — tar -C src . always stores it
     let mut bytes = 512u64;
-    tar_walk(root, excludes, &mut bytes, &mut seen, "");
+    tar_walk(root, excludes, &skip_set, &mut bytes, &mut seen, "");
     pad_tar_block(bytes)
 }
 
@@ -255,6 +267,7 @@ pub fn estimate_tar_bytes(root: &Path, excludes: &[String]) -> u64 {
 fn tar_walk(
     path: &Path,
     excludes: &[String],
+    skip: &HashSet<&Path>,
     bytes: &mut u64,
     seen: &mut HashSet<(u64, u64)>,
     prefix: &str,
@@ -264,6 +277,11 @@ fn tar_walk(
     };
     for entry in rd.flatten() {
         let p = entry.path();
+        // Skip set (live mount points under the tree): pruned whole before
+        // anything else — the engines' snapshot shows them as empty dirs.
+        if skip.contains(p.as_path()) {
+            continue;
+        }
         // Member name = path relative to the archive root, no `./` prefix —
         // the form tar matches --exclude patterns against (it strips the
         // `./` that `-C src .` stores).
@@ -280,7 +298,7 @@ fn tar_walk(
         let ft = meta.file_type();
         if ft.is_dir() {
             *bytes += 512; // the directory's own header
-            tar_walk(&p, excludes, bytes, seen, &member);
+            tar_walk(&p, excludes, skip, bytes, seen, &member);
         } else if ft.is_file() {
             // Hardlinks: tar stores the data once (calibrated) — count it once.
             if meta.nlink() > 1 && !seen.insert((meta.dev(), meta.ino())) {
@@ -300,8 +318,10 @@ fn tar_walk(
 // commit 2c51c5c), but the bar still needs a DENOMINATOR: the bytes borg
 // will PROCESS. borg's semantics differ from `du -sb` / the squashfs
 // estimate: borg PRUNES its exclude patterns (a matching directory's whole
-// subtree is never walked), counts apparent sizes, and crosses mounts
-// freely. keel normalizes excludes to the portable `**/name` form, which
+// subtree is never walked), counts apparent sizes. borg runs on the
+// SNAPSHOT (mounts under the tree are empty dirs there), so the walk also
+// prunes the live mount points via the `skip` set. keel normalizes excludes
+// to the portable `**/name` form, which
 // borg matches against the FULL path as given on the command line (fnmatch,
 // `*` crosses `/`) — a bare relative name matches NOTHING (pinned empirically
 // 2026-12-14, see borg.rs). keel passes the ABSOLUTE snapshot path, so this
@@ -314,9 +334,10 @@ fn tar_walk(
 /// Size (bytes) borg `create` would process from `root` under the profile's
 /// borg exclude patterns — the finite total for the borg engine's progress
 /// bar (P9-B). Apparent sizes, hardlinked names counted once per inode
-/// (du semantics — borg stores hardlink items referencing the first inode),
-/// mounts crossed like borg itself.
-pub fn estimate_borg_bytes(root: &Path, excludes: &[String]) -> u64 {
+/// (du semantics — borg stores hardlink items referencing the first inode).
+/// `skip` = absolute paths pruned whole (the live mount points under the
+/// tree: the engines' snapshot shows them as empty dirs).
+pub fn estimate_borg_bytes(root: &Path, excludes: &[String], skip: &[PathBuf]) -> u64 {
     let Ok(root_meta) = fs::metadata(root) else {
         return 0;
     };
@@ -324,9 +345,10 @@ pub fn estimate_borg_bytes(root: &Path, excludes: &[String]) -> u64 {
     if root_meta.is_file() {
         return count_file(&root_meta, SizeBasis::Apparent);
     }
+    let skip_set: HashSet<&Path> = skip.iter().map(|p| p.as_path()).collect();
     let mut seen: HashSet<(u64, u64)> = HashSet::new();
     let mut bytes = 0u64;
-    borg_walk(root, root, excludes, &mut bytes, &mut seen, "");
+    borg_walk(root, root, excludes, &skip_set, &mut bytes, &mut seen, "");
     bytes
 }
 
@@ -340,6 +362,7 @@ fn borg_walk(
     root: &Path,
     path: &Path,
     excludes: &[String],
+    skip: &HashSet<&Path>,
     bytes: &mut u64,
     seen: &mut HashSet<(u64, u64)>,
     prefix: &str,
@@ -349,6 +372,11 @@ fn borg_walk(
     };
     for entry in rd.flatten() {
         let p = entry.path();
+        // Skip set (live mount points under the tree): pruned whole —
+        // the engines' snapshot shows them as empty dirs.
+        if skip.contains(p.as_path()) {
+            continue;
+        }
         let name = entry.file_name().to_string_lossy().into_owned();
         let member = if prefix.is_empty() {
             name
@@ -362,7 +390,7 @@ fn borg_walk(
         let Ok(meta) = entry.metadata() else { continue }; // lstat-based
         let ft = meta.file_type();
         if ft.is_dir() {
-            borg_walk(root, &p, excludes, bytes, seen, &member);
+            borg_walk(root, &p, excludes, skip, bytes, seen, &member);
         } else if ft.is_file() {
             // Hardlinks: count each inode once — du semantics.
             if meta.nlink() > 1 && !seen.insert((meta.dev(), meta.ino())) {
@@ -666,19 +694,19 @@ mod tests {
         // GNU tar 1.35 layout. Empty tree: one `.` header, padded to a
         // full block.
         let base = tmpdir("tarframe");
-        assert_eq!(estimate_tar_bytes(&base, &[]), TAR_BLOCK);
+        assert_eq!(estimate_tar_bytes(&base, &[], &[]), TAR_BLOCK);
         write_file(&base.join("a"), 1000); // 512 + 1024
         // + root dir header (512) + file (1536) = 2048 → one block
-        assert_eq!(estimate_tar_bytes(&base, &[]), TAR_BLOCK);
+        assert_eq!(estimate_tar_bytes(&base, &[], &[]), TAR_BLOCK);
         write_file(&base.join("b"), 2048); // 512 + 2048 = 2560
         // 2048 + 2560 = 4608 → still one block
-        assert_eq!(estimate_tar_bytes(&base, &[]), TAR_BLOCK);
+        assert_eq!(estimate_tar_bytes(&base, &[], &[]), TAR_BLOCK);
         fs::create_dir_all(base.join("sub")).unwrap(); // +512 dir header
         // 4608 + 512 = 5120 → still one block (matches the calibration probe)
-        assert_eq!(estimate_tar_bytes(&base, &[]), TAR_BLOCK);
+        assert_eq!(estimate_tar_bytes(&base, &[], &[]), TAR_BLOCK);
         write_file(&base.join("sub/big"), 100_000); // 512 + 100_352… no: round512(100000)=100_352? 100000/512=195.3→196×512=100352 → member 100864
         // 5120 + 100864 = 105984 → ceil(105984/10240)=11 blocks = 112640
-        assert_eq!(estimate_tar_bytes(&base, &[]), 112_640);
+        assert_eq!(estimate_tar_bytes(&base, &[], &[]), 112_640);
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -691,7 +719,7 @@ mod tests {
         // at all (calibrated: the 1 MB pair archived to exactly 1003520):
         // 512 (root) + 1000960 (a: header + data padded to 512) =
         // 1001472 → 98 blocks = 1003520
-        assert_eq!(estimate_tar_bytes(&base, &[]), 1_003_520);
+        assert_eq!(estimate_tar_bytes(&base, &[], &[]), 1_003_520);
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -706,7 +734,7 @@ mod tests {
         drop(fh);
         // member = 512 + 67108864 (a 512 multiple) = 67109376; + root 512
         // = 67109888 → 6554 blocks = 67112960 (matches the probe exactly)
-        assert_eq!(estimate_tar_bytes(&base, &[]), 67_112_960);
+        assert_eq!(estimate_tar_bytes(&base, &[], &[]), 67_112_960);
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -722,11 +750,11 @@ mod tests {
         let ex: Vec<String> = ["build", "*.log"].iter().map(|s| s.to_string()).collect();
         // keep: root header (512) + keep member (512 + round512(100) =
         // 1024) = 1536 → one block. build/ and *.log pruned.
-        assert_eq!(estimate_tar_bytes(&base, &ex), TAR_BLOCK);
+        assert_eq!(estimate_tar_bytes(&base, &ex, &[]), TAR_BLOCK);
         // without excludes everything counts: root 512 + build dir 512 +
         // artifact (512+5120) + x.log (512+1024) + sub_y.log (512+1024) +
         // keep (512+512) = 10752 → two blocks
-        assert_eq!(estimate_tar_bytes(&base, &[]), 2 * TAR_BLOCK);
+        assert_eq!(estimate_tar_bytes(&base, &[], &[]), 2 * TAR_BLOCK);
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -781,7 +809,7 @@ mod tests {
         cases.push((t6, vec!["build".to_string(), "*.log".to_string()]));
 
         for (tree, excludes) in &cases {
-            let est = estimate_tar_bytes(tree, excludes);
+            let est = estimate_tar_bytes(tree, excludes, &[]);
             // GNU tar: options FIRST — everything after -C is archived
             // from that directory (same rule the tar engine follows).
             let mut cmd = std::process::Command::new("tar");
@@ -819,9 +847,9 @@ mod tests {
         let ex: Vec<String> = ["**/blobs", "*.log"].iter().map(|s| s.to_string()).collect();
         // only `keep` (100) survives: blobs pruned at all depths (top-level
         // via the absolute-path form), logs pruned.
-        assert_eq!(estimate_borg_bytes(&base, &ex), 100);
+        assert_eq!(estimate_borg_bytes(&base, &ex, &[]), 100);
         // without excludes: keep + x.log + 3 blobs/f + sub/y.log
-        assert_eq!(estimate_borg_bytes(&base, &[]), 100 + 700 + 3 * 5000 + 800);
+        assert_eq!(estimate_borg_bytes(&base, &[], &[]), 100 + 700 + 3 * 5000 + 800);
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -835,10 +863,10 @@ mod tests {
         // bare `blobs` matches NOTHING in borg (full-path semantics) —
         // unlike tar's basename rule.
         let ex = vec!["blobs".to_string()];
-        assert_eq!(estimate_borg_bytes(&base, &ex), 1000 + 999);
+        assert_eq!(estimate_borg_bytes(&base, &ex, &[]), 1000 + 999);
         // hardlinked inode counted once
         let _ = fs::remove_dir_all(&base.join("blobs"));
-        assert_eq!(estimate_borg_bytes(&base, &[]), 1000);
+        assert_eq!(estimate_borg_bytes(&base, &[], &[]), 1000);
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -850,8 +878,44 @@ mod tests {
         // re: patterns count conservatively (no cheap match) — the bar
         // clamps on drift.
         let ex = vec!["re:^/.*/a$".to_string()];
-        assert_eq!(estimate_borg_bytes(&base, &ex), 30);
+        assert_eq!(estimate_borg_bytes(&base, &ex, &[]), 30);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn tar_estimate_skip_set_prunes_subtree() {
+        // Field-test Bug 20a7115:2 — the engines image the CoW SNAPSHOT,
+        // in which mount points under the tree are empty dirs. The skip
+        // set must prune them whole, exactly like a directory that isn't
+        // there. Values chosen so tar's 10240 block padding cannot hide
+        // the difference (unpruned = 112_640, pruned = one block).
+        let base = tmpdir("tarskip");
+        fs::create_dir_all(base.join("mnt")).unwrap();
+        write_file(&base.join("mnt/huge"), 100_000);
+        write_file(&base.join("keep"), 1000);
+        let with_skip = estimate_tar_bytes(&base, &[], &[base.join("mnt")]);
+        assert_eq!(with_skip, TAR_BLOCK);
+        let alone = tmpdir("tarskip2");
+        write_file(&alone.join("keep"), 1000);
+        assert_eq!(with_skip, estimate_tar_bytes(&alone, &[], &[]));
+        let _ = fs::remove_dir_all(&base);
+        let _ = fs::remove_dir_all(&alone);
+    }
+
+    #[test]
+    fn borg_estimate_skip_set_prunes_subtree() {
+        // Same snapshot-equivalence rule for the borg walk (P9-B).
+        let base = tmpdir("borgskip");
+        fs::create_dir_all(base.join("mnt")).unwrap();
+        write_file(&base.join("mnt/huge"), 5000);
+        write_file(&base.join("keep"), 1000);
+        let with_skip = estimate_borg_bytes(&base, &[], &[base.join("mnt")]);
+        assert_eq!(with_skip, 1000);
+        let alone = tmpdir("borgskip2");
+        write_file(&alone.join("keep"), 1000);
+        assert_eq!(with_skip, estimate_borg_bytes(&alone, &[], &[]));
+        let _ = fs::remove_dir_all(&base);
+        let _ = fs::remove_dir_all(&alone);
     }
 
     #[test]

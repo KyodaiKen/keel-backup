@@ -532,6 +532,21 @@ fn source_preflight(
     // tar + borg = all three; P9-B: borg got its denominator in
     // commit 2c51c5c — it streams original_size, and the estimate
     // mirrors what borg will process).
+    //
+    // SNAPSHOT-EQUIVALENT EXCLUSION BASE (field-test Bug 20a7115:2):
+    // the engines image the CoW SNAPSHOT (`Capture::Tree::read_from`),
+    // in which every mount point under the tree is an EMPTY directory —
+    // /proc, /sys, /dev, /run, the destination mount, nested subvol
+    // mounts, bind mounts. Every estimate walk must skip exactly those,
+    // or the denominator carries bytes no stream will ever move: the old
+    // live-tree walk (xdev:false, no excludes) swept /proc/kcore's
+    // 128 TiB st_size into `/`'s squashfs/tar/borg totals — every bar
+    // pinned at ~0%, ETA in the hundreds of hours, run TOTAL frozen.
+    // xdev stays as the second line of defence (unmounted nested
+    // subvolumes); mount_points_under catches bind mounts (same st_dev).
+    // The btrfs arm below builds its own SUPERSET (nested targets +
+    // other sources + mounts) — it was already correct.
+    let snap_excl: Vec<std::path::PathBuf> = crate::estimate::mount_points_under(src);
     let mut est: u64 = 0;
     if has_btrfs {
         // Deterministic exclusion set (keel #10): the tree walk must
@@ -580,22 +595,27 @@ fn source_preflight(
         // The tar archive layout, calibrated byte-exact against GNU
         // tar 1.35 (headers + 512-rounded data + 10240 block padding,
         // hardlinks once, sparse files at full size — tar to a pipe
-        // doesn't detect them). Walks what tar reads: the snapshot or
-        // capture dir, with the profile's tar excludes applied.
-        est += crate::estimate::estimate_tar_bytes(src, &it.excludes);
+        // doesn't detect them). Walks what tar reads: the SNAPSHOT
+        // (mount points are empty dirs there → snap_excl), with the
+        // profile's tar excludes applied.
+        est += crate::estimate::estimate_tar_bytes(src, &it.excludes, &snap_excl);
     }
     if it.methods.iter().any(|m| m.kind == MethodKind::Squashfs) {
         // Matches the engine's `du -sb` raw estimate: apparent sizes,
-        // hardlinks deduped, mounts CROSSED (du -sb has no -x, and so
-        // does mksquashfs), excludes NOT pruned — the engine's du
-        // counts excluded files too, so denominator and numerator stay
-        // on the same basis.
+        // hardlinks deduped. The engine's du (and mksquashfs) run on
+        // the SNAPSHOT — mount points are empty dirs there — so the
+        // walk skips them all (snap_excl + xdev), NOT crossing mounts
+        // like the old live-tree walk did (field-test Bug 20a7115:2).
+        // Profile excludes are NOT pruned: du -sb counts excluded files
+        // too, so denominator and numerator stay on the same basis
+        // (mksquashfs prunes them from its work total — a small
+        // documented drift; the bar clamps).
         est += crate::estimate::estimate_tree_bytes_with(
             src,
             &crate::estimate::EstimateOpts {
-                exclude: &[],
+                exclude: &snap_excl,
                 basis: crate::estimate::SizeBasis::Apparent,
-                xdev: false,
+                xdev: true,
             },
         );
     }
@@ -603,8 +623,10 @@ fn source_preflight(
         // P9-B: borg's denominator. Unlike the squashfs/du basis, borg
         // PRUNES its excludes — the estimate prunes them too (the
         // `**/name` ladder matches at any depth through both the
-        // member-relative and the absolute path form).
-        est += crate::estimate::estimate_borg_bytes(src, &it.excludes);
+        // member-relative and the absolute path form). Snapshot basis
+        // too: snap_excl skips the mount points (empty dirs in the
+        // snapshot borg walks).
+        est += crate::estimate::estimate_borg_bytes(src, &it.excludes, &snap_excl);
     }
     let total = if est > 0 { Some(est) } else { None };
     emit(ev, &RunEvent::SourceTotal { idx: it.idx, total });
