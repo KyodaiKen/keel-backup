@@ -480,7 +480,12 @@ fn run_rsync_into(step: &Step, mnt: &Path, bar: &ProgressBar) -> Result<()> {
     let src = format!("{}/", mnt.display());
     let dst = format!("{}/", step.target.display());
     let full = ["-aHAX", "--numeric-ids", "--no-i-r", "--info=progress2"];
-    let (ok1, err1) = rsync_pass(bar, &src, &dst, &full)?;
+    // --no-i-r builds the full file list before the first byte moves; that
+    // pause can look like a hang (Kyo field report 2026-12-17) — say what
+    // is happening while the bar shows no progress yet.
+    bar.set_message(format!("building restore index for {} …", step.name));
+    let (ok1, _err1) = rsync_pass(bar, &src, &dst, &full)?;
+    bar.set_message(format!("restoring {} (squashfs)", step.name));
     if ok1 {
         return Ok(());
     }

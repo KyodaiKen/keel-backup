@@ -27,6 +27,18 @@ pub(crate) fn bash_head(ctx: &GenCtx) -> String {
     s.push_str("set -euo pipefail\n\n");
     s.push_str("# work from the day dir this script lives in (artifacts are relative)\n");
     s.push_str("cd \"$(dirname \"$0\")\"\n\n");
+    // Kyo field request 2026-12-17: the whole transcript lands in
+    // restore.log next to the artifacts. Process substitution keeps the
+    // script's exit status intact (no pipe); a read-only/unwritable day
+    // dir must not kill the restore, hence the writability guard. rsync
+    // progress2 rewrites one line with \r — the log carries ~100 KB of
+    // those per hour, harmless.
+    s.push_str("if [ -w . ]; then\n");
+    s.push_str("    exec > >(tee -a \"$PWD/restore.log\") 2> >(tee -a \"$PWD/restore.log\" >&2)\n");
+    s.push_str("    echo \"logging this run to $PWD/restore.log\"\n");
+    s.push_str("else\n");
+    s.push_str("    echo \"note: day dir is not writable — no restore.log will be written\" >&2\n");
+    s.push_str("fi\n\n");
     s.push_str("[ -d tools-portable/bin ] && export PATH=\"$PWD/tools-portable/bin:$PATH\" \\\n                           LD_LIBRARY_PATH=\"$PWD/tools-portable/bin:${LD_LIBRARY_PATH:-}\"\n\n");
     s
 }

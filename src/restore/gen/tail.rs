@@ -114,11 +114,13 @@ pub(crate) fn bash_nvram(ctx: &GenCtx) -> String {
                 .and_then(|g| gpt_to_num.get(g))
                 .copied()
                 .unwrap_or(default_efi_part);
-            // Stale registrations of the same loader file go first — they
-            // belong to the install being replaced — then the fresh create.
-            creates.push_str(&format!("    keel_nvram_drop_loader \"{l}\"\n"));
+            // Create FIRST, drop stale only after a successful create.
+            // Dropping first (the old shape) leaves the firmware with NO
+            // boot entry at all when the create fails — the field-report
+            // "Reboot and Select proper Boot device" brick. efibootmgr
+            // errors are shown, not hidden.
             creates.push_str(&format!(
-                "    efibootmgr -c -d \"$DISK\" -p {part} -l \"{l}\" --file-dev-path 2>/dev/null \\\n        && echo \"  + boot entry: {l}\" || echo \"  (could not create entry for {l})\"\n",
+                "    if efibootmgr -c -d \"$DISK\" -p {part} -l \"{l}\" --file-dev-path; then\n        echo \"  + boot entry: {l}\"\n        keel_nvram_drop_loader \"{l}\"\n    else\n        echo \"  WARN: could not create a boot entry for {l} — firmware may need the fallback path \\EFI\\BOOT\\BOOTX64.EFI\" >&2\n    fi\n",
                 part = part,
             ));
             order_paths.push(l.clone());
@@ -139,10 +141,11 @@ if [ -d /sys/firmware/efi ] && command -v efibootmgr >/dev/null 2>&1; then
     say "replaying the captured EFI NVRAM boot entries (best effort)"
     # NVRAM entries are firmware variables — they survive disk wipes,
     # reformats and reinstalls, so registrations of the install being
-    # replaced stay behind as stale boot options unless removed. Before
-    # registering a captured loader, drop any existing entry pointing at
-    # the same loader file (case-insensitive: FAT is case-insensitive and
-    # firmware display case is not consistent).
+    # replaced stay behind as stale boot options unless removed. A captured
+    # loader is created FIRST; only after that succeeds are stale entries
+    # pointing at the same loader file dropped (case-insensitive: FAT is
+    # case-insensitive and firmware display case is not consistent). Never
+    # the other way round: a failed create after the drop bricks the boot.
     keel_nvram_drop_loader() {
         local want="${1,,}" out id rest path
         [ -n "$want" ] || return 0
@@ -220,13 +223,43 @@ sync
 if [ -e "$MROOT/.keel-autorelabel-queued" ]; then
     echo "SELinux relabels on first boot (/.autorelabel) — that boot is slow, wait it out."
 fi
-umount -R "$MROOT" 2>/dev/null || true
-rm -rf "$MROOT" 2>/dev/null || true
+# Unmount with VISIBLE errors and a retry for busy mounts. Field report
+# 2026-12-17: /boot and /boot/efi stayed mounted through this point; the
+# old `umount -R … 2>/dev/null || true` hid why — and then the cleanup
+# rm -rf descended INTO the still-mounted filesystems and deleted their
+# contents, wiping the restored ESP (the "Reboot and Select proper Boot
+# device" brick). The findmnt guard below now makes that impossible.
+keel_finish_umount() {
+    local i out
+    for i in 1 2 3 4 5; do
+        if out="$(umount -R "$MROOT" 2>&1)"; then
+            return 0
+        fi
+        # still-mounted list non-empty → genuinely busy; show it and retry
+        if [ -n "$out" ]; then
+            echo "  umount attempt $i/5: $out" >&2
+        fi
+        sleep 2
+    done
+    echo "  WARN: could not unmount $MROOT completely:" >&2
+    umount -R "$MROOT" 2>&1 | sed 's/^/    /' >&2 || true
+    return 1
+}
+if keel_finish_umount; then
+    rm -rf "$MROOT" 2>/dev/null || true
+else
+    echo ""
+    echo "  ⚠ $MROOT still has active mounts — NOT deleting it (deleting a tree"
+    echo "    with mounted filesystems would destroy the restore). Check with:"
+    echo "      findmnt -R $MROOT"
+    echo "    unmount whatever is left, then remove the directory by hand."
+fi
 say 'restore complete — reboot into the restored system'
 echo
 echo "If it does not boot: boot the live image, re-run the restore, and check"
 echo "the ESP layout and the restored grub config (/boot/grub2/grub.cfg,"
 echo "or /boot/grub/grub.cfg on Debian-family systems)."
+echo "Full transcript of this run: $PWD/restore.log"
 exit 0
 "#,
     );
@@ -317,15 +350,23 @@ mod tests {
         // helpers emitted
         assert!(s.contains("keel_nvram_drop_loader() {"));
         assert!(s.contains("keel_nvram_order() {"));
-        // each captured loader: stale registration dropped BEFORE re-creating
-        let drop1 = s
-            .find("keel_nvram_drop_loader \"EFI/fedora/shimx64.efi\"")
-            .expect("drop fedora loader");
+        // each captured loader: created FIRST, stale registration dropped only
+        // after the create succeeded. The old drop-first shape bricked the
+        // firmware when the create failed (no boot entry left at all — Kyo
+        // field report 2026-12-17, "Reboot and Select proper Boot device").
         let create1 = s
             .find("efibootmgr -c -d \"$DISK\" -p 1 -l \"EFI/fedora/shimx64.efi\" --file-dev-path")
             .expect("create fedora entry");
-        assert!(drop1 < create1, "stale registration dropped before re-creating");
+        let drop1 = s
+            .find("keel_nvram_drop_loader \"EFI/fedora/shimx64.efi\"")
+            .expect("drop fedora loader");
+        assert!(create1 < drop1, "stale registration dropped only after a successful create");
         assert!(s.contains("keel_nvram_drop_loader \"EFI/BOOT/BOOTX64.EFI\""));
+        // efibootmgr errors must be visible, not hidden behind 2>/dev/null
+        assert!(
+            !s.contains("--file-dev-path 2>/dev/null"),
+            "NVRAM create errors must not be silenced"
+        );
         // the GPT partition uuid AAAA-1111 maps to partition 1
         assert!(s.contains("-p 1 -l \"EFI/BOOT/BOOTX64.EFI\""));
         // boot order re-derived from the live NVRAM — captured ids NOT replayed
@@ -337,6 +378,31 @@ mod tests {
         // the order helper keeps pre-existing entries after the new ones
         assert!(s.contains("case \",$new,\" in *\",$x,\"*)"), "existing boot order preserved");
         assert!(!s.contains("${{"), "no template brace leaks");
+    }
+
+    #[test]
+    fn finish_never_deletes_a_tree_with_active_mounts() {
+        // Field report 2026-12-17: /boot + /boot/efi stayed mounted at FINISH;
+        // the old silent `umount -R … 2>/dev/null || true` + unconditional
+        // `rm -rf "$MROOT"` then deleted the still-mounted ESP contents —
+        // the unbootable-target regression. The guard must gate the rm on a
+        // successful umount and show umount errors.
+        let day = synth_day("finishguard", OS_GPT_MANIFEST);
+        let s = generate(&day).unwrap();
+        let _ = std::fs::remove_dir_all(&day);
+        assert!(s.contains("keel_finish_umount() {"), "retrying visible umount helper emitted");
+        assert!(s.contains("if keel_finish_umount; then"), "rm gated on umount success");
+        assert!(s.contains("NOT deleting it"), "mounted-tree refusal message emitted");
+        // the old dangerous shape must be gone
+        assert!(
+            !s.contains("umount -R \"$MROOT\" 2>/dev/null || true"),
+            "silent umount at FINISH must not survive"
+        );
+        // the log tee is in place (Kyo field request 2026-12-17)
+        assert!(s.contains("tee -a \"$PWD/restore.log\""), "restore.log tee emitted");
+        assert!(s.contains("[ -w . ]"), "log tee guarded by writability check");
+        // the silent-pause message for the --no-i-r index build
+        assert!(s.contains("building restore index"), "index-build message emitted");
     }
 
     // --- template syntax safety net -------------------------------------------

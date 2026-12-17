@@ -56,6 +56,10 @@ keel_sq_mount_rsync() {
         return $rc
     fi
     mkdir -p "$dst"
+    # --no-i-r gathers the full file list BEFORE the first byte moves — that
+    # can take a while on big trees, and silence there reads as a hang (Kyo
+    # field report 2026-12-17). One line so the pause is explained.
+    echo "  building restore index ($(du -sh "$mnt" 2>/dev/null | cut -f1) of image data) …"
     if rsync -aHAX --numeric-ids --no-i-r --info=progress2 "$mnt/" "$dst/"; then
         rc=0
     else
@@ -95,7 +99,7 @@ keel_pv() {
 /// installs what's missing BEFORE the first destructive step (#16).
 pub(crate) const BASE_TOOLS: &[&str] = &[
     "findmnt", "lsblk", "blockdev", "wipefs", "sfdisk", "partprobe",
-    "mount", "umount", "mountpoint", "sync", "mktemp", "pv",
+    "mount", "umount", "mountpoint", "sync", "mktemp", "pv", "du",
 ];
 
 /// Extra tools a captured filesystem type needs (mkfs + uuid tuning).
