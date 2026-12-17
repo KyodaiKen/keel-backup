@@ -36,7 +36,9 @@ keel_recv_rename() {
 /// shape — the generated RESTORE.sh and the native runners alike. The image
 /// is mounted read-only via loop and rsynced into the destination; this
 /// replaces unsquashfs everywhere (Kyo 2026-12-17): one copy engine, real
-/// byte progress (`--info=progress2`), and no unsquashfs quirks (the
+/// byte progress (`--info=progress2` + `--no-i-r` so the file list is
+/// complete before the copy starts — the percentage stays monotonic), and no
+/// unsquashfs quirks (the
 /// `-no-xattrs` dance, exit-code games). squashfs carries no hardlinks and
 /// no SELinux labels — tar stays the full-fidelity fallback.
 pub(crate) const MOUNT_RSYNC_HELPER: &str = r#"
@@ -54,7 +56,7 @@ keel_sq_mount_rsync() {
         return $rc
     fi
     mkdir -p "$dst"
-    rsync -aHAX --numeric-ids --info=progress2 "$mnt/" "$dst/" || rc=$?
+    rsync -aHAX --numeric-ids --no-i-r --info=progress2 "$mnt/" "$dst/" || rc=$?
     umount "$mnt" || { echo "  WARN: umount $mnt failed" >&2; rc=1; }
     rmdir "$mnt" 2>/dev/null
     return $rc

@@ -454,7 +454,7 @@ pub(super) fn run_squashfs(step: &Step, root: bool, mp: &MultiProgress) -> Resul
     Ok(())
 }
 
-/// `rsync -aHAX --numeric-ids --info=progress2 <mnt>/ <target>/` with a
+/// `rsync -aHAX --numeric-ids --no-i-r --info=progress2 <mnt>/ <target>/` with a
 /// byte-counted bar fed from rsync's own progress lines. The mount point is
 /// read-only, so the restore only ADDS files — no --delete.
 fn run_rsync_into(step: &Step, mnt: &Path, bar: &ProgressBar) -> Result<()> {
@@ -474,7 +474,11 @@ fn run_rsync_into(step: &Step, mnt: &Path, bar: &ProgressBar) -> Result<()> {
     }
 
     let mut rs = Command::new("rsync")
-        .args(["-aHAX", "--numeric-ids", "--info=progress2"])
+        // --no-i-r: build the full file list BEFORE copying, so the
+        // progress2 total is known up front and the percentage never goes
+        // backwards (Kyo field report 2026-12-17: incremental recursion
+        // discovers files mid-copy → % fluctuates/drops).
+        .args(["-aHAX", "--numeric-ids", "--no-i-r", "--info=progress2"])
         .arg(format!("{}/", mnt.display()))
         .arg(format!("{}/", step.target.display()))
         // `--info=progress2` writes the progress lines to stderr; keeping

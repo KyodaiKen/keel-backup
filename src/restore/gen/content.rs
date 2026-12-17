@@ -322,7 +322,7 @@ mod tests {
         // the helper itself is in the script (pushed unconditionally)
         assert!(s.contains("keel_sq_mount_rsync() {"));
         assert!(s.contains("mount -t \"$mtype\" -o ro,loop"));
-        assert!(s.contains("rsync -aHAX --numeric-ids --info=progress2"));
+        assert!(s.contains("rsync -aHAX --numeric-ids --no-i-r --info=progress2"));
     }
 
     #[test]
