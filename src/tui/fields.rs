@@ -4,7 +4,6 @@
 use std::path::PathBuf;
 use anyhow::Result;
 use crate::profile;
-use crate::tui::srcfields::methods_of;
 
 // ---------------------------------------------------------------------------
 // Settings field editor (#18 Inc 4b) — edit profile fields in place (`e`).
@@ -62,23 +61,13 @@ pub(crate) const FIELDS: &[FieldDef] = &[
     FieldDef { id: FieldId::RetentionKeep,      label: "keep",            section: "retention",    node: "retention",   optional: true,  hint: "number ≥1 — day dirs kept per host — empty unsets" },
 ];
 
-/// The editable fields for this profile. The borg fields appear once borg
-/// is actually in play: the block exists, or any source selects the borg
-/// method (Kyo, 2026-12-14: selecting borg with no `methods.borg` block
-/// used to dead-end — the fields were hidden AND the plan refused to
-/// rebuild). They double as the creation flow: with both required values
-/// set, the block materialises (see [`field_apply`]).
-pub(crate) fn visible_fields(prof: &profile::Profile) -> Vec<&'static FieldDef> {
-    let borg_used = prof
-        .sources
-        .iter()
-        .any(|s| methods_of(s).map(|m| m.iter().any(|m| m == "borg")).unwrap_or(false));
-    FIELDS
-        .iter()
-        .filter(|f| {
-            f.section != "methods.borg" || prof.methods.borg.is_some() || borg_used
-        })
-        .collect()
+/// The editable fields for this profile. The borg section is ALWAYS
+/// visible (Kyo, 2026-12-17, dca19fa:2): hiding it until a block existed
+/// or a source selected borg confused anyone who had not set borg up yet —
+/// "why can I not set it up?". The fields double as the creation flow: with
+/// both required values set, the block materialises (see [`field_apply`]).
+pub(crate) fn visible_fields(_prof: &profile::Profile) -> Vec<&'static FieldDef> {
+    FIELDS.iter().collect()
 }
 
 /// The current value of a field as editable text (empty = unset). Borg

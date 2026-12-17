@@ -192,12 +192,13 @@ sources:
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// The borg fields appear once borg is in play: a `methods.borg` block
-    /// exists, or any source selects the borg method (Inc 4d-fix — selecting
-    /// borg with no block used to dead-end: fields hidden AND the plan
-    /// refused to rebuild; Kyo, 2026-12-14).
+    /// The borg section is ALWAYS visible (Kyo, 2026-12-17, dca19fa:2):
+    /// hiding it until a block existed or a source selected borg made the
+    /// editor look broken to anyone who had not set borg up yet. (History:
+    /// Inc 4d-fix first revealed the fields with borg selection, 2026-12-14;
+    /// Kyo then asked for always-visible so the setup path is discoverable.)
     #[test]
-    fn field_editor_borg_fields_appear_only_with_borg_method() {
+    fn field_editor_borg_fields_always_visible() {
         let no_borg: profile::Profile = serde_yaml::from_str(
             "name: T\ndestination:\n  mount_point: /mnt/backup\n",
         )
@@ -211,12 +212,12 @@ sources:
         )
         .unwrap();
 
-        // No borg anywhere → the six borg fields are hidden (9 of 15 left).
+        // No borg anywhere → the borg fields are STILL visible (always-on).
         let f1 = visible_fields(&no_borg);
-        assert!(!f1.iter().any(|f| f.section == "methods.borg"), "no borg fields without a borg method");
-        assert_eq!(f1.len(), 10, "16 fields minus the 6 borg ones");
+        assert!(f1.iter().any(|f| f.section == "methods.borg"), "borg fields always visible");
+        assert_eq!(f1.len(), 16, "all sixteen fields, borg or not");
 
-        // With a block → all sixteen are visible, including the six borg fields.
+        // With a block → same sixteen.
         let f2 = visible_fields(&with_borg);
         assert_eq!(f2.len(), 16);
         for id in [
@@ -230,10 +231,10 @@ sources:
             assert!(f2.iter().any(|f| f.id == id), "borg field {id:?} must be visible with a borg method");
         }
 
-        // A source selecting borg (no block yet) → visible too: the fields
-        // double as the creation flow.
+        // A source selecting borg (no block yet) → the same sixteen: the
+        // fields double as the creation flow.
         let f3 = visible_fields(&borg_source);
-        assert_eq!(f3.len(), 16, "a borg-selecting source reveals the fields");
+        assert_eq!(f3.len(), 16, "a borg-selecting source reveals no extra fields");
     }
 
     /// Borg staging (Inc 4d-fix): with no live block, edits land in the

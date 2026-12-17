@@ -240,9 +240,14 @@ pub(crate) fn toggle_active_source(st: &mut State, idx: usize) {
 /// toggle materializes an explicit `methods:` list (unset = kind default);
 /// unchecking the last method is refused — `parse_methods` bails on an
 /// empty list, and "backs up nothing" is never what the user meant. A
-/// failed rebuild (e.g. `borg` without `[methods.borg]`, or a missing
-/// engine binary) restores the previous list, leaving profile + plan
-/// consistent.
+/// failed rebuild (e.g. a missing engine binary) restores the previous
+/// list, leaving profile + plan consistent.
+///
+/// dca19fa:2 — checking `borg` with no `[methods.borg]` block must ENABLE
+/// borg, not dead-end on a config error: a default block is materialised
+/// under the destination (the repo auto-creates on first run, the
+/// passphrase_file becomes the storage for keel's generated passphrase).
+/// Adjust both in the editor (`e`) or the profile YAML.
 pub(crate) fn toggle_method_at(st: &mut State, idx: usize, name: &str) {
     if st.running {
         return;
@@ -323,6 +328,16 @@ pub(crate) fn toggle_method_at(st: &mut State, idx: usize, name: &str) {
         st.msg = "no profile loaded — nothing to edit".into();
         return;
     };
+    // dca19fa:2 — borg without a block: materialise the default block so
+    // the rebuild can proceed. Rolled back together with the method list
+    // if the rebuild still fails (e.g. no borg binary on this host).
+    let had_borg_block = prof.methods.borg.is_some();
+    let mut borg_note = String::new();
+    if name == "borg" && !was_checked && !had_borg_block {
+        materialise_default_borg_block(prof);
+        st.touched.insert("methods");
+        borg_note = format!(" (created methods.borg: repo {} — adjust in the editor [e])", prof.destination.mount_point.display());
+    }
     set_methods(&mut prof.sources[idx], Some(new_list.clone()));
     let verb = if was_checked { "unchecked" } else { "checked" };
     match plan::build_plan(pp, prof) {
@@ -332,15 +347,40 @@ pub(crate) fn toggle_method_at(st: &mut State, idx: usize, name: &str) {
             st.profile_dirty = true;
             st.touched.insert("sources");
             st.msg =
-                format!("{verb} '{name}' on '{label}' — [s] saves, [r] reloads discards");
+                format!("{verb} '{name}' on '{label}'{borg_note} — [s] saves, [r] reloads discards");
         }
         Err(e) => {
             set_methods(&mut prof.sources[idx], stored);
+            if !had_borg_block {
+                prof.methods.borg = None;
+            }
             st.plan_err = Some(format!("{e:#}"));
             st.msg =
                 format!("could not rebuild plan after {verb} '{name}' on '{label}': {e:#}");
         }
     }
+}
+
+/// Materialise a default `[methods.borg]` block under the destination when
+/// the profile selects borg without one (dca19fa:2). The repo does not need
+/// to exist yet: keel creates it on first run (repokey), and an absent
+/// `passphrase_file` becomes the storage for keel's generated passphrase —
+/// the novice path is "check borg, run, answer the notice". Returns true
+/// when a block was created.
+fn materialise_default_borg_block(prof: &mut profile::Profile) -> bool {
+    if prof.methods.borg.is_some() {
+        return false;
+    }
+    let mp = prof.destination.mount_point.clone();
+    prof.methods.borg = Some(profile::BorgMethod {
+        repo: mp.join("borg"),
+        passphrase_file: mp.join("borg.passphrase"),
+        compression: profile::default_borg_compression(),
+        keep_daily: profile::default_keep_daily(),
+        keep_weekly: profile::default_keep_weekly(),
+        keep_monthly: profile::default_keep_monthly(),
+    });
+    true
 }
 
 /// The plan tab: header, then the flat rows (source checkbox rows with
@@ -702,18 +742,50 @@ sources:
 
         // Check `borg`: no [methods.borg] block → rebuild fails → the
         // previous list is restored and the error surfaces.
+        // Check `borg`: no [methods.borg] block → dca19fa:2 materialises a
+        // default block so the toggle ENABLES borg instead of dead-ending on
+        // the config error. Whether the rebuild then succeeds depends on the
+        // `borg` binary (absent in the test container — the plan's binary
+        // check still fails, but on the BINARY, never on the block).
+        let borg_bin = crate::detect::which("borg").is_some();
         st.plan_sel = method_row(&st, 0, "borg").unwrap();
         plan_toggle(&mut st);
-        assert!(st.plan_err.is_some(), "borg without a repo block must fail the rebuild");
-        assert_eq!(
-            methods_of(&st.profile.as_ref().unwrap().1.sources[0]),
-            Some(&vec!["tar".to_string()]),
-            "a failed rebuild must restore the previous list",
-        );
+        if let Some(err) = &st.plan_err {
+            assert!(
+                !err.contains("no `methods.borg` block"),
+                "the dead-end block error must be gone, got: {err}",
+            );
+            assert!(!borg_bin, "with the borg binary present the toggle must succeed");
+            // A failed rebuild restores the list AND removes the fresh block.
+            assert_eq!(
+                methods_of(&st.profile.as_ref().unwrap().1.sources[0]),
+                Some(&vec!["tar".to_string()]),
+                "a failed rebuild must restore the previous list",
+            );
+            assert!(
+                st.profile.as_ref().unwrap().1.methods.borg.is_none(),
+                "a failed rebuild must not leave the materialised block behind",
+            );
+        } else {
+            assert!(borg_bin, "without the borg binary the rebuild must fail");
+            assert_eq!(
+                methods_of(&st.profile.as_ref().unwrap().1.sources[0]),
+                Some(&vec!["tar".to_string(), "borg".to_string()]),
+            );
+            assert!(
+                st.profile.as_ref().unwrap().1.methods.borg.is_some(),
+                "the default borg block must be materialised",
+            );
+        }
+        let expected_methods: Vec<String> = if borg_bin {
+            vec!["tar".to_string(), "borg".to_string()]
+        } else {
+            vec!["tar".to_string()]
+        };
         assert_eq!(
             st.plan.as_ref().unwrap().items[0].methods.len(),
-            1,
-            "the plan stays consistent with the restored list",
+            expected_methods.len(),
+            "the plan stays consistent with the method list",
         );
 
         // `s` persists the materialized list (r would discard it).
@@ -722,11 +794,27 @@ sources:
         let on_disk: crate::profile::Profile = serde_yaml::from_str(&text).unwrap();
         assert_eq!(
             methods_of(&on_disk.sources[0]),
-            Some(&vec!["tar".to_string()]),
+            Some(&expected_methods),
             "save must persist the methods list, got:\n{text}",
         );
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// dca19fa:2 — the default borg block materialised by the plan-tab
+    /// toggle: lives under the destination, YAML defaults, idempotent.
+    #[test]
+    fn default_borg_block_materialises_under_destination() {
+        let mut prof: profile::Profile = serde_yaml::from_str(
+            "name: T\ndestination:\n  mount_point: /mnt/backup\n",
+        )
+        .unwrap();
+        assert!(materialise_default_borg_block(&mut prof), "a missing block is created");
+        let b = prof.methods.borg.as_ref().expect("block created");
+        assert_eq!(b.repo, std::path::PathBuf::from("/mnt/backup/borg"));
+        assert_eq!(b.passphrase_file, std::path::PathBuf::from("/mnt/backup/borg.passphrase"));
+        assert_eq!(b.compression, profile::default_borg_compression());
+        assert!(!materialise_default_borg_block(&mut prof), "an existing block is left alone");
     }
 
     /// The moved #7a checkbox test, flat-row aware: source rows toggle
