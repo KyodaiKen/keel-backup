@@ -326,6 +326,28 @@ pub(crate) fn render_caps(f: &mut Frame, st: &State, area: ratatui::layout::Rect
     );
 }
 
+/// Word-wrap a hint/footer text to the inner width of a box (`w` minus the
+/// 2 border columns and the 2-space indent) and render it in the given
+/// style — Kyo 2026-12-17: hints must never be cut off, and DarkGray was
+/// too dark to read. Always yields at least one line.
+pub(crate) fn hint_lines(text: &str, w: u16, style: Style) -> Vec<Line<'static>> {
+    let width = (w as usize).saturating_sub(4).max(8);
+    let mut out: Vec<Line> = Vec::new();
+    for chunk in wrap(text, width) {
+        out.push(Line::styled(format!("  {chunk}"), style));
+    }
+    if out.is_empty() {
+        out.push(Line::from(Span::raw("")));
+    }
+    out
+}
+
+/// `hint_lines` in the normal white fg — Kyo: "use white (non highlighted)"
+/// for hints instead of dark grey.
+pub(crate) fn hint_lines_white(text: &str, w: u16) -> Vec<Line<'static>> {
+    hint_lines(text, w, Style::default().fg(Color::White))
+}
+
 pub(crate) fn wrap(text: &str, width: usize) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
@@ -479,6 +501,23 @@ mod tests {
         assert_eq!(msg_style(true, Some(true)).fg, Some(Color::Reset));
         // bold in every case.
         assert_eq!(msg_style(false, Some(false)).add_modifier, Modifier::BOLD);
+    }
+
+    /// Hint wrapping (Kyo 2026-12-17): hints word-wrap to the box inner
+    /// width (never cut off) in white, and always yield at least one line.
+    #[test]
+    fn hint_lines_wraps_to_inner_width_and_never_empty() {
+        let long = "profile-level KEY/VALUE secrets file — NOT per-method (borg reads its passphrase from it)";
+        let lines = hint_lines_white(long, 60);
+        assert!(lines.len() >= 2, "long hint must wrap, got {}", lines.len());
+        for l in &lines {
+            assert!(l.width() <= 58, "line exceeds inner width ({})", l.width());
+            assert_eq!(l.style.fg, Some(Color::White));
+        }
+        // Empty text still yields exactly one (blank) line.
+        assert_eq!(hint_lines_white("", 60).len(), 1);
+        // A short hint stays on one line.
+        assert_eq!(hint_lines_white("Enter keeps", 60).len(), 1);
     }
 
     /// Wrap math for the log tab's follow-bottom (Kyo 2026-12-17): a line

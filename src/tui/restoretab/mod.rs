@@ -577,7 +577,18 @@ fn render_restore_guidance(f: &mut Frame, area: ratatui::layout::Rect) {
 pub(crate) fn render_restore_prompt(f: &mut Frame, st: &State, area: ratatui::layout::Rect) {
     let Some(p) = st.restore_prompt.as_ref() else { return; };
     let w = area.width.saturating_sub(4).clamp(40, 100);
-    let h = 7u16;
+    // The hint wraps (Kyo 2026-12-17: nothing gets cut off) and the box
+    // sizes itself to it.
+    let hint = match p.purpose {
+        RestorePurpose::DayDir => "the folder holding manifest.yaml — ~ expands to $HOME",
+        RestorePurpose::Target(_) => {
+            "empty input resets to the captured path — ~ expands to $HOME"
+        }
+    };
+    let hint_l = crate::tui::render::hint_lines_white(hint, w);
+    let h = (hint_l.len() as u16 + 5)
+        .min(area.height.saturating_sub(2))
+        .max(7);
     let parea = ratatui::layout::Rect {
         x: area.x + area.width.saturating_sub(w) / 2,
         y: area.y + area.height.saturating_sub(h) / 2,
@@ -615,15 +626,7 @@ pub(crate) fn render_restore_prompt(f: &mut Frame, st: &State, area: ratatui::la
     ]));
     lines.push(Line::from(Span::raw("")));
 
-    let hint = match p.purpose {
-        RestorePurpose::DayDir => {
-            "  the folder holding manifest.yaml — ~ expands to $HOME"
-        }
-        RestorePurpose::Target(_) => {
-            "  empty input resets to the captured path — ~ expands to $HOME"
-        }
-    };
-    lines.push(Line::styled(hint, Style::default().fg(Color::DarkGray)));
+    lines.extend(hint_l);
 
     f.render_widget(
         Paragraph::new(lines).block(
@@ -879,11 +882,11 @@ pub(crate) fn render_restore_confirm(f: &mut Frame, st: &State, area: ratatui::l
         lines.push(Line::from(Span::raw("")));
         lines.push(Line::styled(
             " note: sudo strips BORG_PASSPHRASE unless your sudoers keeps it —",
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(Color::White),
         ));
         lines.push(Line::styled(
             "       the borg source may fail elevated; [s] avoids sudo entirely",
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(Color::White),
         ));
     }
     // Size the box to the content (width capped, height clamped to the

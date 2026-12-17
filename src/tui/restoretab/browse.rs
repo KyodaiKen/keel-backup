@@ -245,9 +245,14 @@ pub(crate) fn render_browse(f: &mut Frame, st: &State, area: Rect) {
     };
     let start = if total == 0 { 0 } else { b.sel.saturating_sub(rows.saturating_sub(1)) };
     let end = (start + rows).min(total);
-    let h = (rows as u16 + 6).min(area.height);
     let w = area.width.saturating_sub(4).clamp(40, 100);
     let maxw = w.saturating_sub(4) as usize;
+    // The footer hint wraps (white, Kyo 2026-12-17) and the box grows.
+    let footer = crate::tui::render::hint_lines_white(
+        "↑↓ move · Enter open · Backspace up/close · r refresh · q/Esc/^C close+unmount",
+        w,
+    );
+    let h = (rows as u16 + 5 + footer.len() as u16).min(area.height);
 
     let parea = Rect {
         x: area.x + area.width.saturating_sub(w) / 2,
@@ -291,10 +296,7 @@ pub(crate) fn render_browse(f: &mut Frame, st: &State, area: Rect) {
         }
     }
     lines.push(Line::from(Span::raw("")));
-    lines.push(Line::styled(
-        "  ↑↓ move · Enter open · Backspace up/close · r refresh · q/Esc/^C close+unmount",
-        Style::default().fg(Color::DarkGray),
-    ));
+    lines.extend(footer);
 
     f.render_widget(
         Paragraph::new(lines).block(

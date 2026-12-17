@@ -11,6 +11,7 @@ use ratatui::Frame;
 
 use crate::plan;
 use crate::profile;
+use crate::tui::render::hint_lines_white;
 use crate::tui::state::{CandEdit, CandKind, CandPrompt, FieldEditor, State};
 
 /// Short per-candidate label: `uuid:AB12-…`, `path:/run/media/…`.
@@ -449,10 +450,21 @@ pub(crate) fn render_cand_builder(f: &mut Frame, fe: &FieldEditor, area: ratatui
     // Placeholder counts as one row so the empty list keeps the box height.
     let rows_shown = ce.items.len().min(MAXROWS).max(1);
     let prompt_open = ce.prompt.is_some();
-    // title + blank + rows + blank + borders + footer (row mode: 2 lines /
-    // prompt mode: kind line + input line + blank + hint = 4)
-    let h = (rows_shown + if prompt_open { 10 } else { 7 }) as u16;
-    let h = h.clamp(8, 28);
+    // Footer hints wrap (Kyo 2026-12-17: nothing gets cut off) and the box
+    // grows with them — title + blank + rows + blank + borders + footer
+    // (row mode: wrapped hints / prompt mode: kind + input + blank + hint).
+    let footer: Vec<Line> = if prompt_open {
+        hint_lines_white("Enter keeps · Esc discards the input", w)
+    } else {
+        let mut v = hint_lines_white("a add · e edit · d delete · Enter applies · Esc cancels", w);
+        v.extend(hint_lines_white(
+            "order = trial order: the first mounted/usable candidate wins",
+            w,
+        ));
+        v
+    };
+    let h = (rows_shown as u16 + 5 + footer.len() as u16 + if prompt_open { 3 } else { 0 })
+        .clamp(8, 28);
     let parea = ratatui::layout::Rect {
         x: area.x + area.width.saturating_sub(w) / 2,
         y: area.y + area.height.saturating_sub(h) / 2,
@@ -510,7 +522,7 @@ pub(crate) fn render_cand_builder(f: &mut Frame, fe: &FieldEditor, area: ratatui
         }
         spans.push(Span::styled(
             "(←/→ cycle)".to_string(),
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(Color::White),
         ));
         lines.push(Line::from(spans));
         // Input line: inverted block at the cursor, long buffers windowed.
@@ -533,19 +545,9 @@ pub(crate) fn render_cand_builder(f: &mut Frame, fe: &FieldEditor, area: ratatui
         spans.push(Span::styled(after, Style::default().fg(Color::White)));
         lines.push(Line::from(spans));
         lines.push(Line::from(Span::raw("")));
-        lines.push(Line::styled(
-            "  Enter keeps · Esc discards the input".to_string(),
-            Style::default().fg(Color::DarkGray),
-        ));
+        lines.extend(footer);
     } else {
-        lines.push(Line::styled(
-            "  a add · e edit · d delete · Enter applies · Esc cancels".to_string(),
-            Style::default().fg(Color::DarkGray),
-        ));
-        lines.push(Line::styled(
-            "  order = trial order: the first mounted/usable candidate wins".to_string(),
-            Style::default().fg(Color::DarkGray),
-        ));
+        lines.extend(footer);
     }
     f.render_widget(
         Paragraph::new(lines).block(

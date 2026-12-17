@@ -11,6 +11,7 @@ use crate::profile::DestinationCandidate;
 use crate::tui::excl::normalize_excludes;
 use crate::tui::fields::{FIELDS, field_value, visible_fields};
 use crate::tui::profiles::cand_desc;
+use crate::tui::render::{hint_lines, hint_lines_white};
 use crate::tui::srcfields::{source_kind, source_label, src_def, src_field_value, src_fields};
 use crate::tui::state::{FieldEditor, NamePurpose, State};
 
@@ -200,7 +201,24 @@ pub(crate) fn render_switcher(f: &mut Frame, st: &State, area: ratatui::layout::
 pub(crate) fn render_name_prompt(f: &mut Frame, st: &State, area: ratatui::layout::Rect) {
     let Some(np) = &st.name_prompt else { return };
     let w = area.width.saturating_sub(4).clamp(40, 84);
-    let h = 9u16;
+    // Hints wrap (Kyo 2026-12-17: nothing gets cut off) and the box sizes
+    // itself to them.
+    let name_rule = hint_lines_white(
+        "name: ASCII letters, digits, - _ .  (one path component, no ..)",
+        w,
+    );
+    let purpose_hint = match np.purpose {
+        NamePurpose::NewProfile => {
+            "seeds from this host's detection — s saves it, r reloads discards"
+        }
+        NamePurpose::SaveAs => {
+            "writes the unsaved profile under profiles/<name>.yaml — Esc keeps it unsaved"
+        }
+    };
+    let purpose = hint_lines_white(purpose_hint, w);
+    let h = (name_rule.len() as u16 + purpose.len() as u16 + 6)
+        .min(area.height.saturating_sub(2))
+        .max(9);
     let parea = ratatui::layout::Rect {
         x: area.x + area.width.saturating_sub(w) / 2,
         y: area.y + area.height.saturating_sub(h) / 2,
@@ -241,19 +259,8 @@ pub(crate) fn render_name_prompt(f: &mut Frame, st: &State, area: ratatui::layou
     lines.push(Line::from(spans));
 
     lines.push(Line::from(Span::raw("")));
-    lines.push(Line::styled(
-        "  name: ASCII letters, digits, - _ .  (one path component, no ..)",
-        Style::default().fg(Color::DarkGray),
-    ));
-    let hint = match np.purpose {
-        NamePurpose::NewProfile => {
-            "  seeds from this host's detection — s saves it, r reloads discards"
-        }
-        NamePurpose::SaveAs => {
-            "  writes the unsaved profile under profiles/<name>.yaml — Esc keeps it unsaved"
-        }
-    };
-    lines.push(Line::styled(hint, Style::default().fg(Color::Cyan)));
+    lines.extend(name_rule);
+    lines.extend(purpose);
 
     f.render_widget(
         Paragraph::new(lines).block(
@@ -296,7 +303,12 @@ pub(crate) fn render_field_editor(f: &mut Frame, st: &State, area: ratatui::layo
     };
     if let Some((label, req, hint)) = edit_target {
         let w = area.width.saturating_sub(4).clamp(40, 84);
-        let h = 8u16;
+        // The hint wraps and the box grows with it — the long field hints
+        // (env_file, passphrase_file) used to be cut off (Kyo 2026-12-17).
+        let hint_l = hint_lines_white(&hint, w);
+        let h = (hint_l.len() as u16 + 6)
+            .min(area.height.saturating_sub(2))
+            .max(8);
         let parea = ratatui::layout::Rect {
             x: area.x + area.width.saturating_sub(w) / 2,
             y: area.y + area.height.saturating_sub(h) / 2,
@@ -329,7 +341,7 @@ pub(crate) fn render_field_editor(f: &mut Frame, st: &State, area: ratatui::layo
         spans.push(Span::styled(after, Style::default().fg(Color::White)));
         lines.push(Line::from(spans));
         lines.push(Line::from(Span::raw("")));
-        lines.push(Line::styled(format!("  {hint}"), Style::default().fg(Color::DarkGray)));
+        lines.extend(hint_l);
         f.render_widget(
             Paragraph::new(lines).block(
                 Block::default()
@@ -529,7 +541,9 @@ pub(crate) fn render_list_picker(f: &mut Frame, fe: &FieldEditor, area: ratatui:
     const MAXOPTS: usize = 12;
     let w = area.width.saturating_sub(4).clamp(40, 76);
     let nshow = le.options.len().min(MAXOPTS);
-    let h = ((nshow + 6) as u16).clamp(6, 26); // opts + title + 2 blanks + hint + borders
+    let hint_l = hint_lines_white(&le.hint, w);
+    // opts + title + 2 blanks + wrapped hint + borders
+    let h = ((nshow as u16) + 4 + hint_l.len() as u16 + 2).clamp(6, 26);
     let parea = ratatui::layout::Rect {
         x: area.x + area.width.saturating_sub(w) / 2,
         y: area.y + area.height.saturating_sub(h) / 2,
@@ -579,10 +593,7 @@ pub(crate) fn render_list_picker(f: &mut Frame, fe: &FieldEditor, area: ratatui:
         lines.push(line);
     }
     lines.push(Line::from(Span::raw("")));
-    lines.push(Line::styled(
-        format!("  {}", le.hint),
-        Style::default().fg(Color::DarkGray),
-    ));
+    lines.extend(hint_l);
     f.render_widget(
         Paragraph::new(lines).block(
             Block::default()
@@ -606,10 +617,37 @@ pub(crate) fn render_excl_builder(f: &mut Frame, fe: &FieldEditor, area: ratatui
     // Placeholder counts as one row so the empty list keeps the box height.
     let rows_shown = ee.items.len().min(MAXROWS).max(1);
     let prompt_open = ee.prompt.is_some();
-    // title + blank + rows + blank + borders + (footer hints: 2 row-mode /
-    // 4 prompt-mode incl. input line, preview line, blank)
-    let h = (rows_shown + if prompt_open { 10 } else { 7 }) as u16;
-    let h = h.clamp(8, 28);
+    // The normalization preview can be long too, so it wraps (green kept),
+    // and the footer hints wrap in white — Kyo 2026-12-17: nothing gets
+    // cut off. Both are computed up front so the box can size to them.
+    let preview_l: Vec<Line> = if prompt_open {
+        let typed: String = ee.prompt.as_ref().unwrap().chars.iter().collect();
+        let norm = normalize_excludes(&typed);
+        let preview = if norm.is_empty() {
+            "(nothing — Enter keeps the list as is)".to_string()
+        } else {
+            norm.join(", ")
+        };
+        let msg = format!("→ normalized: {preview}");
+        hint_lines(&msg, w, Style::default().fg(Color::Green))
+    } else {
+        Vec::new()
+    };
+    let footer: Vec<Line> = if prompt_open {
+        hint_lines_white("Enter keeps · Esc discards the input", w)
+    } else {
+        let mut v = hint_lines_white("a add · e edit · d delete · Enter applies · Esc cancels", w);
+        v.extend(hint_lines_white(
+            "bare names are promoted to **/name — any depth, all engines",
+            w,
+        ));
+        v
+    };
+    // title + blank + rows + blank + borders + (prompt mode: input line,
+    // preview, blank, wrapped footer)
+    let h = (rows_shown as u16 + 5 + footer.len() as u16 + preview_l.len() as u16
+        + if prompt_open { 2 } else { 0 })
+        .clamp(8, 28);
     let parea = ratatui::layout::Rect {
         x: area.x + area.width.saturating_sub(w) / 2,
         y: area.y + area.height.saturating_sub(h) / 2,
@@ -675,31 +713,11 @@ pub(crate) fn render_excl_builder(f: &mut Frame, fe: &FieldEditor, area: ratatui
         spans.push(Span::styled(after, Style::default().fg(Color::White)));
         lines.push(Line::from(spans));
         // Live normalization preview — the promotion is never silent.
-        let typed: String = p.chars.iter().collect();
-        let norm = normalize_excludes(&typed);
-        let preview = if norm.is_empty() {
-            "(nothing — Enter keeps the list as is)".to_string()
-        } else {
-            norm.join(", ")
-        };
-        lines.push(Line::styled(
-            format!("  → normalized: {preview}"),
-            Style::default().fg(Color::Green),
-        ));
+        lines.extend(preview_l);
         lines.push(Line::from(Span::raw("")));
-        lines.push(Line::styled(
-            "  Enter keeps · Esc discards the input".to_string(),
-            Style::default().fg(Color::DarkGray),
-        ));
+        lines.extend(footer);
     } else {
-        lines.push(Line::styled(
-            "  a add · e edit · d delete · Enter applies · Esc cancels".to_string(),
-            Style::default().fg(Color::DarkGray),
-        ));
-        lines.push(Line::styled(
-            "  bare names are promoted to **/name — any depth, all engines".to_string(),
-            Style::default().fg(Color::DarkGray),
-        ));
+        lines.extend(footer);
     }
     f.render_widget(
         Paragraph::new(lines).block(
