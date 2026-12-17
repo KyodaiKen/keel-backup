@@ -11,7 +11,7 @@ use anyhow::{bail, Context, Result};
 
 use super::proc::stderr_text;
 use super::stream::SentStream;
-use super::time::{name_for, ts_utc};
+use super::time::name_for;
 
 /// Deletes its snapshots on drop — on any exit path (success, error, panic,
 /// early Ctrl-C). Call `consume()` on success to keep the cleanup list empty
@@ -55,7 +55,25 @@ pub fn snapshot(source: &Path) -> Result<PathBuf> {
     // (detect.rs already excludes `.keel-*` names from subvolume discovery,
     // and SnapGuard deletes them on drop — so a sibling never pollutes a
     // later run.)
-    let snap = snapshot_dest(source, &name, &ts_utc());
+    //
+    // STABLE name per source — no timestamp. borg's files cache is keyed by
+    // the ABSOLUTE PATH of every file (`path_hash = key.id_hash(cwd + path)`,
+    // borg 1.4.5 archive.py), so a fresh `.keel-<name>-<ts>` path each run
+    // meant a 100 % cache miss: borg re-read, re-chunked and re-hashed the
+    // whole tree on every run (field-tested 2026-12-17: same-path warm create
+    // = 0.01 s borg-duration, fresh-path warm create = 0.26 s on 200 MB —
+    // the "borg is slow / caching doesn't work" field bug). Runs are
+    // serialized by /run/keel-run.lock, the startup sweep
+    // (engine::cleanup) deletes leftover `.keel-*` snapshots before the run,
+    // and the defensive delete below covers anything the sweep missed — so
+    // the stable path is always free at snapshot time.
+    let snap = snapshot_dest(source, &name);
+    if snap.exists() {
+        let _ = Command::new("btrfs")
+            .args(["subvolume", "delete"])
+            .arg(&snap)
+            .output();
+    }
     let so = Command::new("btrfs")
         .args(["subvolume", "snapshot", "-r"])
         .arg(source)
@@ -70,16 +88,18 @@ pub fn snapshot(source: &Path) -> Result<PathBuf> {
 }
 
 /// Where a send snapshot for `source` lands: a sibling in the source's own
-/// parent directory. The kernel rejects cross-device snapshots (EXDEV), so
-/// the destination MUST share the source's filesystem — a sibling always
-/// does. `/home` → `/.keel-home-…`; `/mnt/data/x` → `/mnt/data/.keel-x-…`;
-/// `/` (no usable parent) → `/.keel-…` at the root, as before.
-fn snapshot_dest(source: &Path, name: &str, ts: &str) -> PathBuf {
+/// parent directory, with a STABLE name (no timestamp — see [`snapshot`]:
+/// borg's files cache is keyed by absolute file path). The kernel rejects
+/// cross-device snapshots (EXDEV), so the destination MUST share the source's
+/// filesystem — a sibling always does. `/home` → `/.keel-home`;
+/// `/mnt/data/x` → `/mnt/data/.keel-x`; `/` (no usable parent) → `/.keel-…`
+/// at the root, as before.
+fn snapshot_dest(source: &Path, name: &str) -> PathBuf {
     let parent = source
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("/"));
-    parent.join(format!(".keel-{name}-{ts}"))
+    parent.join(format!(".keel-{name}"))
 }
 
 pub struct SendStreamConfig<'a> {
@@ -208,18 +228,24 @@ mod tests {
         // requires snapshot destination and source on the SAME filesystem.
         // Sibling placement keeps that invariant for any mount point.
         use std::path::{Path, PathBuf};
-        let d = snapshot_dest(Path::new("/mnt/data/keel-smoke/src"), "src", "TS");
-        assert_eq!(d, PathBuf::from("/mnt/data/keel-smoke/.keel-src-TS"));
+        let d = snapshot_dest(Path::new("/mnt/data/keel-smoke/src"), "src");
+        assert_eq!(d, PathBuf::from("/mnt/data/keel-smoke/.keel-src"));
         // Root-fs sources keep the historical location.
-        let d = snapshot_dest(Path::new("/home"), "home", "TS");
-        assert_eq!(d, PathBuf::from("/.keel-home-TS"));
+        let d = snapshot_dest(Path::new("/home"), "home");
+        assert_eq!(d, PathBuf::from("/.keel-home"));
         // Nested subvolume: parent sits inside the source — still same fs,
         // and the send loop snapshots each target just before its own send
         // (ancestors first), so it never pollutes the parent's stream.
-        let d = snapshot_dest(Path::new("/mnt/data/x/nested"), "nested", "TS");
-        assert_eq!(d, PathBuf::from("/mnt/data/x/.keel-nested-TS"));
+        let d = snapshot_dest(Path::new("/mnt/data/x/nested"), "nested");
+        assert_eq!(d, PathBuf::from("/mnt/data/x/.keel-nested"));
         // `/` has no usable parent → fall back to root, as before.
-        let d = snapshot_dest(Path::new("/"), "root", "TS");
-        assert_eq!(d, PathBuf::from("/.keel-root-TS"));
+        let d = snapshot_dest(Path::new("/"), "root");
+        assert_eq!(d, PathBuf::from("/.keel-root"));
+        // Stable names (no timestamp suffix): borg's files cache is keyed by
+        // absolute file path — a fresh path per run would miss the cache
+        // every run (field bug, 2026-12-17). The names above carry no `-<ts>`
+        // part: exactly `.keel-<name>`, nothing appended.
+        let s = d.to_string_lossy().to_string();
+        assert!(s.rsplit('-').next().map(|tail| tail.parse::<u64>().is_err()).unwrap_or(false));
     }
 }

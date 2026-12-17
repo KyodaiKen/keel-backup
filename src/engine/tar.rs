@@ -58,7 +58,11 @@ pub fn tar_stream(cfg: &TarStreamConfig) -> Result<SentStream> {
     // Archiver: options FIRST (GNU tar rejects options after positional
     // args, and `-C` is positional: everything after it is archived from
     // that directory). `.` = the whole tree, stored root-relative.
-    let mut targs: Vec<String> = vec!["-c".to_string()];
+    // `--one-file-system`: stay inside the source's filesystem — no-op for
+    // CoW snapshots (mount points are empty dirs inside them), but for
+    // live-tree fallback sources (non-btrfs, e.g. /boot) it keeps tar out of
+    // foreign mounts (/boot/efi vfat would otherwise be captured twice).
+    let mut targs: Vec<String> = vec!["-c".to_string(), "--one-file-system".to_string()];
     for e in cfg.excludes {
         targs.push(format!("--exclude={e}"));
     }

@@ -50,7 +50,8 @@ static CHILDREN: Mutex<Vec<(u32, u64)>> = Mutex::new(Vec::new());
 /// handler in the tiny window between run completion and process exit.
 static FINISHED: AtomicBool = AtomicBool::new(false);
 
-/// keel's snapshot naming convention (`send::snapshot_dest`): `.keel-<name>-<ts>`.
+/// keel's snapshot naming convention (`send::snapshot_dest`): `.keel-<name>`
+/// (stable per source — borg's files cache is keyed by absolute file path).
 pub fn is_keel_snap_name(name: &str) -> bool {
     name.starts_with(".keel-")
 }

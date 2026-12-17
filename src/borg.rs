@@ -349,6 +349,13 @@ pub fn create(
         "--json".to_string(),
         "--log-json".to_string(),
         "--progress".to_string(),
+        // Stay inside the source's filesystem. For CoW-snapshot sources this
+        // is a no-op (mount points appear as empty dirs inside the snapshot),
+        // but for live-tree fallback sources (non-btrfs, e.g. /boot) it keeps
+        // borg out of foreign mounts — /boot/efi (vfat) would otherwise be
+        // captured twice (here + the dedicated efi source). Field ask
+        // 2026-12-17: "--one-file-system set for both?".
+        "--one-file-system".to_string(),
     ];
     args.push(format!("-C{}", cfg.compression));
     for e in &cfg.excludes {
