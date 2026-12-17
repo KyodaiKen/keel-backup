@@ -96,7 +96,11 @@ fn snapshot_inner(done: u64, total: Option<u64>, elapsed: Duration) -> StreamPro
 }
 
 /// Text progress bar: 8-level partial-block fill (indicatif-style,
-/// cosmetic C#1: `▏▎▍▌▋▊▉█` + empty `░`), `width` characters wide.
+/// cosmetic C#1: `▏▎▍▌▋▊▉█`), `width` characters wide. The empty track is
+/// SPACES (field-test [m:3784]): renderers paint a dark-grey BACKGROUND
+/// behind them (TUI span `bg(DarkGray)` / CLI ANSI `\x1b[100m`), so the
+/// fill glyphs sit on a grey track without a black gap — the old `░` fg
+/// half-tone clashed with the finer ramp characters.
 ///
 /// `None` (unknown total — or a source with no live progress signal, like
 /// squashfs/borg) renders all-`▒` indeterminate. Percentage clamps, so an
@@ -106,8 +110,9 @@ pub fn bar_glyphs(pct: Option<f64>, width: usize) -> String {
     if width == 0 {
         return String::new();
     }
-    // Eighth-of-a-cell fill ramp: index = filled eighths (1..=8 → █ at 8).
-    const RAMP: [char; 9] = ['░', '▏', '▎', '▍', '▌', '▋', '▊', '▉', '█'];
+    // Eighth-of-a-cell fill ramp: index = filled eighths (1..=8 → █ at 8);
+    // index 0 = empty track (spaces — the renderer's background shows).
+    const RAMP: [char; 9] = [' ', '▏', '▎', '▍', '▌', '▋', '▊', '▉', '█'];
     match pct {
         None => "▒".repeat(width),
         Some(p) => {
@@ -129,6 +134,19 @@ pub fn bar_glyphs(pct: Option<f64>, width: usize) -> String {
             s
         }
     }
+}
+
+/// CLI twin of the TUI bar (field-test [m:3784]): the same glyphs wrapped in
+/// ANSI — green foreground fill on a dark-grey background track (SGR 32 =
+/// green fg, 100 = bright-black/dark-grey bg). indicatif measures `{msg}`
+/// width with `console::measure_text_width`, which strips ANSI escapes first,
+/// so embedding this in a progress message is width-safe.
+pub fn ansi_bar(pct: Option<f64>, width: usize) -> String {
+    let glyphs = bar_glyphs(pct, width);
+    if glyphs.is_empty() {
+        return glyphs;
+    }
+    format!("\x1b[32;100m{glyphs}\x1b[0m")
 }
 
 #[cfg(test)]
@@ -198,25 +216,26 @@ mod tests {
     #[test]
     fn bar_glyphs_fill_empty_and_indeterminate() {
         assert_eq!(bar_glyphs(None, 10), "▒▒▒▒▒▒▒▒▒▒");
-        assert_eq!(bar_glyphs(Some(0.0), 10), "░░░░░░░░░░");
-        assert_eq!(bar_glyphs(Some(50.0), 10), "█████░░░░░");
+        // empty track = spaces (the renderer paints the dark-grey bg behind)
+        assert_eq!(bar_glyphs(Some(0.0), 10), "          ");
+        assert_eq!(bar_glyphs(Some(50.0), 10), "█████     ");
         assert_eq!(bar_glyphs(Some(100.0), 10), "██████████");
         // overshoot clamps — never paints past the end
         assert_eq!(bar_glyphs(Some(150.0), 4), "████");
         // rounding: 49.5% of 10 = 4.95 cells → fifth cell 95% full rounds
         // to a full █ (C#1 eighth-resolution)
-        assert_eq!(bar_glyphs(Some(49.5), 10), "█████░░░░░");
+        assert_eq!(bar_glyphs(Some(49.5), 10), "█████     ");
         // 44.4% of 10 = 4.44 cells → 4 full + ▌ (4/8 of the fifth)
-        assert_eq!(bar_glyphs(Some(44.4), 10), "████▌░░░░░");
+        assert_eq!(bar_glyphs(Some(44.4), 10), "████▌     ");
         assert_eq!(bar_glyphs(Some(50.0), 0), "");
     }
 
     #[test]
     fn bar_glyphs_eighth_resolution() {
         // 12.5% of 8 cells = exactly 1 full cell
-        assert_eq!(bar_glyphs(Some(12.5), 8), "█░░░░░░░");
+        assert_eq!(bar_glyphs(Some(12.5), 8), "█       ");
         // 6.25% of 8 cells = ▌ (4/8) in the first cell
-        assert_eq!(bar_glyphs(Some(6.25), 8), "▌░░░░░░░");
+        assert_eq!(bar_glyphs(Some(6.25), 8), "▌       ");
         // every ramp level renders distinctly (C#1: 8 fill levels + empty)
         let mut seen = std::collections::HashSet::new();
         for i in 0..=8 {
@@ -226,7 +245,29 @@ mod tests {
         }
         assert_eq!(seen.len(), 9, "ramp levels must be distinct");
         // negative/overshoot clamp on both ends
-        assert_eq!(bar_glyphs(Some(-5.0), 4), "░░░░");
+        assert_eq!(bar_glyphs(Some(-5.0), 4), "    ");
         assert_eq!(bar_glyphs(Some(105.0), 4), "████");
+    }
+
+    #[test]
+    fn ansi_bar_wraps_glyphs_in_sgr() {
+        // green fg (32) + dark-grey bg (100), reset after the glyphs
+        assert_eq!(
+            ansi_bar(Some(100.0), 3),
+            "\x1b[32;100m███\x1b[0m"
+        );
+        assert_eq!(
+            ansi_bar(None, 2),
+            "\x1b[32;100m▒▒\x1b[0m"
+        );
+        // width 0 → empty (no stray escape codes)
+        assert_eq!(ansi_bar(Some(50.0), 0), "");
+        // the inner glyphs match bar_glyphs exactly
+        let inner = ansi_bar(Some(44.4), 10);
+        assert!(inner.starts_with("\x1b[32;100m") && inner.ends_with("\x1b[0m"));
+        assert_eq!(
+            &inner["\x1b[32;100m".len()..inner.len() - "\x1b[0m".len()],
+            bar_glyphs(Some(44.4), 10)
+        );
     }
 }

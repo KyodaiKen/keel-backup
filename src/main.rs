@@ -542,162 +542,230 @@ fn cmd_run(profile_ref: Option<&str>, dry_run: bool, yes: bool, json_events: boo
         }
     }
 
-    // One progress counter per source: finite once the preflight size
-    // estimate (SourceTotal) lands, count-up otherwise. The bar lives from
-    // SourceStart until SourceDone — multi-stream sources (base + nested
-    // subvolumes) share one bar with cumulative byte offsets.
+    // Progress rendering (field-test [m:3784]): the CLI replicates the TUI
+    // bar design — ANSI bar glyphs (green fill on a dark-grey background
+    // track) embedded in the message, per-source bars stacked above a
+    // RUN TOTAL bar. Bars are created LAZILY on SourceStart: eagerly-created
+    // bars painted the empty `⠋   |  0 B raw  →  ` remnants for every
+    // not-yet-started source (the junk lines in the field test).
+    // MultiProgress draws in insertion order; each source bar is inserted
+    // BEFORE the total bar, so the total always draws last.
     let mp = MultiProgress::new();
-    let bars: Vec<(usize, ProgressBar)> = if dry_run {
-        Vec::new()
-    } else {
-        p.items
-            .iter()
-            .map(|it| {
-                let b = mp.add(ProgressBar::new(u64::MAX));
-                b.set_style(
-                    ProgressStyle::with_template(
-                        "{spinner} {msg}  |  {bytes} raw  →  {prefix}"
-                    )
-                    .unwrap()
-                    .tick_chars("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"),
-                );
-                (it.idx, b)
-            })
-            .collect()
-    };
-    let bars2: Vec<(usize, ProgressBar)> = bars.clone();
-
-    // Run-total bar (keel #9): added LAST so MultiProgress draws it at the
-    // bottom — Σ finite estimates (length) vs Σ actual raw bytes moved
-    // (position). Engines without a byte signal (borg/plain) contribute 0
-    // and stay honestly unfilled.
-    let total_bar: Option<ProgressBar> = if dry_run {
-        None
-    } else {
-        let b = mp.add(ProgressBar::new(u64::MAX));
-        b.set_style(
-            ProgressStyle::with_template("{spinner} {msg}  |  {bytes}  →  {prefix}")
-                .unwrap()
-                .tick_chars("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"),
-        );
-        b.set_message("RUN TOTAL".to_string());
-        Some(b)
-    };
+    let src_style = ProgressStyle::with_template("{spinner} {msg}")
+        .unwrap()
+        .tick_chars("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏");
+    let total_style = src_style.clone();
+    let mut bars: BTreeMap<usize, ProgressBar> = BTreeMap::new();
+    let mut labels: BTreeMap<usize, String> = BTreeMap::new();
+    let mut total_bar: Option<ProgressBar> = None;
 
     // Per-source progress state owned by the sink closure (FnMut state):
     // finite total estimate + start instant (the ETA rate base spans all
-    // streams of one source) + the current raw position (run-total weight).
+    // streams of one source) + the current raw position (run-total weight)
+    // + the current written bytes (compressed/dedup liveness signal).
     let mut totals: BTreeMap<usize, u64> = BTreeMap::new();
     let mut starts: BTreeMap<usize, Instant> = BTreeMap::new();
     let mut cur_raw: BTreeMap<usize, u64> = BTreeMap::new();
+    let mut cur_written: BTreeMap<usize, u64> = BTreeMap::new();
     let mut run_total: u64 = 0;
     let mut run_done_raw: u64 = 0;
+    let mut run_done_written: u64 = 0;
     let run_start = Instant::now();
 
-    // Paint the run-total bar from the accumulated state (kept in one place:
-    // every event that changes the numerics refreshes it).
-    fn paint_total(tb: &Option<ProgressBar>, run_total: u64, done: u64, elapsed: Duration) {
-        let Some(tb) = tb else { return };
-        if run_total == 0 {
-            tb.set_length(u64::MAX); // count-up until estimates land
-        } else {
-            tb.set_length(run_total);
-        }
-        tb.set_position(done);
-        let mut prefix = format!("{} moved", engine::human(done));
-        if run_total > 0 {
-            if let Some(p) = progress::pct(done, run_total) {
-                prefix = format!("{prefix} · {p:.0}%");
-                if let Some(e) = progress::eta(done, run_total, elapsed) {
-                    prefix = format!("{prefix} · ETA {}", progress::fmt_duration(e));
-                }
+    // The CLI bar width (fixed — the TUI flexes to the terminal; the CLI
+    // keeps every line stable).
+    const CLI_BAR_W: usize = 30;
+
+    // Per-source bar message: fixed label + ANSI bar + TUI-style stats
+    // (`%  raw / total  written  ETA`) when the estimate is finite, else the
+    // count-up fallback (no byte signal). Mirrors tui::render::render_bars.
+    fn source_msg(label: &str, raw: u64, written: u64, total: Option<u64>, start: Instant) -> String {
+        let snap = progress::snapshot(raw, total, start);
+        let mut s = format!("▸ {label}  {}", progress::ansi_bar(snap.pct, CLI_BAR_W));
+        match snap.pct {
+            Some(p) => {
+                let eta_s = snap
+                    .eta
+                    .map(progress::fmt_duration)
+                    .unwrap_or_else(|| "—".into());
+                s.push_str(&format!(
+                    "  {p:>3.0}%  {} / {}  written {}  ETA {eta_s}",
+                    engine::human(raw),
+                    total.map(engine::human).unwrap_or_else(|| "?".into()),
+                    engine::human(written)
+                ));
+            }
+            None => {
+                s.push_str(&format!(
+                    "  {} streamed  (no byte signal)",
+                    engine::human(u64::max(written, raw))
+                ));
             }
         }
-        tb.set_prefix(prefix);
+        s
     }
 
+    // Paint the run-total bar from the accumulated state (kept in one place:
+    // every event that changes the numerics refreshes it). The message
+    // carries the TUI-style ANSI bar; the old `→` split showed the SAME raw
+    // number on both sides (field-test confusion) — now it reads: bar, %,
+    // raw moved / total, written (compressed/dedup), ETA.
+    fn paint_total(
+        tb: &Option<ProgressBar>,
+        run_total: u64,
+        done_raw: u64,
+        done_written: u64,
+        elapsed: Duration,
+    ) {
+        let Some(tb) = tb else { return };
+        match progress::pct(done_raw, run_total) {
+            Some(p) => {
+                let mut stats = format!(
+                    "{}  {p:>3.0}%  {} / {}  written {}",
+                    progress::ansi_bar(Some(p), CLI_BAR_W),
+                    engine::human(done_raw),
+                    engine::human(run_total),
+                    engine::human(done_written)
+                );
+                if let Some(e) = progress::eta(done_raw, run_total, elapsed) {
+                    stats.push_str(&format!("  ETA {}", progress::fmt_duration(e)));
+                }
+                tb.set_message(format!("RUN TOTAL  {stats}"));
+            }
+            None => {
+                tb.set_message(format!(
+                    "RUN TOTAL  {}  {} moved  (no finite estimate)",
+                    progress::ansi_bar(None, CLI_BAR_W),
+                    engine::human(done_raw)
+                ));
+            }
+        }
+    }
+
+    let sink_mp = mp.clone();
     let sink: EventArc = Arc::new(Mutex::new(move |e: &RunEvent| {
+        // Every plain-text line goes through `mp.suspend`: indicatif erases
+        // its frames, runs the closure, then redraws. Raw `println!` beside
+        // live bars interleaved with the bar repaints — the repeated junk
+        // frames in the field test. `suspend` executes `f` even when the draw
+        // target is hidden (piped runs), so stdout keeps every event line.
         let in_flight: u64 = cur_raw.values().sum();
         match e {
-            RunEvent::Note(s) => println!("   · {s}"),
-            RunEvent::Destination(s) => println!("   ▸ {s}"),
-            RunEvent::DayDir(s) => println!("   ▸ day dir: {s}"),
+            RunEvent::Note(s) => sink_mp.suspend(|| println!("   · {s}")),
+            RunEvent::Destination(s) => sink_mp.suspend(|| println!("   ▸ {s}")),
+            RunEvent::DayDir(s) => sink_mp.suspend(|| println!("   ▸ day dir: {s}")),
             RunEvent::Sizing { done, total } => {
                 // Upfront sizing pass (Bug#1): visible progress while the
                 // tree walks run, before any stream starts.
-                println!("   · sizing source {done}/{total}…");
+                sink_mp.suspend(|| println!("   · sizing source {done}/{total}…"));
             }
             RunEvent::SourceStart { idx, label, engine, out_rel } => {
                 starts.entry(*idx).or_insert_with(Instant::now);
-                if let Some((_, b)) = bars2.iter().find(|(i, _)| i == idx) {
-                    b.enable_steady_tick(Duration::from_millis(120));
-                    b.set_message(format!("{label} → {out_rel} ({engine})"));
-                    b.set_prefix(String::new());
+                let lbl = format!("{label} → {out_rel} ({engine})");
+                labels.insert(*idx, lbl.clone());
+                if !dry_run {
+                    // Lazy bar creation (field-test [m:3784]): the run-total
+                    // bar is born with the first source; every source bar
+                    // inserts ABOVE it so the total draws last.
+                    if total_bar.is_none() {
+                        let tb = sink_mp.add(ProgressBar::new(u64::MAX));
+                        tb.set_style(total_style.clone());
+                        tb.enable_steady_tick(Duration::from_millis(120));
+                        total_bar = Some(tb);
+                        paint_total(&total_bar, run_total, 0, 0, run_start.elapsed());
+                    }
+                    let start = starts.get(idx).copied().unwrap_or_else(Instant::now);
+                    if let Some(b) = bars.get(idx) {
+                        // Multi-method source: ONE bar shared across the
+                        // streams (cumulative byte offsets — old shared-bar
+                        // semantics). Re-label it; do NOT create a second
+                        // bar (the old one would orphan in the MultiProgress
+                        // ordering, frozen mid-run).
+                        b.set_message(source_msg(
+                            &lbl,
+                            *cur_raw.get(idx).unwrap_or(&0),
+                            *cur_written.get(idx).unwrap_or(&0),
+                            totals.get(idx).copied(),
+                            start,
+                        ));
+                    } else if let Some(tb) = total_bar.as_ref() {
+                        let pb = ProgressBar::hidden();
+                        pb.set_style(src_style.clone());
+                        let pb = sink_mp.insert_before(tb, pb);
+                        pb.enable_steady_tick(Duration::from_millis(120));
+                        pb.set_message(source_msg(&lbl, 0, 0, totals.get(idx).copied(), start));
+                        bars.insert(*idx, pb);
+                    }
                 }
             }
             RunEvent::SourceTotal { idx, total } => {
                 if let Some(t) = total {
                     totals.insert(*idx, *t);
                     run_total += t;
-                    if let Some((_, b)) = bars2.iter().find(|(i, _)| i == idx) {
-                        b.set_length(*t);
+                    if let (Some(b), Some(l)) = (bars.get(idx), labels.get(idx)) {
+                        let start = starts.get(idx).copied().unwrap_or_else(Instant::now);
+                        b.set_message(source_msg(
+                            l,
+                            *cur_raw.get(idx).unwrap_or(&0),
+                            *cur_written.get(idx).unwrap_or(&0),
+                            Some(*t),
+                            start,
+                        ));
                     }
-                    paint_total(&total_bar, run_total, run_done_raw + in_flight, run_start.elapsed());
+                    paint_total(&total_bar, run_total, run_done_raw + in_flight, run_done_written, run_start.elapsed());
                 }
             }
             RunEvent::Progress { idx, raw, written } => {
                 cur_raw.insert(*idx, *raw);
-                if let Some((_, b)) = bars2.iter().find(|(i, _)| i == idx) {
-                    b.set_position(*raw);
+                cur_written.insert(*idx, *written);
+                if let (Some(b), Some(l)) = (bars.get(idx), labels.get(idx)) {
                     let start = starts.get(idx).copied().unwrap_or_else(Instant::now);
-                    let snap = progress::snapshot(*raw, totals.get(idx).copied(), start);
-                    let mut prefix = format!("{} compressed", engine::human(*written));
-                    if let Some(p) = snap.pct {
-                        prefix = format!("{prefix} · {p:.0}%");
-                        if let Some(e) = snap.eta {
-                            prefix = format!("{prefix} · ETA {}", progress::fmt_duration(e));
-                        }
-                    }
-                    b.set_prefix(prefix);
+                    b.set_message(source_msg(l, *raw, *written, totals.get(idx).copied(), start));
                 }
                 let inflight = cur_raw.values().sum::<u64>();
-                paint_total(&total_bar, run_total, run_done_raw + inflight, run_start.elapsed());
+                paint_total(&total_bar, run_total, run_done_raw + inflight, run_done_written, run_start.elapsed());
             }
             // Per-stream completion: the line prints once per stream, but the
             // bar only completes when EVERY stream of the source is done.
             RunEvent::SourceOk { engine, note, .. } => {
-                println!("   ✔ done [{engine}]: {note}");
+                sink_mp.suspend(|| println!("   ✔ done [{engine}]: {note}"));
             }
             RunEvent::SourceFail { idx, err } => {
-                if let Some((_, b)) = bars2.iter().find(|(i, _)| i == idx) {
+                if let Some(b) = bars.remove(idx) {
                     b.finish_and_clear();
                 }
                 totals.remove(idx);
                 starts.remove(idx);
                 cur_raw.remove(idx);
-                eprintln!("   ✘ failed: {err}");
+                cur_written.remove(idx);
+                labels.remove(idx);
+                sink_mp.suspend(|| eprintln!("   ✘ failed: {err}"));
             }
-            RunEvent::SourceDone { idx, raw, .. } => {
-                if let Some((_, b)) = bars2.iter().find(|(i, _)| i == idx) {
+            RunEvent::SourceDone { idx, raw, written } => {
+                if let Some(b) = bars.remove(idx) {
                     b.finish_and_clear();
                 }
                 totals.remove(idx);
                 starts.remove(idx);
                 cur_raw.remove(idx);
-                // Actual bytes moved → run-total numerator (keel #9).
+                cur_written.remove(idx);
+                labels.remove(idx);
+                // Actual bytes moved → run-total numerator (keel #9);
+                // written (compressed/dedup) → the run-total right side.
                 run_done_raw += raw;
+                run_done_written += written;
                 let inflight = cur_raw.values().sum::<u64>();
-                paint_total(&total_bar, run_total, run_done_raw + inflight, run_start.elapsed());
+                paint_total(&total_bar, run_total, run_done_raw + inflight, run_done_written, run_start.elapsed());
             }
-            RunEvent::Manifest(s) => println!("   ▸ manifest: {s}"),
-            RunEvent::Retained(s) => println!("   ▸ {s}"),
+            RunEvent::Manifest(s) => sink_mp.suspend(|| println!("   ▸ manifest: {s}")),
+            RunEvent::Retained(s) => sink_mp.suspend(|| println!("   ▸ {s}")),
             RunEvent::Done => {
                 // Final frame: the run-total bar completes before mp.clear()
                 // wipes the display.
                 if run_total > 0 {
-                    paint_total(&total_bar, run_total, run_total, run_start.elapsed());
+                    paint_total(&total_bar, run_total, run_total, run_done_written, run_start.elapsed());
                 }
-                println!("   ✔ run complete");
+                sink_mp.suspend(|| println!("   ✔ run complete"));
             }
         }
     }));

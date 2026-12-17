@@ -175,11 +175,10 @@ pub(crate) fn render_bars(f: &mut Frame, st: &State, area: ratatui::layout::Rect
         let bar = progress::bar_glyphs(live_pct, bar_w);
         // C#2: fixed-width label column (21 chars) so every bar starts at
         // the same column — names truncate to 16, then space-pad.
-        let mut text = format!(" ▸ {} ", crate::engine::trunc(name, 16));
-        let pad = 21usize.saturating_sub(text.chars().count());
-        text.push_str(&" ".repeat(pad));
-        text.push_str(&bar);
-        match live_pct {
+        let mut label = format!(" ▸ {} ", crate::engine::trunc(name, 16));
+        let pad = 21usize.saturating_sub(label.chars().count());
+        label.push_str(&" ".repeat(pad));
+        let stats = match live_pct {
             Some(p) => {
                 let eta_s = st
                     .starts
@@ -194,18 +193,26 @@ pub(crate) fn render_bars(f: &mut Frame, st: &State, area: ratatui::layout::Rect
                 // same scale as raw/total, so it is never a %): shown as the
                 // liveness signal while the counter-driven bar lags
                 // (field-test bug #3 heartbeat).
-                text.push_str(&format!(
+                format!(
                     "  {p:>3.0}%  {} / {}  written {}  ETA {eta_s}",
                     human(*raw),
                     total.map(human).unwrap_or_else(|| "?".into()),
                     human(*written)
-                ));
+                )
             }
             None => {
-                text.push_str(&format!("  {} streamed  (no byte signal)", human(u64::max(*written, *raw))));
+                format!("  {} streamed  (no byte signal)", human(u64::max(*written, *raw)))
             }
-        }
-        lines.push(Line::styled(text, Style::default().fg(Color::Green)));
+        };
+        // Field-test [m:3784]: the bar track is a dark-grey BACKGROUND span
+        // (empty cells = spaces, not `░` fg half-tones) so the fine fill
+        // glyphs sit on grey without a black gap.
+        let base = Style::default().fg(Color::Green);
+        lines.push(Line::from(vec![
+            Span::styled(label, base),
+            Span::styled(bar, base.bg(Color::DarkGray)),
+            Span::styled(stats, base),
+        ]));
     }
 
     // ---- run total: Σ estimates vs Σ actual raw moved -----------------------
@@ -214,11 +221,10 @@ pub(crate) fn render_bars(f: &mut Frame, st: &State, area: ratatui::layout::Rect
     let run_pct = progress::pct(done, st.run_total);
     let bar = progress::bar_glyphs(run_pct, bar_w);
     // C#2: same fixed label column as the per-source bars.
-    let mut text = " ▸ RUN TOTAL ".to_string();
-    let pad = 21usize.saturating_sub(text.chars().count());
-    text.push_str(&" ".repeat(pad));
-    text.push_str(&bar);
-    match run_pct {
+    let mut label = " ▸ RUN TOTAL ".to_string();
+    let pad = 21usize.saturating_sub(label.chars().count());
+    label.push_str(&" ".repeat(pad));
+    let stats = match run_pct {
         Some(p) => {
             let eta_s = st
                 .run_start
@@ -228,20 +234,23 @@ pub(crate) fn render_bars(f: &mut Frame, st: &State, area: ratatui::layout::Rect
                         .unwrap_or_else(|| "—".into())
                 })
                 .unwrap_or_else(|| "—".into());
-            text.push_str(&format!(
+            format!(
                 "  {p:>3.0}%  {} / {}  ETA {eta_s}",
                 human(done),
                 human(st.run_total)
-            ));
+            )
         }
         None => {
-            text.push_str(&format!("  {} moved  (no finite estimate)", human(done)));
+            format!("  {} moved  (no finite estimate)", human(done))
         }
-    }
-    lines.push(Line::styled(
-        text,
-        Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
-    ));
+    };
+    // Same dark-grey background track as the per-source bars ([m:3784]).
+    let base = Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD);
+    lines.push(Line::from(vec![
+        Span::styled(label, base),
+        Span::styled(bar, base.bg(Color::DarkGray)),
+        Span::styled(stats, base),
+    ]));
 
     // Top-align inside the (possibly taller than needed) bar area.
     let inner = ratatui::layout::Rect {
