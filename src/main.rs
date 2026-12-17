@@ -611,6 +611,11 @@ fn cmd_run(profile_ref: Option<&str>, dry_run: bool, yes: bool, json_events: boo
             RunEvent::Note(s) => println!("   · {s}"),
             RunEvent::Destination(s) => println!("   ▸ {s}"),
             RunEvent::DayDir(s) => println!("   ▸ day dir: {s}"),
+            RunEvent::Sizing { done, total } => {
+                // Upfront sizing pass (Bug#1): visible progress while the
+                // tree walks run, before any stream starts.
+                println!("   · sizing source {done}/{total}…");
+            }
             RunEvent::SourceStart { idx, label, engine, out_rel } => {
                 starts.entry(*idx).or_insert_with(Instant::now);
                 if let Some((_, b)) = bars2.iter().find(|(i, _)| i == idx) {

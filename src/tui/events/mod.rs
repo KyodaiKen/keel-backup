@@ -34,6 +34,16 @@ pub(crate) fn apply_event(st: &mut State, e: &RunEvent) {
                 format!("   ▸ day dir: {s}"),
                 Style::default().fg(Color::Cyan),
             )),
+        RunEvent::Sizing { done, total } => {
+            // Upfront sizing pass (Bug#1): every source is size-estimated
+            // before the first capture. Log line per source so the walk is
+            // visible (it can take a while on big trees) — the RUN TOTAL
+            // denominator fills in as the SourceTotals land.
+            st.events.push(Line::styled(
+                format!("   · sizing source {done}/{total}…"),
+                Style::default().fg(Color::DarkGray),
+            ));
+        }
         RunEvent::SourceStart { idx, label, engine, out_rel } => {
             // Multi-stream sources share one bar: don't reset the cumulative
             // bytes when the next stream starts; the start instant spans all
@@ -413,6 +423,9 @@ mod tests {
             RunEvent::Note("hello".into()),
             RunEvent::Destination("/dev/sdX1 → /mnt/backup".into()),
             RunEvent::DayDir("/backups/2026-12-13".into()),
+            // Bug#1: the upfront sizing pass event must survive the JSON
+            // protocol (the elevated child's stdout is the TUI's only view).
+            RunEvent::Sizing { done: 1, total: 3 },
             RunEvent::SourceStart {
                 idx: 0,
                 label: "rootfs".into(),

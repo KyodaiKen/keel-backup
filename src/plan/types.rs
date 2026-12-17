@@ -19,6 +19,15 @@ pub enum RunEvent {
     Destination(String),
     /// Day directory in use.
     DayDir(String),
+    /// Upfront sizing pass (field-test 2026-12-17 Bug#1): BEFORE the first
+    /// capture, every source × method gets size-estimated so the RUN TOTAL
+    /// bar shows the WHOLE run's estimate from the start. One event per
+    /// source as its estimate lands (`done`/`total` = sources sized so
+    /// far). UI feedback so the sizing pass does not look frozen.
+    Sizing {
+        done: usize,
+        total: usize,
+    },
     /// One source/method is starting.
     SourceStart {
         idx: usize,
@@ -32,10 +41,12 @@ pub enum RunEvent {
     Progress { idx: usize, raw: u64, written: u64 },
     /// Estimated total raw bytes for ALL streams of this source (base tree +
     /// nested subvolume streams + every packaging method). `None` → the bar
-    /// stays count-up. Emitted ONCE per source, before the first stream
-    /// starts. Feeds both the per-source bar and the run-total bar (keel
-    /// #9): the run total weights each source by this estimate, so bigger
-    /// tasks claim more of the bar.
+    /// stays count-up. Feeds both the per-source bar and the run-total bar
+    /// (keel #9): the run total weights each source by this estimate, so
+    /// bigger tasks claim more of the bar. Since the upfront sizing pass
+    /// (Bug#1, 2026-12-17) EVERY source's SourceTotal is emitted before the
+    /// first capture — the run-total denominator is the whole run's estimate
+    /// from the start, not a per-source accumulation.
     SourceTotal { idx: usize, total: Option<u64> },
     /// One method finished OK. Fires once PER stream — multi-subvolume
     /// sources emit it several times; the bar completes on SourceDone.

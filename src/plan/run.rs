@@ -1,6 +1,7 @@
 //! The run pipeline: destination verification, per-source capture →
 //! preflight → methods, manifest, retention.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use anyhow::{bail, Context, Result};
@@ -139,6 +140,17 @@ pub fn run(plan: &Plan, profile: &Profile, ev: &EventArc, dry_run: bool) -> Resu
         .with_context(|| format!("creating day dir {}", day.display()))?;
     emit(ev, &RunEvent::DayDir(day.display().to_string()));
 
+    // ---- upfront sizing pass (field-test 2026-12-17 Bug#1) ---------------
+    // EVERY source × method gets size-estimated BEFORE the first capture:
+    // the RUN TOTAL bar then shows the whole run's estimate from the start
+    // instead of growing source by source (Kyo: "when the backup starts,
+    // the size of every source AND method needs to be counted"). Each
+    // source's SourceTotal is emitted HERE (once) — the per-source bars keep
+    // their own denominators, the run-total bar gets the full estimate up
+    // front. Sizing events give UI feedback so the walk does not look
+    // frozen. Per-source preflight below reuses these results.
+    let sizing = size_all_sources(plan, profile, ev);
+
     // ---- sources --------------------------------------------------------
     let mut manifest = crate::manifest::RunManifest::new(plan, profile);
     let mut state = RunState::default();
@@ -228,8 +240,15 @@ pub fn run(plan: &Plan, profile: &Profile, ev: &EventArc, dry_run: bool) -> Resu
             Capture::Tree { .. } => Default::default(),
         };
 
-        // ---- preflight (keel #9): nested send targets + the finite total ----
-        let nested_targets = source_preflight(it, plan, profile, src, ev);
+        // ---- preflight (keel #9): nested send targets ----------------------
+        // The upfront sizing pass (Bug#1) already computed this source's
+        // nested targets AND emitted its SourceTotal — reuse, don't re-walk
+        // or re-emit. Fallback (source missing from the sizing map, e.g. a
+        // kind source with no tree): compute now, emitting the total.
+        let nested_targets = match sizing.get(&it.idx) {
+            Some(pf) => pf.nested_targets.clone(),
+            None => source_preflight(it, plan, profile, src, ev).nested_targets,
+        };
 
         // Cumulative raw bytes across this source's streams — every method,
         // base + nested: each stream's on_progress reports from 0, the
@@ -389,6 +408,52 @@ pub fn run(plan: &Plan, profile: &Profile, ev: &EventArc, dry_run: bool) -> Resu
     Ok(())
 }
 
+/// One source's preflight result: the nested btrfs send targets (reused by
+/// the send loop — one discovery, one selection) + the finite total estimate
+/// for the bars (keel #9).
+pub(crate) struct SourcePreflight {
+    pub(crate) nested_targets: Vec<crate::subvol::SendTargetResolved>,
+    pub(crate) total: Option<u64>,
+}
+
+/// Upfront sizing pass (field-test 2026-12-17 Bug#1): estimate EVERY source
+/// × method BEFORE the first capture, so the RUN TOTAL bar shows the whole
+/// run's estimate from the start. Emits one `Sizing` event per source (UI
+/// feedback — the tree walks can take a while) AND every source's
+/// `SourceTotal` — the run-total denominator is complete before the first
+/// byte moves. Per-source preflight then REUSES these results (no re-walk,
+/// no re-emit).
+fn size_all_sources(
+    plan: &Plan,
+    profile: &Profile,
+    ev: &EventArc,
+) -> BTreeMap<usize, SourcePreflight> {
+    let n = plan.items.len();
+    let mut out: BTreeMap<usize, SourcePreflight> = BTreeMap::new();
+    let mut done = 0usize;
+    for it in &plan.items {
+        done += 1;
+        // Tree sources estimate from their live tree (the snapshot the run
+        // will capture is CoW — identical content). Kind sources (pg_dump
+        // etc.) have no tree — nothing to size upfront (their capture dir
+        // does not exist yet); they stay count-up.
+        let pf = match &it.tree {
+            Some(tree) => source_preflight(it, plan, profile, tree, ev),
+            None => {
+                let pf = SourcePreflight {
+                    nested_targets: Vec::new(),
+                    total: None,
+                };
+                emit(ev, &RunEvent::SourceTotal { idx: it.idx, total: None });
+                pf
+            }
+        };
+        out.insert(it.idx, pf);
+        emit(ev, &RunEvent::Sizing { done, total: n });
+    }
+    out
+}
+
 /// Preflight (keel #9): nested send targets + the finite per-source total.
 ///
 /// Both computed ONCE per source, before any stream starts: the per-source
@@ -401,7 +466,7 @@ fn source_preflight(
     profile: &Profile,
     src: &Path,
     ev: &EventArc,
-) -> Vec<crate::subvol::SendTargetResolved> {
+) -> SourcePreflight {
     let has_btrfs = it.methods.iter().any(|m| m.kind == MethodKind::Btrfs);
     let nested_targets: Vec<crate::subvol::SendTargetResolved> = if has_btrfs {
         let nested_plan: Vec<crate::subvol::SendTargetResolved> =
@@ -542,9 +607,7 @@ fn source_preflight(
         // member-relative and the absolute path form).
         est += crate::estimate::estimate_borg_bytes(src, &it.excludes);
     }
-    emit(ev, &RunEvent::SourceTotal {
-        idx: it.idx,
-        total: if est > 0 { Some(est) } else { None },
-    });
-    nested_targets
+    let total = if est > 0 { Some(est) } else { None };
+    emit(ev, &RunEvent::SourceTotal { idx: it.idx, total });
+    SourcePreflight { nested_targets, total }
 }
