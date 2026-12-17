@@ -118,7 +118,6 @@ pub(crate) fn bash_nvram(ctx: &GenCtx) -> String {
             .collect();
         let default_efi_part = ctx.efi_num.unwrap_or(1);
         let mut creates = String::new();
-        let mut order_paths: Vec<String> = Vec::new();
         if loaders.is_empty() {
             creates.push_str("    echo \"  (no boot entries found in the capture)\"\n");
         }
@@ -137,17 +136,12 @@ pub(crate) fn bash_nvram(ctx: &GenCtx) -> String {
                 "    if efibootmgr -c -d \"$DISK\" -p {part} -l \"{l}\" --file-dev-path; then\n        echo \"  + boot entry: {l}\"\n        keel_nvram_drop_loader \"{l}\"\n    else\n        echo \"  WARN: could not create a boot entry for {l} — firmware may need the fallback path \\EFI\\BOOT\\BOOTX64.EFI\" >&2\n    fi\n",
                 part = part,
             ));
-            order_paths.push(l.clone());
         }
-        // Boot order: re-derived from the LIVE NVRAM after creation. The
-        // captured BootOrder ids belong to the source machine's firmware and
-        // mean nothing here — replaying them would order unrelated entries.
-        let order = if order_paths.is_empty() {
-            String::new()
-        } else {
-            let args: String = order_paths.iter().map(|p| format!(" \"{p}\"")).collect();
-            format!("    keel_nvram_order{args}\n")
-        };
+        // Boot order: re-derived from the LIVE NVRAM after creation by diffing
+        // the Boot-id set before/after the creates — exact, no
+        // description-form parsing. The captured BootOrder ids belong to
+        // the source machine's firmware and mean nothing here — replaying
+        // them would order unrelated entries.
         s.push_str(
             &r#"
 # --- EFI NVRAM (best effort — firmware-dependent) ------------------------------------
@@ -157,67 +151,80 @@ if [ -d /sys/firmware/efi ] && command -v efibootmgr >/dev/null 2>&1; then
     # reformats and reinstalls, so registrations of the install being
     # replaced stay behind as stale boot options unless removed. A captured
     # loader is created FIRST; only after that succeeds are stale entries
-    # pointing at the same loader file dropped (case-insensitive: FAT is
-    # case-insensitive and firmware display case is not consistent). Never
-    # the other way round: a failed create after the drop bricks the boot.
+    # pointing at the same loader file dropped. Never the other way round:
+    # a failed create after the drop bricks the boot.
+    #
+    # Loader matching is description-form-agnostic. efibootmgr -v shows the
+    # same loader in at least three shapes:
+    #   File(\EFI\...\shim.efi)                  — File() node form
+    #   HD(1,GPT,uuid,...)/\EFI\...\efi          — HD-prefixed bare path
+    #   EFI\...\shimx64.efi                      — abbreviated File()
+    #     (efibootmgr --file-dev-path; NO wrapper at all)
+    # The old File(...)-only matcher saw NOTHING on a firmware displaying
+    # the other shapes (field round 4). Now the whole description is
+    # normalized (backslash/tab → slash/space, lowercased — FAT is
+    # case-insensitive) and matched with a component-leading boundary, so
+    # `shim.efi` never matches `myshim.efi`. A trailing hex data blob glued
+    # to the path (HD form) is tolerated: matching is substring-based.
     keel_nvram_drop_loader() {
-        local want="${1,,}" out id rest path
+        local want="${1,,}" out id rest dn
         [ -n "$want" ] || return 0
         out="$(efibootmgr -v 2>/dev/null)" || return 0
         while read -r id rest; do
             case "$id" in Boot[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]*) ;; *) continue ;; esac
-            case "$rest" in *"File("*) ;; *) continue ;; esac
-            path="${rest#*"File("}"
-            path="${path%%")*"}"
-            path="${path//\\//}"
-            path="${path#/}"
-            [ "${path,,}" = "$want" ] || continue
+            # bare id first (real efibootmgr prints `BootNNNN*` — asterisk attached)
             id="${id#Boot}"
             id="${id%\*}"
+            # Only entries that existed BEFORE this replay may be dropped:
+            # ids not in $ids_before were created by the creates above, and
+            # with the broadened matcher below they would otherwise match
+            # their own loader and get deleted right after being created.
+            case " $ids_before " in *" $id "*) ;; *) continue ;; esac
+            dn="${rest//\\//}"
+            dn="${dn//$'\t'/ }"
+            dn="${dn,,}"
+            case "$dn" in
+                *"/$want"*|*"($want"*|*" $want"*|"$want"*) ;;
+                *) continue ;;
+            esac
             echo "  - dropping stale NVRAM entry $id (loader: $1)"
             efibootmgr -b "$id" -B 2>/dev/null || echo "  WARN: could not drop NVRAM entry $id"
         done <<< "$out"
     }
-    # Order the entries we just created ahead of everything else: every live
-    # entry whose loader matches a freshly created one goes first (in creation
-    # order), any pre-existing order (other OSes) follows untouched.
-    keel_nvram_order() {
-        local want ids="" id rest path cur new out x
-        [ "$#" -gt 0 ] || return 0
-        out="$(efibootmgr -v 2>/dev/null)" || return 0
-        for want in "$@"; do
-            want="${want,,}"
-            while read -r id rest; do
-                case "$id" in Boot[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]*) ;; *) continue ;; esac
-                case "$rest" in *"File("*) ;; *) continue ;; esac
-                path="${rest#*"File("}"
-                path="${path%%")*"}"
-                path="${path//\\//}"
-                path="${path#/}"
-                [ "${path,,}" = "$want" ] || continue
-                id="${id#Boot}"
-                id="${id%\*}"
-                case " $ids " in *" $id "*) ;; *) ids="${ids:+$ids }$id" ;; esac
-            done <<< "$out"
-        done
-        [ -n "$ids" ] || { echo "  (no new boot entries found to order)"; return 0; }
+    # Boot ids present right now, one per line. The order step diffs the id
+    # set before/after the creates — exact, no description parsing at all.
+    # (sed matches `BootNNNN*` / `BootNNNN ` entry lines only — BootOrder:
+    # and BootCurrent: never match the four-hex-digit class.)
+    keel_nvram_ids() {
+        efibootmgr 2>/dev/null | sed -n 's/^Boot\([0-9A-Fa-f]\{4\}\)[* ].*/\1/p'
+    }
+    # Order the entries this replay created ahead of everything else; any
+    # pre-existing order (other OSes) follows untouched.
+    keel_nvram_order_new() {
+        local new="$1" cur x out
+        [ -n "$new" ] || { echo "  (no boot entries were created — boot order untouched)"; return 0; }
         cur="$(efibootmgr 2>/dev/null | sed -n 's/^BootOrder:[[:space:]]*//p' | tr -d '[:space:]')"
-        new="${ids// /,}"
+        out="$new"
         for x in ${cur//,/ }; do
-            case ",$new," in *",$x,"*) ;; *) new="$new,$x" ;; esac
+            case ",$new," in *",$x,"*) ;; *) out="$out,$x" ;; esac
         done
-        if efibootmgr -o "$new" 2>/dev/null; then
-            echo "  + boot order: $new (restored entries first)"
+        if efibootmgr -o "$out" 2>/dev/null; then
+            echo "  + boot order: $out (restored entries first)"
         else
-            echo "  WARN: could not set boot order ($new)"
+            echo "  WARN: could not set boot order ($out)"
         fi
     }
-{creates}{order}else
+    ids_before="$(keel_nvram_ids | tr '\n' ' ')"
+{creates}    ids_new=""
+    for x in $(keel_nvram_ids); do
+        case " $ids_before " in *" $x "*) ;; *) ids_new="${ids_new:+$ids_new,}$x" ;; esac
+    done
+    keel_nvram_order_new "$ids_new"
+else
     echo "  (no UEFI firmware or no efibootmgr — NVRAM replay skipped; the ESP layout itself was restored)"
 fi
 "#
             .replace("{creates}", &creates)
-            .replace("{order}", &order),
         );
     } else {
         s.push_str("\n# (no EFI NVRAM capture in this day — nothing to replay)\n");
@@ -358,14 +365,35 @@ mod tests {
         // pointing at the same loader file before creating fresh ones, and
         // (b) NOT replay the captured BootOrder ids — they belong to the
         // source machine's firmware. The order is re-derived from the live
-        // NVRAM: fresh entries first, pre-existing order kept after them.
+        // NVRAM by diffing the Boot-id set before/after the creates: new
+        // ids first, pre-existing order kept after them (field round 4:
+        // the old loader-path matching saw nothing on a firmware whose
+        // entries display without a File(...) wrapper).
         let day = synth_day_nvram("nvram");
         let s = generate(&day).unwrap();
         let _ = std::fs::remove_dir_all(&day);
 
         // helpers emitted
         assert!(s.contains("keel_nvram_drop_loader() {"));
-        assert!(s.contains("keel_nvram_order() {"));
+        assert!(s.contains("keel_nvram_ids() {"));
+        assert!(s.contains("keel_nvram_order_new() {"));
+        // drop matching is form-agnostic now (no File(...)-only gate)…
+        assert!(
+            !s.contains("case \"$rest\" in *\"File(\"*)"),
+            "the File(...)-only description gate is gone"
+        );
+        // …but drop is gated on the pre-replay id set: entries created by
+        // THIS replay must never match their own loader and get deleted.
+        assert!(
+            s.contains("case \" $ids_before \" in *\" $id \"*) ;; *) continue ;; esac"),
+            "drop gated on ids_before (own fresh entries are untouchable)"
+        );
+        // the id is normalized (Boot prefix + trailing `*` stripped) BEFORE
+        // the gate — real efibootmgr prints `BootNNNN*` with the asterisk
+        assert!(
+            s.contains("id=\"${id#Boot}\"\n            id=\"${id%\\*}\"\n            # Only entries"),
+            "bare-id normalization precedes the ids_before gate"
+        );
         // each captured loader: created FIRST, stale registration dropped only
         // after the create succeeded. The old drop-first shape bricked the
         // firmware when the create failed (no boot entry left at all — Kyo
@@ -385,10 +413,23 @@ mod tests {
         );
         // the GPT partition uuid AAAA-1111 maps to partition 1
         assert!(s.contains("-p 1 -l \"EFI/BOOT/BOOTX64.EFI\""));
-        // boot order re-derived from the live NVRAM — captured ids NOT replayed
+        // boot order re-derived from the live NVRAM via exact id diff —
+        // captured ids NOT replayed, no loader-path parsing for ordering
         assert!(
-            s.contains("keel_nvram_order \"EFI/fedora/shimx64.efi\" \"EFI/BOOT/BOOTX64.EFI\""),
-            "order call carries the fresh loader paths; got:\n{s}"
+            s.contains("ids_before=\"$(keel_nvram_ids"),
+            "id snapshot taken before the creates"
+        );
+        assert!(
+            s.contains("keel_nvram_order_new \"$ids_new\""),
+            "order helper fed by the new-id diff; got:\n{s}"
+        );
+        assert!(
+            s.contains("(no boot entries were created — boot order untouched)"),
+            "empty-diff case has its own message (the old '(no new boot entries found to order)' confusion)"
+        );
+        assert!(
+            !s.contains("keel_nvram_order \""),
+            "no loader-path order matching left"
         );
         assert!(!s.contains("efibootmgr -o 0001"), "captured BootOrder ids must not be replayed");
         // the order helper keeps pre-existing entries after the new ones
