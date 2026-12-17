@@ -575,13 +575,46 @@ fn cmd_run(profile_ref: Option<&str>, dry_run: bool, yes: bool, json_events: boo
     // The CLI bar width (fixed — the TUI flexes to the terminal; the CLI
     // keeps every line stable).
     const CLI_BAR_W: usize = 30;
+    // Fixed label column (field-test 85904c0:1): the RUN TOTAL bar must sit
+    // at the SAME horizontal position as the per-source bar at all times.
+    // Long source labels are middle-ellipsis-truncated to fit.
+    const CLI_LABEL_W: usize = 44;
 
-    // Per-source bar message: fixed label + ANSI bar + TUI-style stats
-    // (`%  raw / total  written  ETA`) when the estimate is finite, else the
-    // count-up fallback (no byte signal). Mirrors tui::render::render_bars.
+    // Middle-ellipsis truncate: keep the head AND the tail, shorten the
+    // middle (`/mnt/data → extra/mnt_data.squashfs (squashfs)` keeps both
+    // its ends). Display-width = char count (labels carry no wide glyphs).
+    fn ellipsize_mid(s: &str, w: usize) -> String {
+        if s.chars().count() <= w {
+            return s.to_string();
+        }
+        if w <= 1 {
+            return "…".repeat(w);
+        }
+        let n = s.chars().count();
+        let head = (w - 1) / 2;
+        let tail = w - 1 - head;
+        let mut out: String = s.chars().take(head).collect();
+        out.push('…');
+        out.extend(s.chars().skip(n - tail).take(tail));
+        out
+    }
+
+    // Per-source bar message: fixed-width (ellipsized) label + ANSI bar +
+    // TUI-style stats (`%  raw / total  written  ETA`) when the estimate is
+    // finite, else the count-up fallback (no byte signal). The label column
+    // is FIXED so the bar aligns with the RUN TOTAL bar (85904c0:1).
     fn source_msg(label: &str, raw: u64, written: u64, total: Option<u64>, start: Instant) -> String {
         let snap = progress::snapshot(raw, total, start);
-        let mut s = format!("▸ {label}  {}", progress::ansi_bar(snap.pct, CLI_BAR_W));
+        // No `▸ ` prefix here: it would push the source bar 2 columns right
+        // of the RUN TOTAL bar (85904c0:1 alignment). The bar column is
+        // fixed for BOTH lines: spinner + 1 + CLI_LABEL_W + 2.
+        let lbl = ellipsize_mid(label, CLI_LABEL_W);
+        let pad = CLI_LABEL_W.saturating_sub(lbl.chars().count());
+        let mut s = format!(
+            "{lbl}{}  {}",
+            " ".repeat(pad),
+            progress::ansi_bar(snap.pct, CLI_BAR_W)
+        );
         match snap.pct {
             Some(p) => {
                 let eta_s = snap
@@ -618,10 +651,16 @@ fn cmd_run(profile_ref: Option<&str>, dry_run: bool, yes: bool, json_events: boo
         elapsed: Duration,
     ) {
         let Some(tb) = tb else { return };
+        // Fixed label column (85904c0:1): "RUN TOTAL" padded to CLI_LABEL_W
+        // so the bar starts at the same horizontal position as every
+        // per-source bar.
+        let lbl = "RUN TOTAL";
+        let pad = CLI_LABEL_W.saturating_sub(lbl.chars().count());
         match progress::pct(done_raw, run_total) {
             Some(p) => {
                 let mut stats = format!(
-                    "{}  {p:>3.0}%  {} / {}  written {}",
+                    "{lbl}{}  {}  {p:>3.0}%  {} / {}  written {}",
+                    " ".repeat(pad),
                     progress::ansi_bar(Some(p), CLI_BAR_W),
                     engine::human(done_raw),
                     engine::human(run_total),
@@ -630,11 +669,12 @@ fn cmd_run(profile_ref: Option<&str>, dry_run: bool, yes: bool, json_events: boo
                 if let Some(e) = progress::eta(done_raw, run_total, elapsed) {
                     stats.push_str(&format!("  ETA {}", progress::fmt_duration(e)));
                 }
-                tb.set_message(format!("RUN TOTAL  {stats}"));
+                tb.set_message(stats);
             }
             None => {
                 tb.set_message(format!(
-                    "RUN TOTAL  {}  {} moved  (no finite estimate)",
+                    "{lbl}{}  {}  {} moved  (no finite estimate)",
+                    " ".repeat(pad),
                     progress::ansi_bar(None, CLI_BAR_W),
                     engine::human(done_raw)
                 ));
