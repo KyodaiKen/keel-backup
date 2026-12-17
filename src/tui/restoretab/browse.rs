@@ -302,7 +302,7 @@ pub(crate) fn render_browse(f: &mut Frame, st: &State, area: Rect) {
                 .borders(ratatui::widgets::Borders::ALL)
                 .title(format!(" browse {} ", b.source))
                 .border_style(Style::default().fg(Color::Yellow)),
-        ),
+        ).wrap(ratatui::widgets::Wrap { trim: false }),
         parea,
     );
 }

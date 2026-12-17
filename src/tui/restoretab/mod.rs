@@ -506,6 +506,7 @@ pub(crate) fn render_restore(f: &mut Frame, st: &State, area: ratatui::layout::R
     f.render_widget(
         Paragraph::new(lines)
             .block(Block::default().borders(ratatui::widgets::Borders::ALL).title(title))
+            .wrap(ratatui::widgets::Wrap { trim: false })
             .scroll((offset as u16, 0)),
         area,
     );
@@ -562,7 +563,8 @@ fn render_restore_guidance(f: &mut Frame, area: ratatui::layout::Rect) {
     ));
     f.render_widget(
         Paragraph::new(lines)
-            .block(Block::default().borders(ratatui::widgets::Borders::ALL).title(" restore ")),
+            .block(Block::default().borders(ratatui::widgets::Borders::ALL).title(" restore "))
+            .wrap(ratatui::widgets::Wrap { trim: false }),
         area,
     );
 }
@@ -629,7 +631,7 @@ pub(crate) fn render_restore_prompt(f: &mut Frame, st: &State, area: ratatui::la
                 .borders(ratatui::widgets::Borders::ALL)
                 .title(format!(" {} ", p.title))
                 .border_style(Style::default().fg(Color::Yellow)),
-        ),
+        ).wrap(ratatui::widgets::Wrap { trim: false }),
         parea,
     );
 }
@@ -903,7 +905,7 @@ pub(crate) fn render_restore_confirm(f: &mut Frame, st: &State, area: ratatui::l
                 .borders(ratatui::widgets::Borders::ALL)
                 .title(" confirm restore ")
                 .border_style(Style::default().fg(Color::Yellow)),
-        ),
+        ).wrap(ratatui::widgets::Wrap { trim: false }),
         parea,
     );
 }

@@ -282,6 +282,7 @@ pub(crate) fn render_caps(f: &mut Frame, st: &State, area: ratatui::layout::Rect
     f.render_widget(
         Paragraph::new(lines)
             .block(Block::default().borders(ratatui::widgets::Borders::ALL).title(title))
+            .wrap(ratatui::widgets::Wrap { trim: false })
             .scroll((offset as u16, 0)),
         cols[0],
     );
@@ -397,14 +398,34 @@ pub(crate) fn render_log(f: &mut Frame, st: &mut State, area: ratatui::layout::R
     // so it stays visible no matter which tab is active.
 
     let inner_h = (area.height as usize).saturating_sub(4);
-    let (offset, bottom) = log_view_offset(st.log_scroll, lines.len(), inner_h);
+    // Word wrap is ON (Kyo 2026-12-17): one content line can occupy several
+    // display rows, and the scroll offset counts wrapped rows — so the
+    // follow-bottom math has to count them too.
+    let inner_w = (area.width as usize).saturating_sub(2);
+    let rows: usize = lines.iter().map(|l| wrapped_rows(l, inner_w)).sum();
+    let (offset, bottom) = log_view_offset(st.log_scroll, rows, inner_h);
     st.log_bottom = bottom;
     f.render_widget(
         Paragraph::new(lines)
             .block(Block::default().borders(ratatui::widgets::Borders::ALL).title("backup — live run output"))
+            .wrap(ratatui::widgets::Wrap { trim: false })
             .scroll((offset as u16, 0)),
         area,
     );
+}
+
+/// Display rows one line occupies after `Paragraph` wrapping at `width`
+/// (border-adjusted content width). Empty lines count as one row.
+fn wrapped_rows(line: &ratatui::text::Line, width: usize) -> usize {
+    if width == 0 {
+        return 1;
+    }
+    let w: usize = line.spans.iter().map(|s| s.width()).sum();
+    if w == 0 {
+        1
+    } else {
+        (w + width - 1) / width
+    }
 }
 
 /// Log-view scroll math: `usize::MAX` in `scroll` = follow the bottom
@@ -458,5 +479,21 @@ mod tests {
         assert_eq!(msg_style(true, Some(true)).fg, Some(Color::Reset));
         // bold in every case.
         assert_eq!(msg_style(false, Some(false)).add_modifier, Modifier::BOLD);
+    }
+
+    /// Wrap math for the log tab's follow-bottom (Kyo 2026-12-17): a line
+    /// wider than the content area occupies multiple display rows, and the
+    /// scroll offset counts those rows.
+    #[test]
+    fn wrapped_rows_counts_display_rows() {
+        let l = |s: &str| -> ratatui::text::Line<'static> {
+            ratatui::text::Line::from(s.to_string())
+        };
+        assert_eq!(wrapped_rows(&l(""), 10), 1, "empty line = one row");
+        assert_eq!(wrapped_rows(&l("0123456789"), 10), 1, "exact fit = one row");
+        assert_eq!(wrapped_rows(&l("01234567890"), 10), 2);
+        assert_eq!(wrapped_rows(&l("0123456789012"), 10), 2);
+        assert_eq!(wrapped_rows(&l("012345678901234567890"), 10), 3);
+        assert_eq!(wrapped_rows(&l("abc"), 0), 1, "degenerate width = one row");
     }
 }
