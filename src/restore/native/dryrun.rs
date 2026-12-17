@@ -124,7 +124,7 @@ fn would_run(m: &NativeMethod, src: &NativeSource, target: &str) -> String {
             cmd
         }
         "tar" => format!("zstd -dc {art} | tar -x -C {target} --numeric-owner"),
-        "squashfs" => format!("unsquashfs -d {target} {art}"),
+        "squashfs" => format!("mount -t squashfs -o ro,loop {art} <mnt> && rsync -aHAX --numeric-ids <mnt>/ {target}/ && umount <mnt>"),
         "borg" => {
             let repo = m.repo.as_deref().unwrap_or("<repo>");
             let arch = m.archive.as_deref().unwrap_or("<archive>");

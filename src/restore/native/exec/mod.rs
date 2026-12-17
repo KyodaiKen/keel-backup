@@ -9,7 +9,8 @@
 //! Pipeline shapes mirror the RESTORE.sh generator (gen/content.rs) and the
 //! dry-run renderer, so the preview never lies about the run:
 //! `zstd -dc <art> | tar -x -C <target> --numeric-owner` (+ `--same-owner`
-//! when root), `unsquashfs -d <target> <art>`, `cp -a <dir>/. <target>/`.
+//! when root), squashfs = `mount -o ro,loop` + `rsync -aHAX --numeric-ids`
+//! (unsquashfs only as the non-root fallback), `cp -a <dir>/. <target>/`.
 //! The tar pipeline is the restore-direction twin of `engine::tar`'s capture
 //! pipeline (pump thread counting raw bytes).
 //!
@@ -563,9 +564,10 @@ entries:
         std::fs::remove_dir_all(&base).ok();
     }
 
-    /// Live: real squashfs image → `unsquashfs -d` restore. Gated on
-    /// mksquashfs+unsquashfs (both missing in the devenv container — this
-    /// one only runs on hosts with squashfs-tools).
+    /// Live: real squashfs image → restore. Gated on mksquashfs+unsquashfs
+    /// (both missing in the devenv container — this one only runs on hosts
+    /// with squashfs-tools). Non-root: run_squashfs takes the unsquashfs
+    /// -no-xattrs fallback path (mount needs root).
     #[test]
     fn live_squashfs_restore_extracts() {
         if which("mksquashfs").is_none() || which("unsquashfs").is_none() {

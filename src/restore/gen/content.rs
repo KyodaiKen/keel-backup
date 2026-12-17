@@ -82,6 +82,61 @@ mount -o subvolid=5 \"${{DISK}}p{rootnum}\" \"$MROOT\"
                 mount_extra = mount_extra,
             ));
         }
+    } else if ctx.os_engine == "squashfs" {
+        if let Some(sv) = &ctx.root_subvol {
+            // Named subvolume on a btrfs root, packaged-only day: recreate
+            // the subvolume on the fs top, mount it, rsync the image into it
+            // — fstab's `subvol=<name>` resolves on first boot (the same
+            // emergency-shell gap the btrfs path closes with
+            // keel_recv_rename). Top-level btrfs roots stay a plain mount.
+            let (topmnt, mnt) = if ctx.root_btrfs {
+                ("TOPMNT=/mnt/keel-top\nmkdir -p \"$TOPMNT\"\nmount -o subvolid=5 \"${DISK}p{rootnum}\" \"$TOPMNT\"\nbtrfs subvolume create \"$TOPMNT/{sv}\"\n"
+                    .replace("{sv}", sv)
+                    .replace("{rootnum}", &ctx.root_num.to_string()),
+                 "\"$TOPMNT/{sv}\"".replace("{sv}", sv))
+            } else {
+                (String::new(), "\"$MROOT\"".to_string())
+            };
+            let cleanup = if ctx.root_btrfs {
+                "umount \"$TOPMNT\" && rm -rf \"$TOPMNT\"\n".to_string()
+            } else {
+                String::new()
+            };
+            s.push_str(&format!(
+                "
+# --- MOUNT + RESTORE OS (squashfs, named subvolume '{sv}') ----------------------------
+MROOT=/mnt/keel-root
+say \"restoring the operating system onto ${{DISK}}p{rootnum} (btrfs subvolume '{sv}')\"
+mkdir -p \"$MROOT\"
+{topmnt}mkdir -p {mnt}
+keel_sq_mount_rsync \"{os_rel}\" {mnt}
+{cleanup}{mount_extra}
+",
+                sv = sv,
+                rootnum = ctx.root_num,
+                os_rel = ctx.os_rel,
+                mnt = mnt,
+                topmnt = topmnt,
+                cleanup = cleanup,
+                mount_extra = mount_extra,
+            ));
+        } else {
+            let mount_os = format!("keel_sq_mount_rsync \"{rel}\" \"$MROOT\"", rel = ctx.os_rel);
+            s.push_str(&format!(
+                "
+# --- MOUNT + RESTORE OS (squashfs) ----------------------------------------------------
+MROOT=/mnt/keel-root
+say \"restoring the operating system onto ${{DISK}}p{rootnum} (squashfs)\"
+mkdir -p \"$MROOT\"
+mount \"${{DISK}}p{rootnum}\" \"$MROOT\"
+{mount_os}
+{mount_extra}
+",
+                rootnum = ctx.root_num,
+                mount_os = mount_os,
+                mount_extra = mount_extra,
+            ));
+        }
     } else {
         if ctx.os_nested_count > 0 {
             // Defensive: nested streams are btrfs-only, so a tar/squashfs OS
@@ -92,9 +147,7 @@ mount -o subvolid=5 \"${{DISK}}p{rootnum}\" \"$MROOT\"
                 ctx.os_nested_count, ctx.os_engine
             ));
         }
-        let mount_os = if ctx.os_engine == "squashfs" {
-            format!("unsquashfs -d \"$MROOT\" \"{rel}\"", rel = ctx.os_rel)
-        } else if ctx.os_engine == "borg" {
+        let mount_os = if ctx.os_engine == "borg" {
             // dca19fa:1 — borg OS capture: the archive lives in the repo
             // (BORG_REPO/BORG_ARCHIVE are set in the confirm section, where
             // the passphrase is requested too). `borg extract` has NO -C
@@ -251,7 +304,7 @@ mod tests {
     }
 
     #[test]
-    fn squashfs_root_restores_with_unsquashfs() {
+    fn squashfs_root_restores_with_mount_rsync() {
         let m = TAR_ROOT_MANIFEST
             .replace("engine: tar", "engine: squashfs")
             .replace("os/rootfs.tar.zst", "os/rootfs.squashfs");
@@ -260,11 +313,44 @@ mod tests {
         let _ = std::fs::remove_dir_all(&day);
         assert!(s.contains("# --- MOUNT + RESTORE OS (squashfs)"));
         assert!(
-            s.contains("unsquashfs -d \"$MROOT\" \"os/rootfs.squashfs\""),
-            "squashfs root unpack; got:\n{s}"
+            s.contains("keel_sq_mount_rsync \"os/rootfs.squashfs\" \"$MROOT\""),
+            "squashfs root restores by mount + rsync; got:\n{s}"
         );
+        assert!(!s.contains("unsquashfs -d \"$MROOT\""), "no unsquashfs in the root path");
         assert!(!s.contains("zstd -dc"), "squashfs needs no zstd pipeline");
-        assert!(!s.contains("subvolid=5"), "squashfs root needs no subvolume mounts");
+        assert!(!s.contains("subvolid=5"), "top-level squashfs root needs no subvolume mounts");
+        // the helper itself is in the script (pushed unconditionally)
+        assert!(s.contains("keel_sq_mount_rsync() {"));
+        assert!(s.contains("mount -t \"$mtype\" -o ro,loop"));
+        assert!(s.contains("rsync -aHAX --numeric-ids --info=progress2"));
+    }
+
+    #[test]
+    fn squashfs_root_named_subvol_recreates_it_before_rsync() {
+        // Named subvolume on a btrfs root, packaged-only day: the subvolume
+        // is created on the fs top and the image rsynced INTO it, so fstab's
+        // `subvol=root` resolves on first boot (no emergency shell).
+        let m = TAR_ROOT_MANIFEST
+            .replace("engine: tar", "engine: squashfs")
+            .replace("os/rootfs.tar.zst", "os/rootfs.squashfs")
+            .replace("  fs:", "  subvol: root\n  fs:");
+        let day = synth_day("sqsh-subvol", &m);
+        let s = generate(&day).unwrap();
+        let _ = std::fs::remove_dir_all(&day);
+        assert!(s.contains("# --- MOUNT + RESTORE OS (squashfs, named subvolume 'root')"));
+        assert!(
+            s.contains("mount -o subvolid=5 \"${DISK}p3\" \"$TOPMNT\""),
+            "fs top mounted to create the subvolume; got:\n{s}"
+        );
+        assert!(s.contains("btrfs subvolume create \"$TOPMNT/root\""));
+        assert!(
+            s.contains("keel_sq_mount_rsync \"os/rootfs.squashfs\" \"$TOPMNT/root\""),
+            "image rsynced into the recreated subvolume; got:\n{s}"
+        );
+        // the helper's unsquashfs FALLBACK stays (mount may fail), but the
+        // root path itself must not call unsquashfs directly
+        assert!(!s.contains("unsquashfs -d \"$MROOT"), "no direct unsquashfs in the root path");
+        assert!(!s.contains("unsquashfs -d \"$TOPMNT"), "no direct unsquashfs in the subvol path");
     }
 
     #[test]

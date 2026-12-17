@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 use crate::restore::gen::GenCtx;
-use crate::restore::helpers::{BASE_TOOLS, PV_HELPER, engine_tools,
+use crate::restore::helpers::{BASE_TOOLS, MOUNT_RSYNC_HELPER, PV_HELPER, engine_tools,
     part_num_from_device, tools_for_fstype};
 
 /// Script head: shebang, banner, usage, `set -euo pipefail`, cd to the day dir.
@@ -68,6 +68,10 @@ say()  { echo; echo "── $*"; }
 step() { echo "  $*"; }
 "#);
     s.push_str(PV_HELPER);
+    // The squashfs restore shape (mount ro + rsync) is pushed unconditionally:
+    // `generate` stays a pure function of the day, so the script text can
+    // never depend on what the manifest happens to carry.
+    s.push_str(MOUNT_RSYNC_HELPER);
 
     // Root check FIRST — the bootstrap's package install needs root, and the
     // error for a forgotten sudo must be the root error, not "tools missing".
@@ -132,6 +136,7 @@ if [ -n "$MISSING" ]; then
             mkfs.xfs|xfs_admin) PKGS="$PKGS xfsprogs" ;;
             mkfs.vfat) PKGS="$PKGS dosfstools" ;;
             unsquashfs) PKGS="$PKGS squashfs-tools" ;;
+            rsync) PKGS="$PKGS rsync" ;;
             *) PKGS="$PKGS $t" ;;
         esac
     done

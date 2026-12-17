@@ -26,7 +26,7 @@ pub(crate) fn bash_aux(ctx: &GenCtx) -> String {
                 // fstab's `subvol=<name>` resolves without any manual step.
                 AuxPlan::IntoRootPackaged { name, source, artifact, engine, subvol } => {
                     let unpack = match engine.as_str() {
-                        "squashfs" => format!("unsquashfs -d \"$AUXMNT/{subvol}\" \"{artifact}\""),
+                        "squashfs" => format!("keel_sq_mount_rsync \"{artifact}\" \"$AUXMNT/{subvol}\""),
                         _ => format!("keel_pv \"{artifact}\" | zstd -dc | tar -x -C \"$AUXMNT/{subvol}\" --numeric-owner"),
                     };
                     aux.push_str(&format!(
@@ -50,7 +50,7 @@ pub(crate) fn bash_aux(ctx: &GenCtx) -> String {
                     // unpack the archive into it.
                     let (place, miss) = if let Some(eng) = packaged {
                         let unpack = |dir: String| match eng.as_str() {
-                            "squashfs" => format!("unsquashfs -d \"{dir}\" \"{artifact}\""),
+                            "squashfs" => format!("keel_sq_mount_rsync \"{artifact}\" \"{dir}\""),
                             _ => format!("keel_pv \"{artifact}\" | zstd -dc | tar -x -C \"{dir}\" --numeric-owner"),
                         };
                         // NOTE: the template has no $mountpt bash variable — the
@@ -139,7 +139,7 @@ fi
                     // Whole-tree archives unpack straight into the mount —
                     // no flatten/rename dance like the btrfs paths need.
                     let place = if engine == "squashfs" {
-                        format!("unsquashfs -d \"{mountpt}\" \"{artifact}\"")
+                        format!("keel_sq_mount_rsync \"{artifact}\" \"{mountpt}\"")
                     } else {
                         format!("keel_pv \"{artifact}\" | zstd -dc | tar -x -C \"{mountpt}\" --numeric-owner")
                     };
@@ -212,7 +212,7 @@ fi
                     // Whole-tree archive unpacks into the restored root's tree
                     // at the source's path. Template + .replace (see FreshGeneric).
                     let place = if engine == "squashfs" {
-                        format!("unsquashfs -d \"$MROOT/{target}\" \"{artifact}\"")
+                        format!("keel_sq_mount_rsync \"{artifact}\" \"$MROOT/{target}\"")
                     } else {
                         format!("keel_pv \"{artifact}\" | zstd -dc | tar -x -C \"$MROOT/{target}\" --numeric-owner")
                     };
@@ -260,7 +260,7 @@ mod tests {
         // only as squashfs must unpack into the RESOLVED mount point. The
         // template carries the mount point as a literal token — there is no
         // $mountpt bash variable, and a bare `$mountpt` expands to empty at
-        // runtime (unsquashfs would write to /data instead).
+        // runtime (the rsync would write to /data instead).
         let manifest = r#"host: test
 completed_utc: 2026-01-01T00:00:00Z
 complete: true
@@ -306,8 +306,8 @@ entries:
         let s = generate(&day).unwrap();
         let _ = std::fs::remove_dir_all(&day);
         assert!(
-            s.contains("unsquashfs -d \"/mnt/keel-data/data\" \"extra/data.squashfs\""),
-            "packaged FreshFs must unpack into the resolved mount point, got:\n{s}"
+            s.contains("keel_sq_mount_rsync \"extra/data.squashfs\" \"/mnt/keel-data/data\""),
+            "packaged FreshFs must restore into the resolved mount point, got:\n{s}"
         );
         assert!(!s.contains("$mountpt"), "no $mountpt bash variable exists in the template");
         assert!(!s.contains("${{"), "no template brace leaks");
@@ -329,9 +329,10 @@ entries:
             s.contains("keel_pv \"home/home.tar.zst\" | zstd -dc | tar -x -C \"$AUXMNT/home\" --numeric-owner"),
             "home tar unpacks into the new subvolume"
         );
-        // srv: squashfs-only same-fs subvolume → unsquashfs into it
+        // srv: squashfs-only same-fs subvolume → mount+rsync into it
         assert!(s.contains("btrfs subvolume create \"$AUXMNT/srv\""));
-        assert!(s.contains("unsquashfs -d \"$AUXMNT/srv\" \"extra/srv.squashfs\""));
+        assert!(s.contains("keel_sq_mount_rsync \"extra/srv.squashfs\" \"$AUXMNT/srv\""));
+        assert!(!s.contains("unsquashfs -d \"$AUXMNT"), "no unsquashfs in the aux path");
         // both need the fs-top mount to create subvolumes
         assert!(s.contains("mount -o subvolid=5 \"${DISK}p3\" \"$AUXMNT\""));
         // the OS root itself is still a tar unpack into a plain mount

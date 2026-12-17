@@ -32,6 +32,35 @@ keel_recv_rename() {
 }
 "#;
 
+/// Progress pipe for packaged (squashfs) restores, shared by every restore
+/// shape — the generated RESTORE.sh and the native runners alike. The image
+/// is mounted read-only via loop and rsynced into the destination; this
+/// replaces unsquashfs everywhere (Kyo 2026-12-17): one copy engine, real
+/// byte progress (`--info=progress2`), and no unsquashfs quirks (the
+/// `-no-xattrs` dance, exit-code games). squashfs carries no hardlinks and
+/// no SELinux labels — tar stays the full-fidelity fallback.
+pub(crate) const MOUNT_RSYNC_HELPER: &str = r#"
+# restore a squashfs image by mounting it read-only and rsyncing it out
+keel_sq_mount_rsync() {
+    # $1=image  $2=destination dir  $3=optional -t mount-type
+    local img="$1" dst="$2" mtype="${3:-squashfs}" mnt rc=0
+    mnt=$(mktemp -d /mnt/keel-sq.XXXXXX) || return 1
+    if ! mount -t "$mtype" -o ro,loop "$img" "$mnt"; then
+        rmdir "$mnt" 2>/dev/null
+        echo "  WARN: could not mount $img as $mtype — restoring it with unsquashfs instead" >&2
+        command -v unsquashfs >/dev/null 2>&1 || { echo "  FATAL: no mount helper and no unsquashfs fallback" >&2; return 1; }
+        unsquashfs -d "$dst" "$img" || rc=$?
+        rmdir "$mnt" 2>/dev/null
+        return $rc
+    fi
+    mkdir -p "$dst"
+    rsync -aHAX --numeric-ids --info=progress2 "$mnt/" "$dst/" || rc=$?
+    umount "$mnt" || { echo "  WARN: umount $mnt failed" >&2; rc=1; }
+    rmdir "$mnt" 2>/dev/null
+    return $rc
+}
+"#;
+
 /// Progress pipe for stream restores, in the exact pv format the old backup
 /// restore scripts used. `-f` matters: pv ≥1.12 prints NOTHING when stderr is
 /// not a tty — and RESTORE.sh output is routinely piped/tee'd into a log.
@@ -73,7 +102,9 @@ pub(crate) fn engine_tools(engine: &str) -> &'static [&'static str] {
     match engine {
         "btrfs-send" => &["btrfs", "zstd"],
         "tar" => &["tar", "zstd"],
-        "squashfs" => &["unsquashfs"],
+        // squashfs restores mount the image (ro, loop) + rsync it out —
+        // unsquashfs is only the fallback inside keel_sq_mount_rsync.
+        "squashfs" => &["rsync"],
         "borg" => &["borg"],
         _ => &[],
     }
@@ -114,7 +145,7 @@ mod tests {
         assert_eq!(tools_for_fstype("swap"), ["mkswap"]);
         assert!(tools_for_fstype("f2fs").is_empty());
         assert_eq!(engine_tools("btrfs-send"), ["btrfs", "zstd"]);
-        assert_eq!(engine_tools("squashfs"), ["unsquashfs"]);
+        assert_eq!(engine_tools("squashfs"), ["rsync"]);
         assert!(engine_tools("plain").is_empty());
         assert!(BASE_TOOLS.contains(&"findmnt"));
         assert!(BASE_TOOLS.contains(&"partprobe"));

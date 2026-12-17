@@ -37,6 +37,10 @@ pub(crate) struct GenCtx {
     /// top-level component); false for keel/2 (unknown shape → as-is).
     pub(crate) os_borg: Option<(String, String, bool)>,
     pub(crate) root_subvol: Option<String>,
+    /// The root partition's filesystem is btrfs (manifest fs identity or
+    /// the GPT partition role) — decides whether a packaged OS restore can
+    /// recreate the named subvolume before rsync.
+    pub(crate) root_btrfs: bool,
     /// how many nested OS subvolume streams the day carries (placement
     /// strings for both btrfs shapes are precomputed below)
     pub(crate) os_nested_count: usize,
@@ -210,7 +214,7 @@ fn collect(day_dir: &Path) -> Result<GenCtx> {
                     art.clone(),
                     format!("keel_pv \"{art}\" | zstd -dc | tar -x -C \"$MROOT\" --numeric-owner"),
                 )),
-                "squashfs" => Some((art.clone(), format!("unsquashfs -d \"$MROOT\" \"{art}\""))),
+                "squashfs" => Some((art.clone(), format!("keel_sq_mount_rsync \"{art}\" \"$MROOT\""))),
                 "btrfs-send" => Some((art.clone(), format!(
                     "if command -v btrfs >/dev/null 2&1; then\n\
                      BTRFS_CAP=\"$MROOT/.keel-creds-cap\"\n\
@@ -329,7 +333,7 @@ fn collect(day_dir: &Path) -> Result<GenCtx> {
                 let rel = m2.stream_rel.clone().unwrap();
                 let target = format!("$MROOT/{}", s.source.trim_start_matches('/'));
                 let cmd = match e {
-                    "squashfs" => format!("unsquashfs -d \"{target}\" \"{rel}\""),
+                    "squashfs" => format!("keel_sq_mount_rsync \"{rel}\" \"{target}\""),
                     _ => format!("keel_pv \"{rel}\" | zstd -dc | tar -x -C \"{target}\" --numeric-owner"),
                 };
                 boot_blocks.push_str(&format!(
@@ -363,6 +367,13 @@ fn collect(day_dir: &Path) -> Result<GenCtx> {
     let root_num = root.num;
     let efi_num = efi.map(|p| p.num);
     let boot_num = boot.map(|p| p.num);
+    // The root partition's fstype: the manifest fs identity of the `/` entry
+    // (member-device match) wins, else the GPT partition's fstype. A named
+    // subvolume on a btrfs root can only be recreated when this is btrfs.
+    let root_btrfs = os_entry
+        .and_then(|s| s.fs.as_ref())
+        .map(|f| f.fstype == "btrfs")
+        .unwrap_or(root.fstype == "btrfs");
     let ctx = GenCtx {
         day_dir: day_dir.to_path_buf(),
         m,
@@ -374,6 +385,7 @@ fn collect(day_dir: &Path) -> Result<GenCtx> {
         os_rel,
         os_borg,
         root_subvol,
+        root_btrfs,
         os_nested_count: os_nested.len(),
         nested_recv_top,
         nested_recv_mroot,

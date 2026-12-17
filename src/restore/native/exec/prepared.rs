@@ -53,7 +53,7 @@ impl Prepared {
         if !self.root {
             eprintln!(
                 "note: running as {} (not root) — tar extracts without --same-owner (files get your uid); \
-                 squashfs restores skip xattrs (SELinux labels); plain copies may warn about ownership; \
+                 squashfs restores fall back to unsquashfs (skip xattrs, SELinux labels); plain copies may warn about ownership; \
                  btrfs receive needs root and a btrfs mount at the target",
                 self.uid.map(|u| u.to_string()).unwrap_or_else(|| "?".into())
             );
@@ -107,7 +107,9 @@ impl Prepared {
                 "tar" => &["zstd", "tar"],
                 "btrfs-send" => &["btrfs", "zstd"],
                 "borg" => &["borg"],
-                "squashfs" => &["unsquashfs"],
+                // mount/umount/mktemp are util-linux/coreutils — base on every
+                // Fedora install; unsquashfs only matters in the fallback path.
+                "squashfs" => &["rsync"],
                 "plain" => &["cp"],
                 other => {
                     let msg = format!("no native command known for engine '{other}'");
