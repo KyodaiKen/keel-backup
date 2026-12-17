@@ -74,6 +74,7 @@ pub(crate) fn engine_tools(engine: &str) -> &'static [&'static str] {
         "btrfs-send" => &["btrfs", "zstd"],
         "tar" => &["tar", "zstd"],
         "squashfs" => &["unsquashfs"],
+        "borg" => &["borg"],
         _ => &[],
     }
 }

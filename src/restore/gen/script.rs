@@ -94,7 +94,9 @@ pub(crate) fn bash_bootstrap(ctx: &GenCtx) -> String {
     }
     for e in &ctx.m.entries {
         for m2 in &e.methods {
-            if m2.ok && m2.stream_rel.is_some() {
+            // borg carries no day-dir stream (repo::archive instead —
+            // dca19fa:1), so the stream_rel gate must not skip it.
+            if m2.ok && (m2.stream_rel.is_some() || m2.engine == "borg") {
                 tool_set.extend_from_slice(engine_tools(&m2.engine));
             }
         }
@@ -227,6 +229,37 @@ fi
         .replace("{disk}", &ctx.info.disk)
         .replace("{size}", &ctx.size_str),
     );
+    // dca19fa:1 — borg OS capture: the repo/archive + passphrase are
+    // requested HERE, before the first destructive step. A missing
+    // passphrase (or an unreachable repo) must abort with the disk still
+    // intact — never after the wipe.
+    if let Some((repo, archive, _strip)) = &ctx.os_borg {
+        s.push_str(&format!(
+            r#"
+# --- borg OS capture: repo + passphrase (before anything is destroyed) -----
+BORG_REPO="{repo}"
+BORG_ARCHIVE="{archive}"
+if [ ! -d "$BORG_REPO" ]; then
+    echo "  the borg repo $BORG_REPO is not visible (is the backup disk mounted?)"
+    echo "  if it lives on another mount point, edit BORG_REPO in this script and re-run"
+    die "borg repo not found — the OS capture cannot be restored (disk NOT touched)"
+fi
+if [ -z "${{BORG_PASSPHRASE:-}}" ]; then
+    printf 'borg passphrase (BORG_PASSPHRASE) for the OS restore: '
+    read -rs BORG_PASSPHRASE || BORG_PASSPHRASE=""
+    export BORG_PASSPHRASE
+    echo
+fi
+if [ -z "${{BORG_PASSPHRASE:-}}" ]; then
+    die "no borg passphrase supplied — the OS capture is a borg archive and cannot be restored without it (disk NOT touched)"
+fi
+say "borg passphrase supplied"
+
+"#,
+            repo = repo,
+            archive = archive,
+        ));
+    }
     s
 }
 
@@ -514,6 +547,12 @@ mod tests {
         // bash -n catches the syntax-error class the brace-leak test cannot
         // (unmatched quotes/parens/heredocs across every template). Skipped
         // when bash is absent from the test environment.
+        // dca19fa:1 — the borg-OS day (repo::archive extract + the
+        // pre-wipe passphrase prompt) joins the syntax sweep.
+        let borg_manifest = TAR_ROOT_MANIFEST.replace(
+            "  - engine: tar\n    ok: true\n    stream_rel: os/rootfs.tar.zst\n",
+            "  - engine: borg\n    ok: true\n    archive: syn-rootfs-2026-01-01\n    repo: /mnt/backup/borg\n",
+        );
         let days = vec![
             synth_day("syn-os", OS_GPT_MANIFEST),
             synth_day("syn-nested", NESTED_MANIFEST),
@@ -522,6 +561,7 @@ mod tests {
             synth_day("syn-packhome", PACKAGED_HOME_MANIFEST),
             synth_day("syn-sepfs", SEPARATE_FS_MANIFEST),
             synth_day_nvram("syn-nvram"),
+            synth_day("syn-borgos", &borg_manifest),
         ];
         let tmp = std::env::temp_dir().join(format!("keel-bashn-{}", std::process::id()));
         std::fs::create_dir_all(&tmp).unwrap();

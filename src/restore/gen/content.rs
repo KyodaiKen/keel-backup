@@ -1,5 +1,5 @@
 //! RESTORE.sh sections: OS-root mount + content restore (btrfs receive
-//! / tar / squashfs), boot content, credentials snapshot.
+//! / tar / squashfs / borg), boot content, credentials snapshot.
 
 use crate::restore::aux::AuxPlan;
 use crate::restore::gen::GenCtx;
@@ -94,6 +94,27 @@ mount -o subvolid=5 \"${{DISK}}p{rootnum}\" \"$MROOT\"
         }
         let mount_os = if ctx.os_engine == "squashfs" {
             format!("unsquashfs -d \"$MROOT\" \"{rel}\"", rel = ctx.os_rel)
+        } else if ctx.os_engine == "borg" {
+            // dca19fa:1 — borg OS capture: the archive lives in the repo
+            // (BORG_REPO/BORG_ARCHIVE are set in the confirm section, where
+            // the passphrase is requested too). `borg extract` has NO -C
+            // (verified against borg 1.4.5): it extracts into the cwd.
+            // keel/3 trees were captured from a read-only snapshot → exactly
+            // one top-level component in the archive → strip it so the
+            // contents land directly in $MROOT. keel/2 (no kind:) has an
+            // unknown archive shape → extract as-is and say so.
+            let (_repo, _archive, strip) = ctx.os_borg.as_ref().expect("borg engine carries repo+archive");
+            let strip_flag = if *strip { " --strip-components 1" } else { "" };
+            let k2_note = if *strip { "" } else {
+                "  # keel/2 manifest — archive shape unknown, extracting as-is\n"
+            };
+            format!(
+                "if [ ! -d \"$BORG_REPO\" ]; then\n
+echo \"  the borg repo $BORG_REPO is not visible — is the backup disk mounted where the source system had it? (edit BORG_REPO in this script if not)\"\nfalse\nfi\n{note}cd \"$MROOT\"\nborg extract \"$BORG_REPO::$BORG_ARCHIVE\"{strip}\ncd /
+",
+                note = k2_note,
+                strip = strip_flag,
+            )
         } else {
             format!("keel_pv \"{rel}\" | zstd -dc | tar -x -C \"$MROOT\" --numeric-owner", rel = ctx.os_rel)
         };

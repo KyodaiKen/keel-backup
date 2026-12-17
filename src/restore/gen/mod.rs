@@ -30,6 +30,12 @@ pub(crate) struct GenCtx {
     pub(crate) creds_restore: Option<(String, String)>,
     pub(crate) os_engine: String,
     pub(crate) os_rel: String,
+    /// borg OS capture (dca19fa:1): `(repo, archive, strip_components)`.
+    /// The archive lives in the borg repo, NOT in the day dir — `os_rel`
+    /// is empty for this engine. `strip_components` = true for keel/3
+    /// trees (captured from a snapshot → the archive carries exactly one
+    /// top-level component); false for keel/2 (unknown shape → as-is).
+    pub(crate) os_borg: Option<(String, String, bool)>,
     pub(crate) root_subvol: Option<String>,
     /// how many nested OS subvolume streams the day carries (placement
     /// strings for both btrfs shapes are precomputed below)
@@ -232,6 +238,10 @@ fn collect(day_dir: &Path) -> Result<GenCtx> {
     };
 
     // --- OS content (the thing this restore actually saves a life with) -----
+    // dca19fa:1 — borg is a restorable OS capture too: its archive lives
+    // in the repo (`repo::archive`), there is no day-dir stream. borg sits
+    // LAST in the priority: it needs the repo reachable + a passphrase at
+    // restore time, while btrfs-send/squashfs/tar are self-contained.
     let os = m.entries.iter().find(|s| s.source == "/").and_then(|s| {
         for e in ["btrfs-send", "squashfs", "tar"] {
             if let Some(m2) = s
@@ -239,12 +249,20 @@ fn collect(day_dir: &Path) -> Result<GenCtx> {
                 .iter()
                 .find(|m2| m2.ok && m2.engine == e && m2.stream_rel.is_some())
             {
-                return Some((e.to_string(), m2.stream_rel.clone().unwrap()));
+                return Some((e.to_string(), m2.stream_rel.clone().unwrap(), None));
             }
         }
-        None
+        s.methods
+            .iter()
+            .find(|m2| m2.ok && m2.engine == "borg" && m2.repo.is_some() && m2.archive.is_some())
+            .map(|m2| {
+                ("borg".to_string(), String::new(),
+                 Some((m2.repo.clone().unwrap(), m2.archive.clone().unwrap(), !s.kind.is_empty())))
+            })
     });
-    let (os_engine, os_rel) = os.context("no restorable OS capture (source `/` with btrfs-send, squashfs or tar) in this day")?;
+    let (os_engine, os_rel, os_borg) = os.context(
+        "no restorable OS capture (source `/` with btrfs-send, squashfs, tar or borg) in this day",
+    )?;
 
     // Step 7: the subvolume name fstab's `subvol=` expects for the OS root
     // (None = top-level). The restore renames the received stream to this so
@@ -354,6 +372,7 @@ fn collect(day_dir: &Path) -> Result<GenCtx> {
         creds_restore,
         os_engine,
         os_rel,
+        os_borg,
         root_subvol,
         os_nested_count: os_nested.len(),
         nested_recv_top,
@@ -760,5 +779,59 @@ mod tests {
         assert!(s.contains("btrfs receive"), "btrfs-send wins the priority");
         assert!(!s.contains("os/rootfs.tar.zst"), "the tar fallback must not also be placed");
         assert!(!s.contains("tar -x -C \"$MROOT\""), "no tar unpack when btrfs-send exists");
+    }
+
+    #[test]
+    fn borg_only_os_day_generates_borg_extract() {
+        // dca19fa:1 — a day whose ONLY `/` capture is borg must still
+        // generate a RESTORE.sh: `borg extract repo::archive` (keel/3 kind:
+        // tree → --strip-components 1), and the passphrase is requested in
+        // the confirm section — BEFORE the first destructive step, so a
+        // missing passphrase aborts with the disk still intact.
+        let m = TAR_ROOT_MANIFEST.replace(
+            "  - engine: tar\n    ok: true\n    stream_rel: os/rootfs.tar.zst\n",
+            "  - engine: borg\n    ok: true\n    archive: test-rootfs-2026-01-01\n    repo: /mnt/backup/borg\n",
+        );
+        let day = synth_day("borg-os", &m);
+        let s = generate(&day).unwrap();
+        let _ = std::fs::remove_dir_all(&day);
+        if std::env::var("KEEL_DUMP_BORG_SCRIPT").is_ok() {
+            std::fs::write("/tmp/borg-restore.sh", &s).unwrap();
+        }
+        assert!(
+            s.contains("borg extract \"$BORG_REPO::$BORG_ARCHIVE\" --strip-components 1"),
+            "kind: tree → borg extract with strip-components 1:\n{s}"
+        );
+        assert!(s.contains("BORG_REPO=\"/mnt/backup/borg\""), "repo from the manifest");
+        assert!(s.contains("BORG_ARCHIVE=\"test-rootfs-2026-01-01\""), "archive from the manifest");
+        assert!(s.contains("read -rs BORG_PASSPHRASE"), "hidden passphrase prompt");
+        // The prompt must precede the wipe (confirm < wipe in generate()).
+        let prompt = s.find("read -rs BORG_PASSPHRASE").expect("prompt present");
+        let wipe = s.find("wipefs -a").expect("wipe present");
+        assert!(prompt < wipe, "the passphrase prompt must come BEFORE the wipe");
+        // borg joins the dependency bootstrap's NEEDED tool set.
+        let needed_line = s
+            .lines()
+            .find(|l| l.starts_with("NEEDED="))
+            .unwrap_or_default();
+        assert!(needed_line.contains("borg"), "borg in the bootstrap tool set, got: {needed_line}");
+    }
+
+    #[test]
+    fn borg_os_day_keel2_extracts_as_is() {
+        // keel/2 manifest (no kind:) — the archive shape is unknown, so the
+        // script must NOT strip components (and says so).
+        let m = TAR_ROOT_MANIFEST
+            .replace("  kind: tree\n", "")
+            .replace(
+                "  - engine: tar\n    ok: true\n    stream_rel: os/rootfs.tar.zst\n",
+                "  - engine: borg\n    ok: true\n    archive: legacy-root\n    repo: /mnt/backup/borg2\n",
+            );
+        let day = synth_day("borg-os-k2", &m);
+        let s = generate(&day).unwrap();
+        let _ = std::fs::remove_dir_all(&day);
+        assert!(s.contains("borg extract \"$BORG_REPO::$BORG_ARCHIVE\"\n"), "keel/2 → extract as-is, no strip");
+        assert!(!s.contains("--strip-components"), "no strip for unknown archive shape");
+        assert!(s.contains("keel/2") || s.contains("archive shape unknown"), "the script says the shape is unknown");
     }
 }
