@@ -6,7 +6,6 @@ use std::process::{Command, Stdio};
 
 use anyhow::{bail, Context, Result};
 
-use super::proc::stderr_text;
 use super::stream::SentStream;
 
 /// Expand exclude patterns for mksquashfs (squashfs-tools 4.7.4 semantics,
@@ -214,6 +213,13 @@ pub fn squashfs(cfg: &SquashfsConfig) -> Result<SentStream> {
         None => Command::new("mksquashfs"),
     };
     cmd.arg("mksquashfs").args(&args);
+    run_mksquashfs(cfg, cmd, raw_estimate)
+}
+
+/// Spawn and drive a prepared `mksquashfs` command (argv + stdbuf wrapper
+/// already built by [`squashfs`]). Split out so tests can inject a stand-in
+/// binary — the stderr-flood deadlock regression needs exactly that.
+fn run_mksquashfs(cfg: &SquashfsConfig, mut cmd: Command, raw_estimate: u64) -> Result<SentStream> {
     let mut mksq = cmd
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -259,6 +265,28 @@ pub fn squashfs(cfg: &SquashfsConfig) -> Result<SentStream> {
         }
     });
 
+    // Stderr drain thread: mksquashfs prints one warning line per file it
+    // cannot read — on a tree with pseudo-filesystems that is THOUSANDS of
+    // lines, far past the 64 KiB pipe buffer. Reading stderr only AFTER
+    // wait() deadlocks the child on the full pipe: zero CPU, zero I/O,
+    // hung forever (field bug 2026-12-17 — mksquashfs on live `/`). Drain
+    // concurrently, exactly like stdout.
+    let stderr_h = mksq.stderr.take().expect("stderr piped");
+    let err_reader = std::thread::spawn(move || {
+        use std::io::Read;
+        let mut h = stderr_h;
+        let mut acc: Vec<u8> = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            match h.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => acc.extend_from_slice(&buf[..n]),
+                Err(_) => break,
+            }
+        }
+        acc
+    });
+
     // Poll until the image is written. `-percentage` ticks land at the
     // progress thread's 250 ms cadence (probed 2026-12-17: 49 ticks over a
     // 12 s run on 32 cores) — so the callback fires on EVERY tick as a
@@ -287,9 +315,9 @@ pub fn squashfs(cfg: &SquashfsConfig) -> Result<SentStream> {
     (cfg.on_progress)(last_raw.min(raw_estimate), written);
     let _ = reader.join();
 
-    let e_h = mksq.stderr.take();
     let status = mksq.wait().context("waiting for mksquashfs")?;
-    let err = e_h.map(|mut h| stderr_text(&mut h)).unwrap_or_default();
+    let err_bytes = err_reader.join().unwrap_or_default();
+    let err = String::from_utf8_lossy(&err_bytes).into_owned();
     if !status.success() {
         let _ = std::fs::remove_file(cfg.out);
         bail!(
@@ -393,6 +421,67 @@ mod tests {
             !list.contains("a/blobs"),
             "`**/a/blobs` must exclude at every depth (incl. root level):\n{list}"
         );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Field bug 2026-12-17 (mksquashfs hang, zero CPU/I/O): the engine
+    /// read stderr only AFTER wait() — a child writing more than the 64 KiB
+    /// pipe buffer deadlocks. A stand-in binary floods 256 KiB to stderr
+    /// before exiting; with the concurrent drain the engine completes.
+    /// Watchdog: on a regression the test FAILS after 30 s instead of
+    /// hanging the suite.
+    #[test]
+    fn squashfs_stderr_flood_does_not_deadlock() {
+        use std::os::unix::fs::PermissionsExt;
+        let base =
+            std::env::temp_dir().join(format!("keel-live-stderrflood-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let src = base.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("f"), b"x").unwrap();
+        let out = base.join("out.squashfs");
+
+        // Stand-in for mksquashfs: $1=src $2=out; flood stderr synchronously
+        // (blocks once the 64 KiB pipe is full and nobody drains it), then
+        // write a non-empty "image" and exit 0.
+        let script = base.join("fake-mksquashfs");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nhead -c 262144 /dev/zero >&2\necho done > \"$2\"\nexit 0\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let out_c = out.clone();
+        std::thread::spawn(move || {
+            // argv mirrors the real engine: <src> <out> (flags irrelevant
+            // to the stand-in).
+            let mut c = Command::new(&script);
+            c.arg(&src).arg(&out_c);
+            let r = run_mksquashfs(
+                &SquashfsConfig {
+                    src: &src,
+                    excludes: &[],
+                    out: &out_c,
+                    zstd_level: 3,
+                    on_progress: &|_, _| {},
+                },
+                c,
+                1000,
+            );
+            let _ = tx.send(r);
+        });
+        match rx.recv_timeout(std::time::Duration::from_secs(30)) {
+            Ok(r) => {
+                r.expect("engine must succeed with the flooded-stderr stand-in");
+                assert!(out.exists(), "image file must exist");
+            }
+            Err(_) => {
+                crate::engine::cleanup::kill_tracked_children();
+                panic!("deadlock: engine did not finish in 30 s — stderr is not drained concurrently");
+            }
+        }
         let _ = std::fs::remove_dir_all(&base);
     }
 

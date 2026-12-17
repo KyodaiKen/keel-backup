@@ -34,6 +34,24 @@ pub fn find_nested_subvolumes(roots: &[&str]) -> Vec<String> {
         .collect()
 }
 
+/// Is `path` a btrfs subvolume ROOT? Subvolume roots carry inode 256 on
+/// btrfs (the same trick [`find_nested_subvolumes`] uses). Plain directories
+/// inside a subvolume are NOT roots and cannot be snapshotted — capture
+/// distinguishes the two: a snapshot failure on a real subvolume is a hard
+/// error (refuse to degrade to the live tree), a non-root directory simply
+/// has no snapshot to take.
+pub fn is_btrfs_subvolume_root(path: &Path) -> bool {
+    if super::sys::fs_type(path).as_deref() != Some("btrfs") {
+        return false;
+    }
+    std::fs::metadata(path)
+        .map(|m| {
+            use std::os::unix::fs::MetadataExt;
+            m.ino() == 256
+        })
+        .unwrap_or(false)
+}
+
 /// Resolve the stable, filesystem-agnostic identity of the filesystem holding
 /// `path` (or the mount containing it).
 ///

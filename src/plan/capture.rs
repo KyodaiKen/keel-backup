@@ -81,6 +81,33 @@ pub(crate) fn capture_source(
     match &it.spec {
         SourceSpec::Tree { .. } => {
             let snap_res = it.tree.as_ref().map(|t| engine::snapshot(t));
+            // A btrfs subvolume root MUST capture through its CoW snapshot.
+            // If the snapshot failed, fail the whole source instead of
+            // silently degrading every method to the LIVE tree (field bug
+            // 2026-12-17: mksquashfs then imaged live `/` incl. /proc, /sys
+            // and /dev — thousands of "cannot open" warnings filled the
+            // 64 KiB stderr pipe and deadlocked the child; tar/borg only
+            // looked fine because --one-file-system masked the fallback).
+            // Non-subvolume directories on btrfs and non-btrfs trees have
+            // no snapshot at all — the engines read the live tree there,
+            // as designed.
+            let snap_failed = matches!(&snap_res, Some(Err(_)));
+            if let (true, Some(t)) = (snap_failed, it.tree.as_deref()) {
+                if crate::detect::is_btrfs_subvolume_root(t) {
+                    let e = snap_res
+                        .as_ref()
+                        .and_then(|r| r.as_ref().err())
+                        .map(|e| e.to_string())
+                        .unwrap_or_else(|| "unknown error".to_string());
+                    return Err((
+                        "tree",
+                        format!(
+                            "btrfs snapshot of {} failed — refusing to capture the live tree: {e}",
+                            t.display()
+                        ),
+                    ));
+                }
+            }
             let snap_opt = match &snap_res {
                 Some(Ok(s)) => Some(s.clone()),
                 _ => None,
