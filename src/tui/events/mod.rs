@@ -97,6 +97,23 @@ pub(crate) fn apply_event(st: &mut State, e: &RunEvent) {
     }
 }
 
+/// Field-test bug 250454e:2 — a new run must start from a CLEAN backup
+/// tab. The old code only reset the run-total accounting, so the previous
+/// run's log lines stayed stacked above the new run's, and leftover
+/// bars/totals/starts from an aborted run haunted the new one (a killed
+/// btrfs stream's bar survived into the next run). Also re-arms
+/// follow-bottom scrolling: the log tracks the newest line unless the
+/// user scrolls up mid-run (the scroll keys re-arm/un-arm it).
+pub(crate) fn reset_run_view(st: &mut State) {
+    st.events.clear();
+    st.bars.clear();
+    st.totals.clear();
+    st.starts.clear();
+    st.live.clear();
+    st.run_done = None;
+    st.log_scroll = usize::MAX; // follow the bottom
+}
+
 pub(crate) fn spawn_run(shared: Arc<Mutex<State>>) -> Result<()> {
     let (_pp, prof) = {
         let st = shared.lock().expect("state lock");
@@ -129,10 +146,12 @@ pub(crate) fn spawn_run(shared: Arc<Mutex<State>>) -> Result<()> {
         st.confirm_start = false;
         st.msg = "run started — streaming…".into();
         // Fresh run-total accounting (keel #9): a re-run must not inherit
-        // the previous run's totals/done bytes.
+        // the previous run's totals/done bytes. Plus the full view reset
+        // (250454e:2): log cleared, follow-bottom re-armed.
         st.run_total = 0;
         st.run_done_raw = 0;
         st.run_start = Some(Instant::now());
+        reset_run_view(&mut st);
     }
     Ok(())
 }
@@ -252,6 +271,11 @@ pub(crate) fn spawn_elevated_run(shared: Arc<Mutex<State>>) -> Result<()> {
         st.run_pid = Some(child.id());
         st.confirm_start = false;
         st.msg = "elevated run started — streaming…".into();
+        // Same clean-slate reset as the in-process path (250454e:2).
+        st.run_total = 0;
+        st.run_done_raw = 0;
+        st.run_start = Some(Instant::now());
+        reset_run_view(&mut st);
     }
 
     // stderr collector: the child's diagnostics (sudo/keel errors) surface
@@ -426,6 +450,28 @@ mod tests {
         assert!(parse_run_event("not json").is_err());
         assert!(parse_run_event("").is_err());
         assert!(parse_run_event("{\"Nope\":1}").is_err()); // unknown variant
+    }
+
+    /// 250454e:2 — a new run starts from a clean backup tab: log cleared,
+    /// bars/totals/starts/live emptied, follow-bottom re-armed.
+    #[test]
+    fn reset_run_view_clears_everything_and_arms_follow() {
+        let mut st = State::new(None);
+        st.events.push(Line::from("old run line"));
+        st.bars.insert(0, (100, 50));
+        st.totals.insert(0, 200);
+        st.starts.insert(0, Instant::now());
+        st.live.insert(0);
+        st.run_done = Some(true);
+        st.log_scroll = 7; // user had scrolled up
+
+        reset_run_view(&mut st);
+
+        assert!(st.events.is_empty(), "the old run's log must not survive");
+        assert!(st.bars.is_empty() && st.totals.is_empty() && st.starts.is_empty());
+        assert!(st.live.is_empty());
+        assert_eq!(st.run_done, None, "a new run is not done yet");
+        assert_eq!(st.log_scroll, usize::MAX, "follow-bottom must be re-armed");
     }
 
     #[test]

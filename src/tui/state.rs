@@ -363,7 +363,10 @@ impl State {
             run_done: None,
             confirm_start: false,
             quit_confirm: false,
-            log_scroll: 0,
+            // Follow-bottom by default (250454e:2): the backup log tracks
+            // the newest line; 0 (top) meant a fresh run opened at the top
+            // and new content scrolled in invisibly.
+            log_scroll: usize::MAX,
             log_bottom: 0,
             msg: String::new(),
             picker: None,
