@@ -23,6 +23,7 @@ mod manifest;
 mod plan;
 mod profile;
 mod restore;
+mod runlog;
 mod subvol;
 mod suggest;
 mod swap;
@@ -429,6 +430,17 @@ fn cmd_plan(profile_ref: Option<&str>) -> Result<()> {
 fn cmd_run(profile_ref: Option<&str>, dry_run: bool, yes: bool, json_events: bool) -> Result<()> {
     let (pp, prof) = profile::load(profile_ref)?;
 
+    // Persistent run log (Kyo, 2026-12-17): /var/log/keel on THIS machine +
+    // <day>/keel-run.log on the destination. The screen sinks get wrapped
+    // below; the global note() seam carries engine detail (borg argv) and
+    // failure lines. Best effort — never fails a run.
+    let runlog = Arc::new(Mutex::new(runlog::RunLog::open(
+        Some(pp.as_path()),
+        dry_run,
+        json_events,
+    )));
+    runlog::init_global(runlog.clone());
+
     // #02: nothing referenced + no default profile → keel auto-picked the
     // most recently modified named profile. Make that visible (stderr only —
     // the JSON stdout channel stays clean for the TUI's event parser).
@@ -492,7 +504,15 @@ fn cmd_run(profile_ref: Option<&str>, dry_run: bool, yes: bool, json_events: boo
         Some(lock)
     };
 
-    let p = plan::build_plan(&pp, &prof)?;
+    let p = match plan::build_plan(&pp, &prof) {
+        Ok(p) => p,
+        Err(e) => {
+            if let Ok(mut l) = runlog.lock() {
+                l.note(&format!("plan build FAILED: {e:#}"));
+            }
+            return Err(e);
+        }
+    };
 
     if json_events {
         // #11 machine mode: exactly one JSON RunEvent per line on stdout —
@@ -507,7 +527,13 @@ fn cmd_run(profile_ref: Option<&str>, dry_run: bool, yes: bool, json_events: boo
                 let _ = out.flush();
             }
         }));
+        let sink = runlog::wrap(sink, runlog.clone());
         let r = plan::run(&p, &prof, &sink, dry_run);
+        if let Err(e) = &r {
+            if let Ok(mut l) = runlog.lock() {
+                l.note(&format!("RUN FAILED: {e:#}"));
+            }
+        }
         // #13: the run is over — a SIGINT from here on must NOT fire the
         // cleanup-and-exit-130 handler over a finished run.
         engine::cleanup::mark_finished();
@@ -537,7 +563,13 @@ fn cmd_run(profile_ref: Option<&str>, dry_run: bool, yes: bool, json_events: boo
             let mut line = String::new();
             std::io::stdin().read_line(&mut line)?;
             if !line.trim().eq_ignore_ascii_case("y") && !line.trim().eq_ignore_ascii_case("yes") {
+                if let Ok(mut l) = runlog.lock() {
+                    l.note("aborted by user at the confirm prompt");
+                }
                 bail!("aborted by user");
+            }
+            if let Ok(mut l) = runlog.lock() {
+                l.note("user confirmed at the prompt");
             }
         }
     }
@@ -810,7 +842,13 @@ fn cmd_run(profile_ref: Option<&str>, dry_run: bool, yes: bool, json_events: boo
         }
     }));
 
+    let sink = runlog::wrap(sink, runlog.clone());
     let res = plan::run(&p, &prof, &sink, dry_run);
+    if let Err(e) = &res {
+        if let Ok(mut l) = runlog.lock() {
+            l.note(&format!("RUN FAILED: {e:#}"));
+        }
+    }
     engine::cleanup::mark_finished();
     mp.clear().ok();
     res

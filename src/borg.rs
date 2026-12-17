@@ -224,6 +224,9 @@ fn borg_env(passphrase: &str) -> Vec<(&str, &str)> {
 }
 
 fn run_borg(args: &[String], passphrase: &str, stderr_label: &str) -> Result<()> {
+    // Run-log detail (no-op outside a `keel run`): the full borg argv — the
+    // passphrase travels via env (borg_env), never in argv, so this is safe.
+    crate::runlog::note(&format!("spawn: borg {}", args.join(" ")));
     let mut cmd = Command::new("borg");
     cmd.args(args);
     for (k, v) in borg_env(passphrase) {
