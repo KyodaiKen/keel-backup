@@ -428,7 +428,6 @@ fn cmd_plan(profile_ref: Option<&str>) -> Result<()> {
 
 fn cmd_run(profile_ref: Option<&str>, dry_run: bool, yes: bool, json_events: bool) -> Result<()> {
     let (pp, prof) = profile::load(profile_ref)?;
-    let p = plan::build_plan(&pp, &prof)?;
 
     // #02: nothing referenced + no default profile → keel auto-picked the
     // most recently modified named profile. Make that visible (stderr only —
@@ -454,18 +453,21 @@ fn cmd_run(profile_ref: Option<&str>, dry_run: bool, yes: bool, json_events: boo
     // touch a RUNNING keel's snapshots), SIGINT handler (SnapGuard's Drop never
     // runs on a signal-style death), and the startup sweep of stale `.keel-*`
     // snapshots. All skipped on --dry-run (it creates no snapshots).
+    //
+    // This runs BEFORE build_plan on purpose (Kyo field round 2026-12-17, #6):
+    // a plan-build failure (e.g. a borg misconfig) used to return before the
+    // sweep ever ran, so leftovers from an interrupted run survived every
+    // later attempt. Parents are derived straight from the profile sources —
+    // snapshots are siblings of their source tree (send::snapshot_dest).
     let _run_lock = if dry_run {
         None
     } else {
         let lock = engine::cleanup::RunLock::acquire()?;
         engine::cleanup::install_interrupt_handler()?;
-        // Sweep the parent dirs of every tree source — snapshots are siblings
-        // of their source (send::snapshot_dest), so that is exactly where
-        // leftovers land. `/` has no parent → itself.
         let mut parents: Vec<std::path::PathBuf> = Vec::new();
-        for it in &p.items {
-            if let Some(t) = &it.tree {
-                let parent = t
+        for spec in &prof.sources {
+            if let profile::SourceSpec::Tree { path, .. } = spec {
+                let parent = path
                     .parent()
                     .filter(|x| !x.as_os_str().is_empty())
                     .unwrap_or(std::path::Path::new("/"));
@@ -478,6 +480,8 @@ fn cmd_run(profile_ref: Option<&str>, dry_run: bool, yes: bool, json_events: boo
         }
         Some(lock)
     };
+
+    let p = plan::build_plan(&pp, &prof)?;
 
     if json_events {
         // #11 machine mode: exactly one JSON RunEvent per line on stdout —
