@@ -36,13 +36,23 @@ pub fn generate(dest: Option<&str>) -> Result<Suggestion> {
     let swap_paths = crate::swap::all_known();
     let (subs, subs_swap) = crate::swap::split_swap(&subs_all, &swap_paths);
 
+    // Seeded method per source (Kyo's seed priority, mirroring the
+    // restore-side ENGINE_ORDER minus borg/plain): btrfs subvolume →
+    // btrfs-send; other trees → squashfs when mksquashfs is on PATH,
+    // tar otherwise. borg is never seeded (offsite by design — repo +
+    // passphrase, slowest). squashfs earned its spot over tar once the
+    // restore side became mount-ro + rsync (no unsquashfs dependency,
+    // submount-gated capture) — field round 4, 2026-12.
+    let sqfs_ok = detect::which("mksquashfs").is_some();
+    let tree_method = seeded_tree_method(sqfs_ok);
+
     let mut srcs = String::new();
     if matches!(root_fs.as_deref(), Some("btrfs")) {
-        srcs.push_str("  - path: /\n    category: os\n    name: rootfs\n");
+        srcs.push_str("  - path: /\n    category: os\n    name: rootfs\n    methods: [btrfs]\n");
         for s in &subs {
             let name = s.trim_start_matches('/').replace('/', "_");
             let cat = if s == "/home" { "home" } else { "extra" };
-            srcs.push_str(&format!("  - path: {s}\n    category: {cat}\n    name: {name}\n"));
+            srcs.push_str(&format!("  - path: {s}\n    category: {cat}\n    name: {name}\n    methods: [btrfs]\n"));
             if s == "/home" {
                 // P10a (Kyo, 2026-12-15): caches excluded out of the box,
                 // based on FELINE's start-backup HOME_EXCLUDES/BORG_HOME_EXCLUDES.
@@ -50,7 +60,10 @@ pub fn generate(dest: Option<&str>) -> Result<Suggestion> {
             }
         }
     } else {
-        srcs.push_str("  # No btrfs subvolumes detected — non-btrfs trees are backed up with\n  # methods: [tar] (whole-tree tar+zstd) and/or [borg].\n  # e.g.  - path: /boot\n  #        category: boot\n  #        methods: [tar]\n");
+        srcs.push_str(&format!(
+            "  # No btrfs subvolumes detected — add your tree sources by hand.\n  # Best method on this host: {tree_method}{}\n  # (never borg for a local backup — offsite by design: repo + passphrase).\n  # e.g.  - path: /boot\n  #        category: boot\n  #        methods: [{tree_method}]\n",
+            if sqfs_ok { " (mksquashfs on PATH)" } else { " (mksquashfs not on PATH — tar it is)" }
+        ));
     }
 
     // Bare-metal sources (#6): the generated RESTORE.sh hard-requires
@@ -66,7 +79,7 @@ pub fn generate(dest: Option<&str>) -> Result<Suggestion> {
     if let Some(boot_dev) = detect::device_of("/boot") {
         if root_dev.as_deref().map(|r| r != boot_dev).unwrap_or(true) {
             baremetal.push_str(&format!(
-                "  # separate /boot partition ({boot_dev}) — not covered by the root source\n  - path: /boot\n    category: boot\n    name: boot\n"
+                "  # separate /boot partition ({boot_dev}) — not covered by the root source\n  - path: /boot\n    category: boot\n    name: boot\n    methods: [{tree_method}]\n"
             ));
             added_boot = true;
         }
@@ -74,7 +87,9 @@ pub fn generate(dest: Option<&str>) -> Result<Suggestion> {
     // EFI system partition (bootloader files themselves).
     if let Some(esp_dev) = detect::device_of("/boot/efi") {
         if root_dev.as_deref().map(|r| r != esp_dev).unwrap_or(true) {
-            baremetal.push_str("  # EFI system partition — the bootloader files themselves\n  - path: /boot/efi\n    category: boot\n    name: esp\n");
+            baremetal.push_str(&format!(
+                "  # EFI system partition — the bootloader files themselves\n  - path: /boot/efi\n    category: boot\n    name: esp\n    methods: [{tree_method}]\n"
+            ));
             added_esp = true;
         }
     }
@@ -139,7 +154,7 @@ sources:
   # Per-source extras (all optional):
   #   name: home                  # manifest label (defaults to the path name)
   #   category: home              # day-dir subdirectory (os/home/boot/…)
-  #   methods: [btrfs, borg, tar, squashfs]  # default: btrfs on subvolumes, tar elsewhere
+  #   methods: [btrfs, borg, tar, squashfs]  # default: btrfs on subvolumes, tar elsewhere; seeded sources pin the best method per source (btrfs on subvolumes, squashfs on other trees when mksquashfs is on PATH)
   #   excludes: ["ollama-models/blobs"]      # `**/name` is the portable form (tar+borg match any path ending in the component, squashfs ladders it); btrfs streams are whole-subvolume (excludes ignored there)
   # Tree extras beyond that: `path` (required), `name`, `category`.
   # Non-tree sources (kind:):  pg_dump {{database, user, host, port, run_as}}
@@ -168,7 +183,7 @@ retention:
     let mut notes = Vec::new();
     if matches!(root_fs.as_deref(), Some("btrfs")) {
         notes.push(format!(
-            "\n# detected btrfs on / — sources pre-filled ({} nested subvolume(s))",
+            "\n# detected btrfs on / — sources pre-filled ({} nested subvolume(s), methods: [btrfs])",
             subs.len()
         ));
         if !subs_swap.is_empty() {
@@ -176,7 +191,7 @@ retention:
         }
     } else {
         notes.push(format!(
-            "\n# no btrfs detected on / ({root_fs:?}) — use methods: [tar] for those trees"
+            "\n# no btrfs detected on / ({root_fs:?}) — best method for tree sources here: [{tree_method}]"
         ));
     }
     let mut bm = vec!["gpt"];
@@ -194,6 +209,18 @@ retention:
         notes.push(format!("# destination stamped from --dest {d:?}"));
     }
     Ok(Suggestion { yaml, notes })
+}
+
+/// The best capture method for a NON-subvolume tree source on the seed
+/// host: squashfs when mksquashfs is on PATH, tar otherwise. (Subvolume
+/// sources always get `btrfs` — see `generate`.) Pure so the tests can
+/// pin both branches without depending on the test host's PATH.
+fn seeded_tree_method(mksquashfs_on_path: bool) -> &'static str {
+    if mksquashfs_on_path {
+        "squashfs"
+    } else {
+        "tar"
+    }
 }
 
 /// P10a: the cache-exclusion block seeded onto the `/home` source.
@@ -312,6 +339,60 @@ mod tests {
         }
         // Notes exist and mention the bare-metal addition.
         assert!(s.notes.iter().any(|n| n.contains("bare-metal sources added")));
+    }
+
+    /// Seed priority (Kyo, 2026-12-18): non-subvolume trees get squashfs
+    /// when mksquashfs is on PATH, tar otherwise — never borg, never an
+    /// implicit default for the seeded sources (they pin `methods:`).
+    #[test]
+    fn seeded_tree_method_pins_squashfs_or_tar() {
+        assert_eq!(seeded_tree_method(true), "squashfs");
+        assert_eq!(seeded_tree_method(false), "tar");
+    }
+
+    /// Every tree source the seed emits must carry an explicit `methods:`
+    /// list matching the host: btrfs subvolume sources → [btrfs]; other
+    /// trees → [squashfs] when mksquashfs is on PATH, else [tar]. borg is
+    /// never seeded.
+    #[test]
+    fn seeded_sources_pin_the_best_method_per_source() {
+        let s = generate(None).expect("generate must work on any Linux host");
+        let prof: crate::profile::Profile =
+            serde_yaml::from_str(&s.yaml).expect("suggested YAML must parse");
+        let tree_method = if detect::which("mksquashfs").is_some() {
+            "squashfs"
+        } else {
+            "tar"
+        };
+        let mut tree_sources = 0;
+        for src in &prof.sources {
+            if let crate::profile::SourceSpec::Tree { path, methods, .. } = src {
+                tree_sources += 1;
+                let m = methods.as_ref().unwrap_or_else(|| {
+                    panic!("{}: seeded tree source must pin methods: (got none)", path.display())
+                });
+                // Per-source rule: btrfs fs → [btrfs]; any other tree → the
+                // host's best tree method (a separate ext4/vfat /boot or ESP
+                // on a btrfs host is still a non-btrfs tree).
+                let expect: Vec<String> = if detect::fs_type(path).as_deref() == Some("btrfs") {
+                    vec!["btrfs".to_string()]
+                } else {
+                    vec![tree_method.to_string()]
+                };
+                assert_eq!(
+                    m, &expect,
+                    "{}: seeded method mismatch",
+                    path.display()
+                );
+                assert!(!m.iter().any(|x| x == "borg"), "borg must never be seeded");
+            }
+        }
+        // On a btrfs host at least / + its subvolumes are seeded; on other
+        // hosts the seed may carry the bare-metal trees (/boot, ESP) or
+        // nothing tree-shaped at all (e.g. the overlayfs container).
+        if detect::fs_type(std::path::Path::new("/")).as_deref() == Some("btrfs") {
+            assert!(tree_sources >= 1, "btrfs host must seed the root source");
+        }
     }
 
     /// A bogus --dest must fail loudly with guidance, not silently.
