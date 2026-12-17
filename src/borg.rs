@@ -370,6 +370,7 @@ pub fn create(
     let mut child = cmd
         .spawn()
         .context("failed to spawn `borg create`")?;
+    crate::engine::cleanup::register_child(child.id());
     let stdout_h = child.stdout.take().expect("stdout piped");
     let stderr_h = child.stderr.take().expect("stderr piped");
 

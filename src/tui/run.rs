@@ -830,7 +830,13 @@ pub(crate) fn run_loop(
                     interrupt_run(shared);
                     continue;
                 }
-                crate::engine::cleanup::delete_all_tracked();
+                // In-process abort (Bug 20a7115:3): kill the tracked engine
+                // children FIRST — they hold open references to the
+                // snapshots, deleting under them fails EBUSY. Delete-result
+                // reporting is skipped here (no reliable channel mid-TUI
+                // exit); the NEXT run's startup sweep reports leftovers.
+                crate::engine::cleanup::kill_tracked_children();
+                let _ = crate::engine::cleanup::delete_all_tracked();
                 return Ok(LoopAction::Quit);
             }
             // Unsaved-profile guard: reachable whenever the user stamped a
@@ -1044,7 +1050,9 @@ pub(crate) fn run_loop(
                         interrupt_run(shared);
                         continue;
                     }
-                    crate::engine::cleanup::delete_all_tracked();
+                    // In-process abort — see the q/Esc path above.
+                    crate::engine::cleanup::kill_tracked_children();
+                    let _ = crate::engine::cleanup::delete_all_tracked();
                     return Ok(LoopAction::Quit);
                 }
                 drop(st);

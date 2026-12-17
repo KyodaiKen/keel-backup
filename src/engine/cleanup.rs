@@ -35,6 +35,17 @@ use anyhow::Context as _;
 
 /// Live `.keel-*` snapshots tracked by SnapGuard (union across sources).
 static TRACKED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+/// Engine children spawned by this process (btrfs send, mksquashfs, tar,
+/// zstd, borg) — the abort paths kill them BEFORE deleting snapshots: a
+/// running stream holds an open reference to the snapshot it reads, and
+/// `btrfs subvolume delete` on a referenced subvolume fails EBUSY
+/// (field-test Bug 20a7115:3 — the SIGINT handler used to race the
+/// children, the deletes failed, and the count still claimed success).
+/// Entries are (pid, starttime): the starttime (/proc/<pid>/stat field
+/// 22, clock ticks since boot) makes the kill PID-recycling-safe — a
+/// recycled pid is never signalled by mistake. Dead/recycled entries are
+/// skipped at kill time; no unregister needed.
+static CHILDREN: Mutex<Vec<(u32, u64)>> = Mutex::new(Vec::new());
 /// Set right before `cmd_run` returns normally — suppresses the SIGINT
 /// handler in the tiny window between run completion and process exit.
 static FINISHED: AtomicBool = AtomicBool::new(false);
@@ -69,22 +80,135 @@ pub fn drain_tracked() -> Vec<PathBuf> {
         .unwrap_or_default()
 }
 
-/// `btrfs subvolume delete`, errors ignored (best-effort cleanup).
-fn delete_subvol(p: &Path) {
-    let _ = std::process::Command::new("btrfs")
-        .args(["subvolume", "delete"])
-        .arg(p)
-        .output();
+/// Register a spawned engine child for the abort-time kill (see
+/// [`CHILDREN`]). A pid whose /proc entry is already gone records nothing.
+pub fn register_child(pid: u32) {
+    let Some(st) = proc_starttime(pid) else {
+        return;
+    };
+    if let Ok(mut v) = CHILDREN.lock() {
+        if !v.contains(&(pid, st)) {
+            v.push((pid, st));
+        }
+    }
 }
 
-/// Delete every tracked snapshot; returns how many were attempted.
-pub fn delete_all_tracked() -> usize {
-    let v = drain_tracked();
-    let n = v.len();
-    for p in &v {
-        delete_subvol(p);
+/// /proc/<pid>/stat field 22 — the process start time in clock ticks
+/// since boot. `None` = the process is gone. Parsing: comm (field 2) may
+/// contain spaces, tabs and even parentheses, so split AFTER the last
+/// ')'; the remainder starts at field 3, making field 22 its 20th token
+/// (index 19). Verified empirically 2026-12-17 (ticks/100 Hz + boot ==
+/// `ps -o lstart`, exact to the second).
+fn proc_starttime(pid: u32) -> Option<u64> {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let after = text.rsplit_once(')')?.1;
+    after.split_whitespace().nth(19)?.parse().ok()
+}
+
+/// Kill every tracked child whose pid still matches its recorded starttime
+/// (SIGKILL — the streaming tools have no cleanup value once a run is
+/// aborted, and a deterministic death is what releases the snapshot
+/// references). Returns how many children were killed. DRAINS the
+/// registry: killed children are never signalled again.
+pub fn kill_tracked_children() -> usize {
+    let v: Vec<(u32, u64)> = CHILDREN
+        .lock()
+        .map(|mut v| std::mem::take(&mut *v))
+        .unwrap_or_default();
+    let mut killed = 0;
+    for (pid, st) in &v {
+        // starttime re-check: the pid may be gone (skip) or recycled by an
+        // unrelated process (starttime differs — skip, never signal it).
+        if proc_starttime(*pid).as_ref() != Some(st) {
+            continue;
+        }
+        #[cfg(unix)]
+        {
+            // SAFETY: the pid was verified against its starttime moments
+            // ago; worst case (recycled in between) the signal hits a
+            // foreign pid — the same trade-off interrupt_run documents —
+            // and ESRCH/EPERM are ignored.
+            unsafe {
+                kill(*pid as i32, SIGKILL);
+            }
+        }
+        killed += 1;
     }
-    n
+    killed
+}
+
+#[cfg(unix)]
+extern "C" {
+    fn kill(pid: i32, sig: i32) -> i32;
+}
+#[cfg(unix)]
+const SIGKILL: i32 = 9;
+
+/// `btrfs subvolume delete` — `Ok(())` or `Err` carrying btrfs's own
+/// stderr (or the spawn error) for honest failure reporting. The old
+/// void version let the SIGINT handler count ATTEMPTS as deletions
+/// (field-test Bug 20a7115:3: "deleted 1 in-flight snapshot(s)" while
+/// the snapshot survived).
+fn delete_subvol(p: &Path) -> Result<(), String> {
+    let out = std::process::Command::new("btrfs")
+        .args(["subvolume", "delete"])
+        .arg(p)
+        .output()
+        .map_err(|e| format!("spawning btrfs: {e}"))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    Err(if err.is_empty() {
+        format!("btrfs exited with {}", out.status)
+    } else {
+        err
+    })
+}
+
+/// Delete with bounded retries: EBUSY is the expected failure while a
+/// killed child's kernel-side teardown drops its snapshot references —
+/// 3 attempts, 400 ms apart, is ample in practice.
+fn delete_subvol_retry(p: &Path) -> Result<(), String> {
+    let mut last = delete_subvol(p);
+    for _ in 1..3 {
+        if last.is_ok() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        last = delete_subvol(p);
+    }
+    last
+}
+
+/// Delete every tracked snapshot with honest accounting: returns
+/// (deleted, failed), where `failed` carries each snapshot's btrfs error
+/// — callers report it instead of letting it vanish (field-test Bug
+/// 20a7115:3). Does NOT kill children: abort paths call
+/// [`kill_tracked_children`] first (the SIGINT handler and the TUI's
+/// confirmed-abort do, via [`abort_cleanup`]); plain post-run cleanup
+/// has no live children.
+pub fn delete_all_tracked() -> (usize, Vec<(PathBuf, String)>) {
+    let v = drain_tracked();
+    let mut deleted = 0;
+    let mut failed = Vec::new();
+    for p in &v {
+        match delete_subvol_retry(p) {
+            Ok(()) => deleted += 1,
+            Err(e) => failed.push((p.clone(), e)),
+        }
+    }
+    (deleted, failed)
+}
+
+/// Abort-path cleanup: kill the tracked engine children first (they hold
+/// open references to the snapshots — deleting under them fails EBUSY),
+/// give the kernel-side teardown a moment, then delete. Returns
+/// (deleted, failed) for the caller's report.
+pub fn abort_cleanup() -> (usize, Vec<(PathBuf, String)>) {
+    kill_tracked_children();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    delete_all_tracked()
 }
 
 /// Install the SIGINT handler for `keel run` (once per process). The `ctrlc`
@@ -96,11 +220,28 @@ pub fn install_interrupt_handler() -> anyhow::Result<()> {
         if FINISHED.load(Ordering::Acquire) {
             return;
         }
-        let n = delete_all_tracked();
-        eprintln!(
-            "keel: interrupted (SIGINT) — deleted {n} in-flight snapshot(s); \
-             a partial day-dir may remain"
-        );
+        let (deleted, failed) = abort_cleanup();
+        if failed.is_empty() {
+            eprintln!(
+                "keel: interrupted (SIGINT) — deleted {deleted} in-flight snapshot(s); \
+                 a partial day-dir may remain"
+            );
+        } else {
+            // Honest reporting (field-test Bug 20a7115:3): never count
+            // attempts as deletions again.
+            eprintln!(
+                "keel: interrupted (SIGINT) — deleted {deleted}, could NOT delete {} \
+                 in-flight snapshot(s):",
+                failed.len()
+            );
+            for (p, e) in &failed {
+                eprintln!("  {} — {e}", p.display());
+            }
+            eprintln!(
+                "keel: remove them manually (`btrfs subvolume delete <path>`) if they \
+                 persist; a partial day-dir may remain"
+            );
+        }
         std::process::exit(130);
     })
     .context("installing the SIGINT handler")?;
@@ -117,10 +258,12 @@ pub fn mark_finished() {
 /// Delete stale `.keel-*` snapshots under the given parent dirs. Call ONLY
 /// while holding the [`RunLock`]. Each candidate must verify as a real btrfs
 /// subvolume (`btrfs subvolume show`) before deletion — a stray directory
-/// that happens to be named `.keel-*` is never touched. Returns the number
-/// deleted.
-pub fn sweep_stale(parents: &[PathBuf]) -> usize {
+/// that happens to be named `.keel-*` is never touched. Returns
+/// (deleted, failed) — failures (e.g. EBUSY from an orphaned stream of a
+/// SIGKILLed run) are reported by the caller, never silently dropped.
+pub fn sweep_stale(parents: &[PathBuf]) -> (usize, Vec<(PathBuf, String)>) {
     let mut deleted = 0;
+    let mut failed = Vec::new();
     let mut seen = BTreeSet::new();
     for dir in parents {
         if !seen.insert(dir.clone()) {
@@ -144,18 +287,13 @@ pub fn sweep_stale(parents: &[PathBuf]) -> usize {
             if !is_subvol {
                 continue;
             }
-            let ok = std::process::Command::new("btrfs")
-                .args(["subvolume", "delete"])
-                .arg(&p)
-                .output()
-                .map(|o| o.status.success())
-                .unwrap_or(false);
-            if ok {
-                deleted += 1;
+            match delete_subvol_retry(&p) {
+                Ok(()) => deleted += 1,
+                Err(e) => failed.push((p, e)),
             }
         }
     }
-    deleted
+    (deleted, failed)
 }
 
 // ---- run lock (sweep safety) ----------------------------------------------
@@ -249,13 +387,37 @@ mod tests {
         untrack(&a);
         assert_eq!(drain_tracked(), vec![b]);
 
-        // delete_all_tracked: counts + empties (the `btrfs` call itself is
-        // best-effort; in the test container the binary may be absent or the
-        // paths nonexistent — errors are ignored by design).
+        // delete_all_tracked: honest accounting + registry drained. In the
+        // test container the `btrfs` binary may be absent or the paths
+        // nonexistent — those attempts land in `failed` with their error
+        // (by design: failures are never dropped, see Bug 20a7115:3). This
+        // makes the test take ~1.6 s when both retries fail.
         track(PathBuf::from("/tmp/keel-test-x/.keel-x-1"));
         track(PathBuf::from("/tmp/keel-test-y/.keel-y-1"));
-        assert_eq!(delete_all_tracked(), 2);
+        let (deleted, failed) = delete_all_tracked();
+        assert_eq!(deleted + failed.len(), 2);
+        for (_, e) in &failed {
+            assert!(!e.is_empty(), "failed entry carries the btrfs error");
+        }
         assert!(drain_tracked().is_empty());
+    }
+
+    #[test]
+    fn child_registry_starttime_guard() {
+        // Own pid: starttime parses and the registry accepts the entry.
+        let me = std::process::id();
+        assert!(proc_starttime(me).is_some(), "own /proc/<pid>/stat parses");
+        register_child(me);
+        // Dead pid: nothing recorded.
+        register_child(999_999_999);
+        assert_eq!(proc_starttime(999_999_999), None);
+        // NEVER call kill_tracked_children() with our own pid registered —
+        // it would SIGKILL the test process. Clean the entry directly.
+        let mut v = CHILDREN.lock().unwrap();
+        assert_eq!(*v, vec![(me, v[0].1)]);
+        v.retain(|p| p.0 != me);
+        drop(v);
+        assert!(CHILDREN.lock().unwrap().is_empty());
     }
 
     #[test]

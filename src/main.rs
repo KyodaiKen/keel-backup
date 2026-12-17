@@ -474,9 +474,20 @@ fn cmd_run(profile_ref: Option<&str>, dry_run: bool, yes: bool, json_events: boo
                 parents.push(parent.to_path_buf());
             }
         }
-        let n = engine::cleanup::sweep_stale(&parents);
+        let (n, failed) = engine::cleanup::sweep_stale(&parents);
         if n > 0 {
             eprintln!("keel: swept {n} stale .keel-* snapshot(s) from an interrupted run");
+        }
+        // Honest reporting (Bug 20a7115:3): a failed sweep delete (e.g.
+        // EBUSY from an orphaned stream of a SIGKILLed run) used to vanish
+        // silently — the user learned about the leftover only by finding it.
+        for (p, e) in &failed {
+            eprintln!(
+                "keel: WARNING — could not delete stale snapshot {} ({e}); \
+                 remove it manually if it persists (`btrfs subvolume delete {}`)",
+                p.display(),
+                p.display()
+            );
         }
         Some(lock)
     };

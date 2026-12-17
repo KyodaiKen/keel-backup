@@ -381,6 +381,7 @@ pub fn creds(include: &[PathBuf], dir: &Path) -> Result<(u64, Vec<String>, Vec<S
         .stderr(Stdio::piped())
         .spawn()
         .context("failed to spawn `tar` (creds)")?;
+    crate::engine::cleanup::register_child(tar_c.id());
     let mut tar_x = Command::new("tar")
         .args(["-x", "--numeric-owner", "-C"])
         .arg(dir)
@@ -389,6 +390,7 @@ pub fn creds(include: &[PathBuf], dir: &Path) -> Result<(u64, Vec<String>, Vec<S
         .stderr(Stdio::piped())
         .spawn()
         .context("failed to spawn `tar` (creds extract)")?;
+    crate::engine::cleanup::register_child(tar_x.id());
     let mut t_out = tar_c.stdout.take().expect("stdout piped");
     let mut x_in = tar_x.stdin.take().expect("stdin piped");
     let pump: Result<(), String> = {

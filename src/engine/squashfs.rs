@@ -219,6 +219,9 @@ pub fn squashfs(cfg: &SquashfsConfig) -> Result<SentStream> {
         .stderr(Stdio::piped())
         .spawn()
         .context("failed to spawn mksquashfs")?;
+    // stdbuf execs INTO mksquashfs (execve keeps the pid), so this pid is
+    // mksquashfs's in both branches.
+    super::cleanup::register_child(mksq.id());
 
     // Progress reader: drains the `-percentage` pipe (a full pipe would
     // block mksquashfs), splits on \r/\n, and ships ticks to the polling

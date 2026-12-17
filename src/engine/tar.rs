@@ -53,6 +53,7 @@ pub fn tar_stream(cfg: &TarStreamConfig) -> Result<SentStream> {
         .stderr(Stdio::piped())
         .spawn()
         .context("failed to spawn zstd")?;
+    super::cleanup::register_child(zstd.id());
 
     // Archiver: options FIRST (GNU tar rejects options after positional
     // args, and `-C` is positional: everything after it is archived from
@@ -71,6 +72,7 @@ pub fn tar_stream(cfg: &TarStreamConfig) -> Result<SentStream> {
         .stderr(Stdio::piped())
         .spawn()
         .context("failed to spawn `tar`")?;
+    super::cleanup::register_child(tar.id());
 
     let mut t_out = tar.stdout.take().expect("stdout piped");
     let mut z_in = zstd.stdin.take().expect("stdin piped");

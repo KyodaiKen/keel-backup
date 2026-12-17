@@ -125,9 +125,27 @@ pub(crate) fn reset_run_view(st: &mut State) {
 }
 
 pub(crate) fn spawn_run(shared: Arc<Mutex<State>>) -> Result<()> {
+    // RunLock on the UI thread BEFORE spawning (Bug 20a7115:3 follow-up):
+    // the in-process path used to bypass the lock entirely — only the CLI's
+    // `cmd_run` acquired it — so a TUI run could collide with a concurrent
+    // CLI run (the startup sweep would then delete the OTHER run's
+    // snapshots). Fail fast with a red log line instead of starting; the
+    // lock moves into the run thread and releases on Drop when it ends.
+    let lock = match crate::engine::cleanup::RunLock::acquire() {
+        Ok(l) => l,
+        Err(e) => {
+            let mut st = shared.lock().expect("state lock");
+            st.events.push(Line::styled(
+                format!("   ✘ run not started — {e:#}"),
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            ));
+            st.msg = "run not started — see log".into();
+            return Ok(());
+        }
+    };
     let (_pp, prof) = {
         let st = shared.lock().expect("state lock");
-        st.profile.clone().ok_or_else(|| anyhow!("no profile loaded — see the plan tab"))?
+        st.profile.clone().ok_or_else(|| anyhow!("no profile loaded — see the plan tab"))? 
     };
     let p = {
         let st = shared.lock().expect("state lock");
@@ -141,6 +159,8 @@ pub(crate) fn spawn_run(shared: Arc<Mutex<State>>) -> Result<()> {
     }));
     let s3 = shared.clone();
     std::thread::spawn(move || {
+        // Held until the run thread ends — Drop releases the lock then.
+        let _lock = lock;
         // #7a (2026-12-13): this Err used to be dropped (`let _ =`), so a
         // run failing before the first event (e.g. the root check) ended
         // with "run finished with errors ✘ — see log" over an EMPTY log.
@@ -362,8 +382,10 @@ pub(crate) fn spawn_elevated_run(shared: Arc<Mutex<State>>) -> Result<()> {
 /// the TUI's process group (spawned without `process_group(0)`), so
 /// `kill(-pid)` would signal the TUI itself.
 ///
-/// Watchdog: 2 s for SIGINT to land; a still-running child (e.g. an older
-/// keel binary without the handler) gets SIGKILL.
+/// Watchdog: 6 s for SIGINT to land — the handler now kills the tracked
+/// engine children and retries snapshot deletes (up to 3×400 ms each),
+/// which can take a moment; a still-running child (e.g. an older keel
+/// binary without the handler) gets SIGKILL.
 pub(crate) fn interrupt_run(shared: &Arc<Mutex<State>>) {
     let pid = {
         let st = shared.lock().expect("state lock");
@@ -379,7 +401,7 @@ pub(crate) fn interrupt_run(shared: &Arc<Mutex<State>>) {
         }
         let s = shared.clone();
         std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_secs(2));
+            std::thread::sleep(Duration::from_secs(6));
             let still = s.lock().map(|st| st.running).unwrap_or(false);
             if still {
                 // SAFETY: as above.

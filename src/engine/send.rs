@@ -116,6 +116,7 @@ pub fn send_stream(cfg: &SendStreamConfig) -> Result<SentStream> {
         .stderr(Stdio::piped())
         .spawn()
         .context("failed to spawn zstd")?;
+    super::cleanup::register_child(zstd.id());
 
     // 3) Sender: btrfs send <snapshot> → stdout.
     let mut sender = Command::new("btrfs")
@@ -125,6 +126,7 @@ pub fn send_stream(cfg: &SendStreamConfig) -> Result<SentStream> {
         .stderr(Stdio::piped())
         .spawn()
         .context("failed to spawn `btrfs send`")?;
+    super::cleanup::register_child(sender.id());
 
     let mut s_out = sender.stdout.take().expect("stdout piped");
     let mut z_in = zstd.stdin.take().expect("stdin piped");
