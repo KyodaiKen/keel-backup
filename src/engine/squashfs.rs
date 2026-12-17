@@ -66,15 +66,16 @@ pub struct SquashfsConfig<'a> {
     pub out: &'a Path,
     /// zstd level for `-Xcompression-level` (mksquashfs bundles zstd).
     pub zstd_level: u8,
-    /// raw bytes moved (estimate × finished block fraction), image bytes so
-    /// far. The `raw` side is driven by `mksquashfs -progress` on stdout —
-    /// but that only reaches a pipe INCREMENTALLY when stdout is unbuffered:
-    /// `stdbuf -o0` (Linux, probed 2026-12-13: `[===|===] 19200/29473 65%`
-    /// mid-run) or a TTY. Without it (e.g. BSD, no stdbuf) the counter side
-    /// never advances. The callback fires on every poll tick (~120 ms) as a
-    /// heartbeat regardless — `written` then keeps showing image growth even
-    /// when no counter pair arrived (field-test bug #3); the preflight
-    /// SourceTotal estimate still weights the run-total bar.
+    /// raw bytes moved (estimate × finished fraction), image bytes so far.
+    /// The `raw` side is driven by `mksquashfs -percentage` on stdout — one
+    /// bare integer per changed percent (Bug#2 fix, 2026-12-17: the old
+    /// `-progress` counter line is throttled to multiples of 100 work units
+    /// in pipe mode, so fast runs showed only the `written` side moving).
+    /// It only reaches a pipe INCREMENTALLY when stdout is unbuffered:
+    /// `stdbuf -o0` (Linux) or a TTY. The callback fires on every poll tick
+    /// (~120 ms) as a heartbeat regardless — `written` then keeps showing
+    /// image growth even when no tick arrived (field-test bug #3); the
+    /// preflight SourceTotal estimate still weights the run-total bar.
     pub on_progress: &'a dyn Fn(u64, u64),
 }
 
@@ -114,6 +115,55 @@ pub fn parse_squashfs_progress(seg: &str) -> Option<(u64, u64)> {
         }
     }
     None
+}
+
+/// One progress tick from mksquashfs's stdout (Bug#2, 2026-12-17).
+///
+/// `-percentage` prints a BARE integer per changed percent (the mode made
+/// for dialog --gauge-style consumers — upstream progressbar.c
+/// `display_percentage`). Older/other builds (or a `-progress` fallback)
+/// print the bracket-bar counter line `[==|==] done/total  NN%`. Both fold
+/// into one signal: the fraction of work done, applied to the raw estimate.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SquashfsTick {
+    /// `-percentage` mode: integer percent done (0..=100).
+    Percent(u64),
+    /// `-progress` counter line: (done, total) work units.
+    Counter(u64, u64),
+}
+
+impl SquashfsTick {
+    /// Raw bytes moved for this tick, given the engine's `du -sb` estimate.
+    pub fn apply(self, raw_estimate: u64) -> u64 {
+        match self {
+            SquashfsTick::Percent(p) => {
+                ((raw_estimate as u128) * (p.min(100) as u128) / 100) as u64
+            }
+            SquashfsTick::Counter(done, total) => {
+                if total == 0 {
+                    0
+                } else {
+                    ((raw_estimate as u128) * (done as u128) / (total as u128)) as u64
+                }
+            }
+        }
+    }
+}
+
+/// Parse one stdout segment from mksquashfs into a [`SquashfsTick`]:
+/// a bare integer → [`SquashfsTick::Percent`]; a `digits/digits` pair →
+/// [`SquashfsTick::Counter`]; anything else (header/footer, blank) → None.
+pub fn parse_squashfs_tick(seg: &str) -> Option<SquashfsTick> {
+    let t = seg.trim();
+    if t.is_empty() {
+        return None;
+    }
+    // Bare integer = percentage mode (the whole segment is the number).
+    if t.bytes().all(|b| b.is_ascii_digit()) {
+        return t.parse::<u64>().ok().map(SquashfsTick::Percent);
+    }
+    // Otherwise fall back to the counter-line scan.
+    parse_squashfs_progress(t).map(|(d, tot)| SquashfsTick::Counter(d, tot))
 }
 
 /// `mksquashfs <src> <out> -quiet -comp zstd -Xcompression-level N
@@ -167,11 +217,13 @@ pub fn squashfs(cfg: &SquashfsConfig) -> Result<SentStream> {
         .spawn()
         .context("failed to spawn mksquashfs")?;
 
-    // Progress reader: drains the `-progress` pipe (a full pipe would block
-    // mksquashfs), splits on \r/\n, and ships (done, total) pairs to the
-    // polling loop below, which turns them into raw-bytes callbacks. The
-    // callback itself stays on the main thread — `&dyn Fn` is not Send.
-    let (ptx, prx) = std::sync::mpsc::channel::<(u64, u64)>();
+    // Progress reader: drains the `-percentage` pipe (a full pipe would
+    // block mksquashfs), splits on \r/\n, and ships ticks to the polling
+    // loop below, which turns them into raw-bytes callbacks. A bare integer
+    // = percentage mode; a `done/total` pair (older build / `-progress`
+    // fallback) still parses. The callback stays on the main thread —
+    // `&dyn Fn` is not Send.
+    let (ptx, prx) = std::sync::mpsc::channel::<SquashfsTick>();
     let stdout_h = mksq.stdout.take().expect("stdout piped");
     let reader = std::thread::spawn(move || {
         use std::io::Read;
@@ -186,10 +238,8 @@ pub fn squashfs(cfg: &SquashfsConfig) -> Result<SentStream> {
             };
             for &byte in &buf[..n] {
                 if byte == b'\r' || byte == b'\n' {
-                    if let Some((d, t)) =
-                        parse_squashfs_progress(&String::from_utf8_lossy(&acc))
-                    {
-                        let _ = ptx.send((d, t));
+                    if let Some(t) = parse_squashfs_tick(&String::from_utf8_lossy(&acc)) {
+                        let _ = ptx.send(t);
                     }
                     acc.clear();
                 } else {
@@ -198,8 +248,8 @@ pub fn squashfs(cfg: &SquashfsConfig) -> Result<SentStream> {
             }
         }
         // trailing segment without a newline (final 100% line)
-        if let Some((d, t)) = parse_squashfs_progress(&String::from_utf8_lossy(&acc)) {
-            let _ = ptx.send((d, t));
+        if let Some(t) = parse_squashfs_tick(&String::from_utf8_lossy(&acc)) {
+            let _ = ptx.send(t);
         }
     });
 
@@ -216,8 +266,8 @@ pub fn squashfs(cfg: &SquashfsConfig) -> Result<SentStream> {
         if mksq.try_wait().ok().flatten().is_some() {
             break;
         }
-        while let Ok((done, total)) = prx.try_recv() {
-            last_raw = ((raw_estimate as u128) * (done as u128) / (total as u128)) as u64;
+        while let Ok(t) = prx.try_recv() {
+            last_raw = t.apply(raw_estimate);
         }
         let written = std::fs::metadata(&out_p).map(|m| m.len()).unwrap_or(0);
         (cfg.on_progress)(last_raw.min(raw_estimate), written);
@@ -225,8 +275,8 @@ pub fn squashfs(cfg: &SquashfsConfig) -> Result<SentStream> {
     }
     // Process gone: drain whatever the reader still holds (the 100% line),
     // then fire one final progress with the true end state.
-    while let Ok((done, total)) = prx.recv() {
-        last_raw = ((raw_estimate as u128) * (done as u128) / (total as u128)) as u64;
+    while let Ok(t) = prx.recv() {
+        last_raw = t.apply(raw_estimate);
     }
     let written = std::fs::metadata(&out_p).map(|m| m.len()).unwrap_or(0);
     (cfg.on_progress)(last_raw.min(raw_estimate), written);
@@ -364,6 +414,45 @@ mod tests {
         assert_eq!(parse_squashfs_progress("mksquashfs version 4.6"), None);
         // Digits before the pair don't confuse the first-pair scan.
         assert_eq!(parse_squashfs_progress("file 42 of 100 [==] 7/9 77%"), Some((7, 9)));
+    }
+
+    /// Bug#2 (2026-12-17): `-percentage` mode prints a bare integer per
+    /// changed percent; the tick parser must fold that AND the old
+    /// counter-line form into one signal.
+    #[test]
+    fn parse_squashfs_tick_percentage_and_counter() {
+        // Bare integer = percentage mode.
+        assert_eq!(parse_squashfs_tick("47"), Some(SquashfsTick::Percent(47)));
+        assert_eq!(parse_squashfs_tick("100"), Some(SquashfsTick::Percent(100)));
+        assert_eq!(parse_squashfs_tick("0"), Some(SquashfsTick::Percent(0)));
+        // Whitespace-padded bare integer still parses.
+        assert_eq!(parse_squashfs_tick(" 62 \n"), Some(SquashfsTick::Percent(62)));
+        // Counter line falls back to the pair scan.
+        assert_eq!(
+            parse_squashfs_tick("[====|====] 19200/29473  65%"),
+            Some(SquashfsTick::Counter(19200, 29473))
+        );
+        // Blank / non-numeric / zero-total → None.
+        assert_eq!(parse_squashfs_tick(""), None);
+        assert_eq!(parse_squashfs_tick("mksquashfs version 4.7.4"), None);
+        assert_eq!(parse_squashfs_tick("[          ] 0/0 0%"), None);
+        // A bare integer that is NOT a valid u64 (huge) → None, not a panic.
+        assert_eq!(parse_squashfs_tick("999999999999999999999999"), None);
+    }
+
+    /// Bug#2: the tick → raw-bytes mapping. Percent clamps at 100; a
+    /// counter with zero total contributes 0 (no divide-by-zero).
+    #[test]
+    fn squashfs_tick_apply_maps_to_raw_bytes() {
+        let est = 1000u64;
+        assert_eq!(SquashfsTick::Percent(0).apply(est), 0);
+        assert_eq!(SquashfsTick::Percent(50).apply(est), 500);
+        assert_eq!(SquashfsTick::Percent(100).apply(est), 1000);
+        // Over-100 clamps (defensive; mksquashfs never emits it).
+        assert_eq!(SquashfsTick::Percent(150).apply(est), 1000);
+        assert_eq!(SquashfsTick::Counter(5, 10).apply(est), 500);
+        assert_eq!(SquashfsTick::Counter(0, 0).apply(est), 0);
+        assert_eq!(SquashfsTick::Counter(10, 10).apply(est), 1000);
     }
 
     /// Live: real `mksquashfs` with excludes + real `systemctl` capture.

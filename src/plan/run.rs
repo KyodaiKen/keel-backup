@@ -409,11 +409,11 @@ pub fn run(plan: &Plan, profile: &Profile, ev: &EventArc, dry_run: bool) -> Resu
 }
 
 /// One source's preflight result: the nested btrfs send targets (reused by
-/// the send loop — one discovery, one selection) + the finite total estimate
-/// for the bars (keel #9).
+/// the send loop — one discovery, one selection). The finite total estimate
+/// (keel #9) is emitted as a SourceTotal EVENT, not carried here — the run
+/// loop only needs the nested targets from the cache.
 pub(crate) struct SourcePreflight {
     pub(crate) nested_targets: Vec<crate::subvol::SendTargetResolved>,
-    pub(crate) total: Option<u64>,
 }
 
 /// Upfront sizing pass (field-test 2026-12-17 Bug#1): estimate EVERY source
@@ -442,7 +442,6 @@ fn size_all_sources(
             None => {
                 let pf = SourcePreflight {
                     nested_targets: Vec::new(),
-                    total: None,
                 };
                 emit(ev, &RunEvent::SourceTotal { idx: it.idx, total: None });
                 pf
@@ -609,5 +608,5 @@ fn source_preflight(
     }
     let total = if est > 0 { Some(est) } else { None };
     emit(ev, &RunEvent::SourceTotal { idx: it.idx, total });
-    SourcePreflight { nested_targets, total }
+    SourcePreflight { nested_targets }
 }
