@@ -83,25 +83,32 @@ mount -o subvolid=5 \"${{DISK}}p{rootnum}\" \"$MROOT\"
             ));
         }
     } else if ctx.os_engine == "squashfs" {
-        if let Some(sv) = &ctx.root_subvol {
+        // A subvol name without a btrfs root cannot happen (capture only
+        // records subvol names for btrfs roots) — such a day would fall
+        // through to the plain top-level path below.
+        if let Some(sv) = ctx.root_subvol.as_ref().filter(|_| ctx.root_btrfs) {
             // Named subvolume on a btrfs root, packaged-only day: recreate
-            // the subvolume on the fs top, mount it, rsync the image into it
-            // — fstab's `subvol=<name>` resolves on first boot (the same
-            // emergency-shell gap the btrfs path closes with
-            // keel_recv_rename). Top-level btrfs roots stay a plain mount.
-            let (topmnt, mnt) = if ctx.root_btrfs {
-                ("TOPMNT=/mnt/keel-top\nmkdir -p \"$TOPMNT\"\nmount -o subvolid=5 \"${DISK}p{rootnum}\" \"$TOPMNT\"\nbtrfs subvolume create \"$TOPMNT/{sv}\"\n"
-                    .replace("{sv}", sv)
-                    .replace("{rootnum}", &ctx.root_num.to_string()),
-                 "\"$TOPMNT/{sv}\"".replace("{sv}", sv))
-            } else {
-                (String::new(), "\"$MROOT\"".to_string())
-            };
-            let cleanup = if ctx.root_btrfs {
-                "umount \"$TOPMNT\" && rm -rf \"$TOPMNT\"\n".to_string()
-            } else {
-                String::new()
-            };
+            // the subvolume on the fs top, rsync the image INTO it, then
+            // mount the subvolume at $MROOT — fstab's `subvol=<name>`
+            // resolves on first boot (the same emergency-shell gap the
+            // btrfs path closes with keel_recv_rename). The post-rsync
+            // mount is NOT optional: field round 4 (2026-12-17) — without
+            // it $MROOT stayed an unmounted directory on the live image,
+            // the chroot provisioned nothing (no initramfs rebuild, no
+            // grub regeneration, no /.autorelabel) and FINISH's umount
+            // found "not mounted" while its children sat on the tree.
+            let topmnt = format!(
+                "TOPMNT=/mnt/keel-top\nmkdir -p \"$TOPMNT\"\nmount -o subvolid=5 \"${{DISK}}p{rootnum}\" \"$TOPMNT\"\nbtrfs subvolume create \"$TOPMNT/{sv}\"\n",
+                sv = sv,
+                rootnum = ctx.root_num,
+            );
+            let mnt = format!("\"$TOPMNT/{sv}\"", sv = sv);
+            let cleanup = "umount \"$TOPMNT\" && rm -rf \"$TOPMNT\"\n";
+            let mount_root = format!(
+                "mount -o subvol={sv} \"${{DISK}}p{rootnum}\" \"$MROOT\"\n",
+                sv = sv,
+                rootnum = ctx.root_num,
+            );
             s.push_str(&format!(
                 "
 # --- MOUNT + RESTORE OS (squashfs, named subvolume '{sv}') ----------------------------
@@ -110,7 +117,7 @@ say \"restoring the operating system onto ${{DISK}}p{rootnum} (btrfs subvolume '
 mkdir -p \"$MROOT\"
 {topmnt}mkdir -p {mnt}
 keel_sq_mount_rsync \"{os_rel}\" {mnt}
-{cleanup}{mount_extra}
+{cleanup}{mount_root}{mount_extra}
 ",
                 sv = sv,
                 rootnum = ctx.root_num,
@@ -118,6 +125,7 @@ keel_sq_mount_rsync \"{os_rel}\" {mnt}
                 mnt = mnt,
                 topmnt = topmnt,
                 cleanup = cleanup,
+                mount_root = mount_root,
                 mount_extra = mount_extra,
             ));
         } else {
@@ -352,6 +360,15 @@ mod tests {
             s.contains("keel_sq_mount_rsync \"os/rootfs.squashfs\" \"$TOPMNT/root\""),
             "image rsynced into the recreated subvolume; got:\n{s}"
         );
+        // Field round 4 (2026-12-17): the subvolume MUST be mounted at $MROOT
+        // after the rsync — without it the chroot provisioned an empty
+        // directory (no initramfs/grub rebuild, no /.autorelabel) and the
+        // finish umount found nothing.
+        let rsync_at = s.find("keel_sq_mount_rsync \"os/rootfs.squashfs\"").expect("rsync");
+        let mnt_at = s
+            .find("mount -o subvol=root \"${DISK}p3\" \"$MROOT\"")
+            .expect("subvolume mounted at $MROOT after the rsync");
+        assert!(mnt_at > rsync_at, "the $MROOT mount comes after the rsync");
         // the helper's unsquashfs FALLBACK stays (mount may fail), but the
         // root path itself must not call unsquashfs directly
         assert!(!s.contains("unsquashfs -d \"$MROOT"), "no direct unsquashfs in the root path");

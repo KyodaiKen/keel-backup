@@ -25,7 +25,7 @@ mount -t proc proc "$MROOT/proc"
 mount -t sysfs sysfs "$MROOT/sys"
 mount -t tmpfs none "$MROOT/run"
 
-chroot "$MROOT" /usr/bin/sh -c '
+if ! chroot "$MROOT" /usr/bin/sh -c '
     # initramfs: per-kernel progress where the tool supports it
     # (dracut and update-initramfs do; mkinitcpio rebuilds every preset in
     # one invocation and has no per-kernel hook).
@@ -75,7 +75,21 @@ chroot "$MROOT" /usr/bin/sh -c '
     if [ -e /etc/selinux ] || command -v setfiles >/dev/null 2>&1; then
         touch /.autorelabel && touch /.keel-autorelabel-queued && echo "SELinux: full relabel queued for first boot (/.autorelabel)"
     fi
-' || echo "WARN: chroot provisioning hit an error — inspect $MROOT"
+'
+then
+    echo "WARN: chroot provisioning hit an error — inspect $MROOT" >&2
+    # The chroot did not run (or died early): initramfs/grub were NOT
+    # rebuilt and the SELinux relabel was NOT queued. Field round 4
+    # (2026-12-17): the chroot failed on a missing /usr/bin/sh because the
+    # named-subvol root was never mounted at $MROOT — the relabel gap was
+    # only noticed after the first boot. If the restored system uses
+    # SELinux, queue the relabel from OUTSIDE the chroot so the first boot
+    # still repairs the labels the xattr-less rsync fallback dropped.
+    if [ -d "$MROOT/etc/selinux" ]; then
+        touch "$MROOT/.autorelabel" \
+            && echo "  SELinux: /.autorelabel queued from OUTSIDE the chroot (provisioning failed)" >&2
+    fi
+fi
 
 if mountpoint -q "$MROOT/dev/log"; then umount "$MROOT/dev/log" 2>/dev/null || true; fi
 if mountpoint -q "$MROOT/run"; then umount "$MROOT/run"; fi
@@ -229,20 +243,22 @@ fi
 # rm -rf descended INTO the still-mounted filesystems and deleted their
 # contents, wiping the restored ESP (the "Reboot and Select proper Boot
 # device" brick). The findmnt guard below now makes that impossible.
+# Judged by STATE, not exit code (field round 4): $MROOT itself may not
+# be a mount point — only its children are — and `umount -R` exits
+# non-zero for that even after unmounting everything underneath.
 keel_finish_umount() {
-    local i out
+    local i out left
     for i in 1 2 3 4 5; do
-        if out="$(umount -R "$MROOT" 2>&1)"; then
-            return 0
-        fi
-        # still-mounted list non-empty → genuinely busy; show it and retry
+        out="$(umount -R "$MROOT" 2>&1)" || true
+        left="$(findmnt -rn -R "$MROOT" 2>/dev/null | awk -v m="$MROOT" '$1 == m || index($1, m "/") == 1')"
+        [ -z "$left" ] && return 0
         if [ -n "$out" ]; then
             echo "  umount attempt $i/5: $out" >&2
         fi
         sleep 2
     done
-    echo "  WARN: could not unmount $MROOT completely:" >&2
-    umount -R "$MROOT" 2>&1 | sed 's/^/    /' >&2 || true
+    echo "  WARN: could not unmount everything under $MROOT:" >&2
+    echo "$left" | sed 's/^/    /' >&2
     return 1
 }
 if keel_finish_umount; then
@@ -393,6 +409,19 @@ mod tests {
         assert!(s.contains("keel_finish_umount() {"), "retrying visible umount helper emitted");
         assert!(s.contains("if keel_finish_umount; then"), "rm gated on umount success");
         assert!(s.contains("NOT deleting it"), "mounted-tree refusal message emitted");
+        // Round 4: judged by STATE, not exit code — `umount -R` exits
+        // non-zero when $MROOT itself is not a mount point even after
+        // unmounting all children (field log: "umount: /mnt/keel-root:
+        // not mounted" ×5 despite the children being gone).
+        assert!(
+            s.contains("findmnt -rn -R \"$MROOT\""),
+            "umount success judged by findmnt state, not exit code"
+        );
+        // chroot failure must queue the SELinux relabel from outside
+        assert!(
+            s.contains("touch \"$MROOT/.autorelabel\""),
+            "chroot-failure fallback queues /.autorelabel outside the chroot"
+        );
         // the old dangerous shape must be gone
         assert!(
             !s.contains("umount -R \"$MROOT\" 2>/dev/null || true"),
