@@ -188,7 +188,10 @@ pub fn squashfs(cfg: &SquashfsConfig) -> Result<SentStream> {
     args.push(cfg.src.to_string_lossy().to_string());
     args.push(cfg.out.to_string_lossy().to_string());
     args.push("-quiet".into());
-    args.push("-progress".into());
+    // `-percentage`: one bare integer per CHANGED percent. NOT `-progress`:
+    // its pipe-mode bar throttles to multiples of 100 work units (upstream
+    // progressbar.c), so fast/medium runs emit ~2 lines (field-test Bug#2).
+    args.push("-percentage".into());
     args.extend(["-comp".into(), "zstd".into()]);
     args.extend(["-Xcompression-level".into(), cfg.zstd_level.to_string()]);
     if !cfg.excludes.is_empty() {
@@ -253,13 +256,12 @@ pub fn squashfs(cfg: &SquashfsConfig) -> Result<SentStream> {
         }
     });
 
-    // Poll until the image is written. mksquashfs counter lines are bursty
-    // (probed 2026-12-16: ~every 10 s on throttled runs, and only once at
-    // the very end on fast multi-processor runs) — so the callback fires on
-    // EVERY tick as a heartbeat (field-test bug #3: the TUI bar froze
-    // between counter lines). `raw` (estimate × counter fraction) moves only
-    // when a counter pair lands; `written` (output-file size) is re-read
-    // every tick and shows the image growing while the counter side lags.
+    // Poll until the image is written. `-percentage` ticks land at the
+    // progress thread's 250 ms cadence (probed 2026-12-17: 49 ticks over a
+    // 12 s run on 32 cores) — so the callback fires on EVERY tick as a
+    // heartbeat (field-test bug #3: the TUI bar froze between ticks). `raw`
+    // (estimate × percentage) moves when a tick lands; `written` (output-file
+    // size) is re-read every tick and shows the image growing between ticks.
     let out_p = cfg.out.to_path_buf();
     let mut last_raw: u64 = 0;
     loop {
