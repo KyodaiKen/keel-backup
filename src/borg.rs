@@ -476,6 +476,17 @@ pub fn prune(
 /// Zero-valued keeps are omitted from the argv — borg treats an explicit
 /// `--keep-X=0` identically to omitting it (verified empirically, 1.4.5),
 /// and a prune with no keep options at all is an ERROR, hence the None case.
+///
+/// `--keep-within=1d` is ALWAYS added (field bug df7f29:1): borg's period
+/// rules (`prune_split`, helpers/misc.py, 1.4.5) keep at most ONE archive
+/// per period — the newest of each day — plus a fallback keeping the oldest
+/// archive overall when the count is below the target. With several keel
+/// runs on the same day, a run's own end-of-run prune therefore deleted
+/// every same-day archive except the first and the last (rootfs/extra_data
+/// captures vanished this way). `prune_within` keeps ALL archives younger
+/// than the window and those do NOT count towards the other keep totals
+/// (borg help text), so 1d makes same-day archives immune to the run's own
+/// prune while leaving the daily/weekly/monthly semantics untouched.
 pub fn prune_args(
     repo: &Path,
     keep_daily: u32,
@@ -495,6 +506,9 @@ pub fn prune_args(
     if keep_monthly > 0 {
         args.push(format!("--keep-monthly={keep_monthly}"));
     }
+    // Same-day safety net — see df7f29:1 above. Not user-configurable on
+    // purpose: it can only ever keep MORE than the retention rules ask for.
+    args.push("--keep-within=1d".into());
     args.push(repo.to_string_lossy().to_string());
     Some(args)
 }
@@ -707,12 +721,20 @@ mod tests {
             !a.iter().any(|x| x.contains("weekly")),
             "zero keeps must be omitted, got {a:?}"
         );
+        // df7f29:1: the same-day safety flag is present even with partial keeps.
+        assert!(
+            a.contains(&"--keep-within=1d".to_string()),
+            "keep-within must always be set, got {a:?}"
+        );
         assert_eq!(*a.last().unwrap(), "/repo");
         // All set → all three flags.
         let b = prune_args(repo, 1, 2, 3).unwrap();
         assert!(b.contains(&"--keep-daily=1".to_string()));
         assert!(b.contains(&"--keep-weekly=2".to_string()));
         assert!(b.contains(&"--keep-monthly=3".to_string()));
+        assert!(b.contains(&"--keep-within=1d".to_string()));
+        // The repo path must remain the LAST argument.
+        assert_eq!(*b.last().unwrap(), "/repo");
     }
 
     #[test]

@@ -349,7 +349,7 @@ pub fn run(plan: &Plan, profile: &Profile, ev: &EventArc, dry_run: bool) -> Resu
                 Ok(true) => emit(
                     ev,
                     &RunEvent::Retained(format!(
-                        "borg prune applied to {}: keep daily {}/weekly {}/monthly {}",
+                        "borg prune applied to {}: keep daily {}/weekly {}/monthly {} + keep-within 1d (same-day safety)",
                         bc.repo.display(),
                         bc.keep_daily,
                         bc.keep_weekly,

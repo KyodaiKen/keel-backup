@@ -126,16 +126,19 @@ echo "$out"
 [ "$out" = "$(cat "$SNAP/hello.txt")" ]; check $? "borg-extracted hello.txt matches original"
 rm -rf "$EXT1"
 
-# --- run 2 (same day → exercises prune keep_daily=1) ------------------------
+# --- run 2 (same day → exercises the keep-within=1d same-day safety net) ----
 sleep 2   # archive names carry seconds — guarantee distinct names
-step "keel run #2 (prune keep_daily=1 should leave exactly 1 archive)"
+step "keel run #2 (keep-within=1d: run 1's archive must SURVIVE, expect 2)"
 "$KEEL" run --profile "$PROFILE" --yes
 check $? "run #2 exit code"
 
 list2=$(BORG_PASSPHRASE="$(cat "$BP")" BORG_RELOCATED_REPO_ACCESS_IS_OK=yes borg list --short "$REPO" 2>/dev/null)
 echo "$list2"
 n2=$(echo "$list2" | grep -c 'live-[0-9]')
-[ "$n2" -eq 1 ]; check $? "exactly 1 archive after prune (keep_daily=1, found $n2)"
+# df7f29:1 — borg's period rules keep only the newest archive per day, so
+# without --keep-within=1d run 2's own prune would delete run 1's same-day
+# archive (keep_daily=1 → exactly 1 left). With the safety flag both survive.
+[ "$n2" -eq 2 ]; check $? "both same-day archives survive prune (keep-within=1d, found $n2)"
 arch2=$(echo "$list2" | grep 'live-[0-9]' | tail -1)
 EXT2="/tmp/keel-borg-ext2"
 rm -rf "$EXT2"; mkdir -p "$EXT2"
