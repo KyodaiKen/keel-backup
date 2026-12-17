@@ -95,21 +95,38 @@ fn snapshot_inner(done: u64, total: Option<u64>, elapsed: Duration) -> StreamPro
     }
 }
 
-/// Text progress bar: `▓` filled, `░` empty, `width` characters wide.
+/// Text progress bar: 8-level partial-block fill (indicatif-style,
+/// cosmetic C#1: `▏▎▍▌▋▊▉█` + empty `░`), `width` characters wide.
 ///
 /// `None` (unknown total — or a source with no live progress signal, like
 /// squashfs/borg) renders all-`▒` indeterminate. Percentage clamps, so an
-/// overshooting stream never paints past the end.
+/// overshooting stream never paints past the end. Resolution is eighths of
+/// a cell, so a 40-cell bar moves in 1.25%-steps instead of 2.5%.
 pub fn bar_glyphs(pct: Option<f64>, width: usize) -> String {
     if width == 0 {
         return String::new();
     }
+    // Eighth-of-a-cell fill ramp: index = filled eighths (1..=8 → █ at 8).
+    const RAMP: [char; 9] = ['░', '▏', '▎', '▍', '▌', '▋', '▊', '▉', '█'];
     match pct {
         None => "▒".repeat(width),
         Some(p) => {
-            let filled = ((p / 100.0) * width as f64).round() as usize;
-            let filled = filled.min(width);
-            "▓".repeat(filled) + &"░".repeat(width - filled)
+            let p = p.clamp(0.0, 100.0);
+            // Total fill in eighths of a cell.
+            let units = (p / 100.0) * width as f64 * 8.0;
+            let full = (units / 8.0).floor() as usize; // whole cells filled
+            let rem = (units - full as f64 * 8.0).round() as usize; // partial cell
+            let mut s = String::with_capacity(width * 3);
+            for i in 0..width {
+                if i < full {
+                    s.push(RAMP[8]);
+                } else if i == full && rem > 0 {
+                    s.push(RAMP[rem.min(8)]);
+                } else {
+                    s.push(RAMP[0]);
+                }
+            }
+            s
         }
     }
 }
@@ -182,12 +199,34 @@ mod tests {
     fn bar_glyphs_fill_empty_and_indeterminate() {
         assert_eq!(bar_glyphs(None, 10), "▒▒▒▒▒▒▒▒▒▒");
         assert_eq!(bar_glyphs(Some(0.0), 10), "░░░░░░░░░░");
-        assert_eq!(bar_glyphs(Some(50.0), 10), "▓▓▓▓▓░░░░░");
-        assert_eq!(bar_glyphs(Some(100.0), 10), "▓▓▓▓▓▓▓▓▓▓");
+        assert_eq!(bar_glyphs(Some(50.0), 10), "█████░░░░░");
+        assert_eq!(bar_glyphs(Some(100.0), 10), "██████████");
         // overshoot clamps — never paints past the end
-        assert_eq!(bar_glyphs(Some(150.0), 4), "▓▓▓▓");
-        // rounding: 49.5% of 10 rounds to 5 filled
-        assert_eq!(bar_glyphs(Some(49.5), 10).matches('▓').count(), 5);
+        assert_eq!(bar_glyphs(Some(150.0), 4), "████");
+        // rounding: 49.5% of 10 = 4.95 cells → fifth cell 95% full rounds
+        // to a full █ (C#1 eighth-resolution)
+        assert_eq!(bar_glyphs(Some(49.5), 10), "█████░░░░░");
+        // 44.4% of 10 = 4.44 cells → 4 full + ▌ (4/8 of the fifth)
+        assert_eq!(bar_glyphs(Some(44.4), 10), "████▌░░░░░");
         assert_eq!(bar_glyphs(Some(50.0), 0), "");
+    }
+
+    #[test]
+    fn bar_glyphs_eighth_resolution() {
+        // 12.5% of 8 cells = exactly 1 full cell
+        assert_eq!(bar_glyphs(Some(12.5), 8), "█░░░░░░░");
+        // 6.25% of 8 cells = ▌ (4/8) in the first cell
+        assert_eq!(bar_glyphs(Some(6.25), 8), "▌░░░░░░░");
+        // every ramp level renders distinctly (C#1: 8 fill levels + empty)
+        let mut seen = std::collections::HashSet::new();
+        for i in 0..=8 {
+            let p = (i as f64 / 8.0) * 100.0 / 8.0; // one-eighth-cell steps on width 8
+            let g = bar_glyphs(Some(p), 8);
+            seen.insert(g);
+        }
+        assert_eq!(seen.len(), 9, "ramp levels must be distinct");
+        // negative/overshoot clamp on both ends
+        assert_eq!(bar_glyphs(Some(-5.0), 4), "░░░░");
+        assert_eq!(bar_glyphs(Some(105.0), 4), "████");
     }
 }

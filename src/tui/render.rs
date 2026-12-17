@@ -172,10 +172,11 @@ pub(crate) fn render_bars(f: &mut Frame, st: &State, area: ratatui::layout::Rect
             None
         };
         let bar = progress::bar_glyphs(live_pct, bar_w);
-        let mut text = format!(" ▸ {name} ");
-        if text.chars().count() > 20 {
-            text = format!(" ▸ {} ", crate::engine::trunc(name, 18));
-        }
+        // C#2: fixed-width label column (21 chars) so every bar starts at
+        // the same column — names truncate to 16, then space-pad.
+        let mut text = format!(" ▸ {} ", crate::engine::trunc(name, 16));
+        let pad = 21usize.saturating_sub(text.chars().count());
+        text.push_str(&" ".repeat(pad));
         text.push_str(&bar);
         match live_pct {
             Some(p) => {
@@ -211,7 +212,10 @@ pub(crate) fn render_bars(f: &mut Frame, st: &State, area: ratatui::layout::Rect
     let done = st.run_done_raw.saturating_add(in_flight);
     let run_pct = progress::pct(done, st.run_total);
     let bar = progress::bar_glyphs(run_pct, bar_w);
+    // C#2: same fixed label column as the per-source bars.
     let mut text = " ▸ RUN TOTAL ".to_string();
+    let pad = 21usize.saturating_sub(text.chars().count());
+    text.push_str(&" ".repeat(pad));
     text.push_str(&bar);
     match run_pct {
         Some(p) => {
