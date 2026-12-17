@@ -343,7 +343,7 @@ fn cmd_doctor() -> Result<()> {
     for c in &caps {
         let mark = if c.applicable { "✓" } else { "✗" };
         let state = if c.applicable {
-            if c.implemented { "ready (Phase 0)" } else { "detected, engine lands Phase 1+" }
+            if c.implemented { "ready" } else { "detected — no engine yet" }
         } else {
             "hidden"
         };

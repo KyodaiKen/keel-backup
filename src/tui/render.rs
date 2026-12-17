@@ -302,7 +302,7 @@ pub(crate) fn render_caps(f: &mut Frame, st: &State, area: ratatui::layout::Rect
     };
     lines.push(Line::styled(format!("status : {verdict}"), Style::default().fg(vcol)));
     lines.push(Line::styled(
-        format!("engine : {}", if c.implemented { "implemented (Phase 0)" } else { "planned (Phase 1+)" }),
+        format!("engine : {}", if c.implemented { "implemented" } else { "planned — no engine yet" }),
         Style::default().fg(Color::Yellow),
     ));
     lines.push(Line::from(Span::raw(" ")));

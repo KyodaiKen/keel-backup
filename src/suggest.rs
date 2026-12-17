@@ -211,7 +211,7 @@ retention:
 /// the P10b warning surfaces that per source+method at plan/run time.
 fn home_cache_excludes_yaml() -> &'static str {
     concat!(
-        "    # P10: caches excluded from this backup (portable `**/` form — tar +\n",
+        "    # caches excluded from this backup (portable `**/` form — tar +\n",
         "    # borg match any path ending in the component, squashfs ladders it).\n",
         "    # ⚠ the btrfs method streams the whole subvolume: excludes are\n",
         "    # IGNORED for btrfs (they still apply to tar/borg/squashfs streams).\n",
