@@ -434,12 +434,7 @@ fn cmd_run(profile_ref: Option<&str>, dry_run: bool, yes: bool, json_events: boo
     // <day>/keel-run.log on the destination. The screen sinks get wrapped
     // below; the global note() seam carries engine detail (borg argv) and
     // failure lines. Best effort — never fails a run.
-    let runlog = Arc::new(Mutex::new(runlog::RunLog::open(
-        Some(pp.as_path()),
-        dry_run,
-        json_events,
-    )));
-    runlog::init_global(runlog.clone());
+    let runlog = runlog::begin(Some(pp.as_path()), dry_run, json_events);
 
     // #02: nothing referenced + no default profile → keel auto-picked the
     // most recently modified named profile. Make that visible (stderr only —

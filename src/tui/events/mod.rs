@@ -18,6 +18,7 @@ use anyhow::{anyhow, Context, Result};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Line;
 use crate::plan::{self, EventArc, RunEvent};
+use crate::runlog;
 use crate::tui::state::State;
 
 pub(crate) fn apply_event(st: &mut State, e: &RunEvent) {
@@ -143,7 +144,7 @@ pub(crate) fn spawn_run(shared: Arc<Mutex<State>>) -> Result<()> {
             return Ok(());
         }
     };
-    let (_pp, prof) = {
+    let (pp, prof) = {
         let st = shared.lock().expect("state lock");
         st.profile.clone().ok_or_else(|| anyhow!("no profile loaded — see the plan tab"))? 
     };
@@ -151,12 +152,19 @@ pub(crate) fn spawn_run(shared: Arc<Mutex<State>>) -> Result<()> {
         let st = shared.lock().expect("state lock");
         st.plan.clone().ok_or_else(|| anyhow!("no plan (source check failed) — see the plan tab"))?
     };
+    // Persistent run log (Kyo, 2026-12-17): this is the already-root,
+    // IN-PROCESS run path — it never goes through `cmd_run`, so it used to
+    // write NO log at all (`sudo keel` + Enter → nothing in /var/log/keel).
+    // Open the log here and wrap the TUI's event sink so every event is
+    // persisted, exactly like the CLI path.
+    let runlog = runlog::begin(Some(pp.as_path()), false, false);
     let s2 = shared.clone();
     let ev: EventArc = Arc::new(Mutex::new(move |e: &RunEvent| {
         if let Ok(mut st) = s2.lock() {
             apply_event(&mut st, e);
         }
     }));
+    let ev = runlog::wrap(ev, runlog.clone());
     let s3 = shared.clone();
     std::thread::spawn(move || {
         // Held until the run thread ends — Drop releases the lock then.
@@ -166,6 +174,11 @@ pub(crate) fn spawn_run(shared: Arc<Mutex<State>>) -> Result<()> {
         // with "run finished with errors ✘ — see log" over an EMPTY log.
         // Capture it; finish_run renders the full context chain.
         let result = plan::run(&p, &prof, &ev, false);
+        if let Err(e) = &result {
+            if let Ok(mut l) = runlog.lock() {
+                l.note(&format!("RUN FAILED: {e:#}"));
+            }
+        }
         if let Ok(mut st) = s3.lock() {
             finish_run(&mut st, &result);
         }

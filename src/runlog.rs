@@ -49,21 +49,42 @@ pub struct RunLog {
     src_start: HashMap<usize, Instant>,
 }
 
-/// Global handle for the `note()` seam (engine detail lines). Set once per
-/// process by `cmd_run`; `None` in every other context (TUI parent, tests).
-static GLOBAL: OnceLock<Arc<Mutex<RunLog>>> = OnceLock::new();
+/// Global handle for the `note()` seam (engine detail lines). The TUI can run
+/// SEVERAL backups in ONE process (the already-root in-process `spawn_run`
+/// path), so this is a REPLACEABLE slot, not a once-latch: every run points
+/// `note()` at its own log. `None` outside a run (idle TUI parent, tests).
+static GLOBAL: OnceLock<Mutex<Option<Arc<Mutex<RunLog>>>>> = OnceLock::new();
 
-/// Install the run log as the global `note()` target (first run wins; a
-/// process only ever runs one backup).
+fn slot() -> &'static Mutex<Option<Arc<Mutex<RunLog>>>> {
+    GLOBAL.get_or_init(|| Mutex::new(None))
+}
+
+/// Install (or replace) the run log as the global `note()` target.
 pub fn init_global(log: Arc<Mutex<RunLog>>) {
-    let _ = GLOBAL.set(log);
+    if let Ok(mut g) = slot().lock() {
+        *g = Some(log);
+    }
+}
+
+/// Open a run log, point the global `note()` seam at it, and hand back the
+/// Arc for sink wrapping. Shared by the CLI (`cmd_run`) AND the TUI's
+/// in-process run (`spawn_run`) so EVERY invocation path persists logs — the
+/// TUI's already-root path used to bypass `cmd_run` entirely and log nothing
+/// (Kyo field report, 2026-12-17).
+pub fn begin(profile: Option<&Path>, dry_run: bool, json_events: bool) -> Arc<Mutex<RunLog>> {
+    let log = Arc::new(Mutex::new(RunLog::open(profile, dry_run, json_events)));
+    init_global(log.clone());
+    log
 }
 
 /// Engine-side detail line (no event semantics): goes to whichever log
-/// files exist. No-op when no run log is installed (tests, TUI parent).
+/// files exist. No-op when no run log is installed (tests, idle TUI).
 pub fn note(s: &str) {
-    if let Some(g) = GLOBAL.get() {
-        if let Ok(mut l) = g.lock() {
+    // Clone the Arc out under the slot lock, drop that lock, THEN touch the
+    // RunLog — lock order is always slot → runlog, never the reverse.
+    let log = slot().lock().ok().and_then(|g| (*g).clone());
+    if let Some(l) = log {
+        if let Ok(mut l) = l.lock() {
             l.note(s);
         }
     }
@@ -506,6 +527,41 @@ mod tests {
         assert!(!left.contains(&"keel-2026-12-00-00-00-00.log".to_string()), "oldest gone");
         assert!(left.contains(&"keel-2026-12-24-00-00-00.log".to_string()), "newest kept");
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn note_follows_the_latest_initialized_log() {
+        // The TUI can run several backups in ONE process (already-root
+        // in-process path), so init_global must REPLACE, not latch —
+        // otherwise run #2's engine notes leak into run #1's log file.
+        let tmp = std::env::temp_dir().join(format!("keel-runlog-note-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let mk = |name: &str| {
+            let f = fs::File::create(tmp.join(name)).unwrap();
+            Arc::new(Mutex::new(RunLog {
+                local: Some(f),
+                local_path: None,
+                dest: None,
+                dest_path: None,
+                banner: "B".into(),
+                start: Instant::now(),
+                dry_run: false,
+                src_start: HashMap::new(),
+            }))
+        };
+        let l1 = mk("one.log");
+        let l2 = mk("two.log");
+        init_global(l1.clone());
+        note("first");
+        init_global(l2.clone()); // re-init = a second run in the same process
+        note("second");
+        let one = read(&tmp.join("one.log"));
+        let two = read(&tmp.join("two.log"));
+        assert!(one.contains("first"), "run #1 note landed in log #1");
+        assert!(!one.contains("second"), "run #2 note must NOT leak into log #1");
+        assert!(two.contains("second"), "after re-init, notes land in log #2");
+        fs::remove_dir_all(&tmp).ok();
     }
 
     #[test]
