@@ -10,7 +10,8 @@
 //! dry-run renderer, so the preview never lies about the run:
 //! `zstd -dc <art> | tar -x -C <target> --numeric-owner` (+ `--same-owner`
 //! when root), squashfs = `mount -o ro,loop` + `rsync -aHAX --numeric-ids`
-//! (unsquashfs only as the non-root fallback), `cp -a <dir>/. <target>/`.
+//! with a no-xattr retry pass (unsquashfs only as the non-root fallback),
+//! `cp -a <dir>/. <target>/`.
 //! The tar pipeline is the restore-direction twin of `engine::tar`'s capture
 //! pipeline (pump thread counting raw bytes).
 //!

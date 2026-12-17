@@ -323,6 +323,11 @@ mod tests {
         assert!(s.contains("keel_sq_mount_rsync() {"));
         assert!(s.contains("mount -t \"$mtype\" -o ro,loop"));
         assert!(s.contains("rsync -aHAX --numeric-ids --no-i-r --info=progress2"));
+        // xattr-failure fallback: a second pass without -X must not abort
+        // (Kyo field report 2026-12-17: security.selinux EOPNOTSUPP on a
+        // live env without an SELinux LSM)
+        assert!(s.contains("retrying WITHOUT extended attributes"));
+        assert!(s.contains("rsync -aHA --numeric-ids --no-i-r --info=progress2"));
     }
 
     #[test]

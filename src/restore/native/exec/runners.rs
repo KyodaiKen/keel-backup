@@ -456,7 +456,11 @@ pub(super) fn run_squashfs(step: &Step, root: bool, mp: &MultiProgress) -> Resul
 
 /// `rsync -aHAX --numeric-ids --no-i-r --info=progress2 <mnt>/ <target>/` with a
 /// byte-counted bar fed from rsync's own progress lines. The mount point is
-/// read-only, so the restore only ADDS files — no --delete.
+/// read-only, so the restore only ADDS files — no --delete. On failure the
+/// pass repeats WITHOUT `-X` (xattr failure — e.g. a live env whose kernel
+/// has no SELinux LSM: security.selinux → EOPNOTSUPP, Kyo field report
+/// 2026-12-17 — must not abort the restore; the first pass copied the data,
+/// the retry is quick and only drops labels).
 fn run_rsync_into(step: &Step, mnt: &Path, bar: &ProgressBar) -> Result<()> {
     let finite = step.raw_total.filter(|t| *t > 0);
     bar.set_style(
@@ -473,14 +477,35 @@ fn run_rsync_into(step: &Step, mnt: &Path, bar: &ProgressBar) -> Result<()> {
         bar.set_length(t);
     }
 
+    let src = format!("{}/", mnt.display());
+    let dst = format!("{}/", step.target.display());
+    let full = ["-aHAX", "--numeric-ids", "--no-i-r", "--info=progress2"];
+    let (ok1, err1) = rsync_pass(bar, &src, &dst, &full)?;
+    if ok1 {
+        return Ok(());
+    }
+    eprintln!(
+        "  note: rsync failed — retrying WITHOUT extended attributes (filesystem may not support SELinux labels; first-boot relabel will fix the root)"
+    );
+    let nox = ["-aHA", "--numeric-ids", "--no-i-r", "--info=progress2"];
+    let (ok2, err2) = rsync_pass(bar, &src, &dst, &nox)?;
+    if !ok2 {
+        bail!("`rsync` from the mounted image failed: {err2}");
+    }
+    Ok(())
+}
+
+/// One rsync pass; drains the progress lines into the bar. Returns
+/// (success, last error line seen on stderr).
+fn rsync_pass(bar: &ProgressBar, src: &str, dst: &str, args: &[&str]) -> Result<(bool, String)> {
+    // --no-i-r: build the full file list BEFORE copying, so the progress2
+    // total is known up front and the percentage never goes backwards (Kyo
+    // field report 2026-12-17: incremental recursion discovers files
+    // mid-copy → % fluctuates/drops).
     let mut rs = Command::new("rsync")
-        // --no-i-r: build the full file list BEFORE copying, so the
-        // progress2 total is known up front and the percentage never goes
-        // backwards (Kyo field report 2026-12-17: incremental recursion
-        // discovers files mid-copy → % fluctuates/drops).
-        .args(["-aHAX", "--numeric-ids", "--no-i-r", "--info=progress2"])
-        .arg(format!("{}/", mnt.display()))
-        .arg(format!("{}/", step.target.display()))
+        .args(args)
+        .arg(src)
+        .arg(dst)
         // `--info=progress2` writes the progress lines to stderr; keeping
         // stdout clean matches the rest of keel's runners.
         .stdin(Stdio::null())
@@ -509,14 +534,14 @@ fn run_rsync_into(step: &Step, mnt: &Path, bar: &ProgressBar) -> Result<()> {
         }
     }
     let st = rs.wait().context("waiting for rsync")?;
-    if !st.success() {
-        bail!(
-            "`rsync` from the mounted image failed ({}): {}",
-            st.code().map(|c| c.to_string()).unwrap_or_default(),
-            last_err
-        );
-    }
-    Ok(())
+    let err = if st.success() {
+        String::new()
+    } else if last_err.is_empty() {
+        format!("exit {}", st.code().map(|c| c.to_string()).unwrap_or_default())
+    } else {
+        last_err
+    };
+    Ok((st.success(), err))
 }
 
 /// Parse rsync's `--info=progress2` line → the transferred-bytes field

@@ -56,7 +56,18 @@ keel_sq_mount_rsync() {
         return $rc
     fi
     mkdir -p "$dst"
-    rsync -aHAX --numeric-ids --no-i-r --info=progress2 "$mnt/" "$dst/" || rc=$?
+    if rsync -aHAX --numeric-ids --no-i-r --info=progress2 "$mnt/" "$dst/"; then
+        rc=0
+    else
+        # xattr failure (e.g. a live env whose kernel has no SELinux LSM:
+        # security.selinux → EOPNOTSUPP) must not abort the restore — the
+        # first pass already copied the data, so the retry without -X is
+        # quick and only drops the labels. SELinux correctness for the root
+        # fs is covered by the /.autorelabel first-boot relabel the script
+        # queues in post-provisioning.
+        echo "  WARN: rsync failed — retrying WITHOUT extended attributes (filesystem may not support SELinux labels; first-boot relabel will fix the root)" >&2
+        rsync -aHA --numeric-ids --no-i-r --info=progress2 "$mnt/" "$dst/" || rc=$?
+    fi
     umount "$mnt" || { echo "  WARN: umount $mnt failed" >&2; rc=1; }
     rmdir "$mnt" 2>/dev/null
     return $rc
