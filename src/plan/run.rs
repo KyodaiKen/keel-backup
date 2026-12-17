@@ -465,9 +465,9 @@ fn source_preflight(
     // ONE SourceTotal per source, before any stream starts: the sum of
     // the per-method estimates, so a source with several packaging
     // methods is weighted by the bytes ALL of them will stream (btrfs +
-    // tar = both). borg has no byte signal (no on_progress, repo-side
-    // dedup) → contributes 0; its chunk of the run-total bar stays
-    // unfilled, honestly.
+    // tar + borg = all three; P9-B: borg got its denominator in
+    // commit 2c51c5c — it streams original_size, and the estimate
+    // mirrors what borg will process).
     let mut est: u64 = 0;
     if has_btrfs {
         // Deterministic exclusion set (keel #10): the tree walk must
@@ -534,6 +534,13 @@ fn source_preflight(
                 xdev: false,
             },
         );
+    }
+    if it.methods.iter().any(|m| m.kind == MethodKind::Borg) {
+        // P9-B: borg's denominator. Unlike the squashfs/du basis, borg
+        // PRUNES its excludes — the estimate prunes them too (the
+        // `**/name` ladder matches at any depth through both the
+        // member-relative and the absolute path form).
+        est += crate::estimate::estimate_borg_bytes(src, &it.excludes);
     }
     emit(ev, &RunEvent::SourceTotal {
         idx: it.idx,
