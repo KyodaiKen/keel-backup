@@ -7,6 +7,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph, Tabs};
 use ratatui::Frame;
 use crate::engine::human;
+use crate::plan::MethodKind;
 use crate::progress;
 use crate::tui::modals::{render_field_editor, render_name_prompt, render_picker, render_switcher};
 use crate::tui::state::{State, TABS};
@@ -385,8 +386,30 @@ pub(crate) fn render_log(f: &mut Frame, st: &mut State, area: ratatui::layout::R
     // live bars for sources still streaming — finite pct/ETA once the
     // preflight estimate is known, count-up otherwise
     for (idx, (raw, written)) in &st.bars {
+        // What `written` MEANS for this source (field-test 250454e follow-up):
+        // borg's streamer reports deduplicated_size — the bytes that land on
+        // the repo after chunk-dedup — while the streamers (btrfs/tar/
+        // squashfs) report compressed output bytes. Label accordingly;
+        // a source mixing borg with streamers gets the neutral "stored".
+        let item = st
+            .plan
+            .as_ref()
+            .and_then(|p| p.items.iter().find(|it| it.idx == *idx));
+        let borg = item
+            .map(|it| it.methods.iter().any(|m| m.kind == MethodKind::Borg))
+            .unwrap_or(false);
+        let streamer = item
+            .map(|it| it.methods.iter().any(|m| m.kind != MethodKind::Borg))
+            .unwrap_or(false);
+        let label = if borg && streamer {
+            "stored"
+        } else if borg {
+            "dedup"
+        } else {
+            "compressed"
+        };
         let mut text = format!(
-            "   … source #{idx}: {} raw → {} compressed",
+            "   … source #{idx}: {} raw → {} {label}",
             human(*raw),
             human(*written)
         );
