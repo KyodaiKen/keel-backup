@@ -585,6 +585,24 @@ pub(crate) fn run_loop(
                         st.field_editor = None;
                         st.msg = "settings editor closed".into();
                     }
+                    // Save/reload FROM WITHIN the editor (Kyo 2026-12-17 #4:
+                    // the apply line and the editor footer both say "[s]
+                    // saves, [r] reloads" — but the editor swallowed every
+                    // key, so the promised keys did nothing and the edit
+                    // looked lost). s writes to disk, the editor stays open;
+                    // r reloads from disk (reload() closes the editor —
+                    // existing semantics: the loaded fields belong to the
+                    // profile being replaced).
+                    KeyCode::Char('s') | KeyCode::Char('S') => {
+                        if !st.running {
+                            save_profile(&mut st);
+                        }
+                    }
+                    KeyCode::Char('r') | KeyCode::Char('R') => {
+                        if !st.running {
+                            st.reload();
+                        }
+                    }
                     _ => {}
                 }
             }
