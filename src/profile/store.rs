@@ -7,22 +7,42 @@ use std::path::{Path, PathBuf};
 use super::schema::Profile;
 use super::sources::SourceSpec;
 
-/// Home dirs to search for profiles: `$HOME` first, then — when running
-/// under sudo (HOME is the target user's, usually /root) — the invoking
-/// user's home, so `sudo keel run` still finds the operator's profiles.
+/// Home dirs to search for profiles. Under sudo the INVOKING user's home
+/// comes first, then `$HOME` (the target user's, usually /root): keel's
+/// config belongs to whoever STARTED keel — `sudo keel` must find the
+/// operator's profiles, and new profiles save there too, NOT into /root
+/// (bug 20a7115:4 — profiles created under sudo landed in
+/// /root/.config/keel/profiles). Only a genuine root run (no SUDO_USER, or
+/// SUDO_USER=root, or an unresolvable user) keeps `$HOME` alone.
 fn profile_homes() -> Vec<PathBuf> {
+    profile_homes_for(
+        std::env::var_os("HOME")
+            .as_deref()
+            .filter(|h| !h.is_empty())
+            .map(Path::new),
+        std::env::var("SUDO_USER").ok().as_deref(),
+        &user_home_via_getent,
+    )
+}
+
+/// Pure seam for [`profile_homes`]: given the env's HOME, SUDO_USER and a
+/// user→home resolver (getent in production), the home list with the
+/// invoking user's home FIRST under sudo. Tests pin the order here.
+fn profile_homes_for(
+    home: Option<&Path>,
+    sudo_user: Option<&str>,
+    resolve: &dyn Fn(&str) -> Option<PathBuf>,
+) -> Vec<PathBuf> {
     let mut homes: Vec<PathBuf> = Vec::new();
-    if let Some(h) = std::env::var_os("HOME") {
-        homes.push(PathBuf::from(h));
+    if let Some(user) = sudo_user.filter(|u| !u.is_empty() && *u != "root") {
+        if let Some(hb) = resolve(user) {
+            homes.push(hb);
+        }
     }
-    if let Some(user) = std::env::var("SUDO_USER")
-        .ok()
-        .filter(|u| !u.is_empty() && u != "root")
-    {
-        if let Some(hb) = user_home_via_getent(&user) {
-            if !homes.contains(&hb) {
-                homes.push(hb);
-            }
+    if let Some(h) = home {
+        let hp = h.to_path_buf();
+        if !homes.contains(&hp) {
+            homes.push(hp);
         }
     }
     homes
@@ -129,10 +149,11 @@ pub fn list_available() -> Vec<ProfileEntry> {
     out
 }
 
-/// The default profile path for this user: `$HOME/.config/keel/profile.yaml`
-/// (first home from [`profile_homes`]). Where a seeded onboarding profile
-/// (keel #14) saves when no profile file existed yet — and where
-/// [`resolve_path`] falls back to when nothing else is given.
+/// The default profile path for this user: `<first home from
+/// [`profile_homes`]>/.config/keel/profile.yaml` — under sudo the invoking
+/// user's home, so an onboarding seed (keel #14) never lands in /root
+/// (bug 20a7115:4). Also where [`resolve_path`] falls back to when
+/// nothing else is given.
 pub fn default_path() -> PathBuf {
     profile_homes()
         .into_iter()
@@ -142,8 +163,9 @@ pub fn default_path() -> PathBuf {
 }
 
 /// The path a named profile (#18) saves to: `<first home>/.config/keel/
-/// profiles/<name>.yaml`. Mirrors [`default_path`]'s home selection, so a
-/// created profile lands where [`resolve_path`] / [`list_available`] look.
+/// profiles/<name>.yaml`. Mirrors [`default_path`]'s home selection — under
+/// sudo the INVOKING user's home (bug 20a7115:4) — so a created profile
+/// lands where [`resolve_path`] / [`list_available`] look, not in /root.
 pub fn named_path(name: &str) -> PathBuf {
     profile_homes()
         .into_iter()
@@ -395,6 +417,53 @@ sources:
 "#;
         let p: Profile = serde_yaml::from_str(other).unwrap();
         assert!(!root_source_without_gpt(&p));
+    }
+
+    #[test]
+    fn profile_homes_puts_invoking_user_first_under_sudo() {
+        // Bug 20a7115:4 — under sudo, HOME is /root but keel's config
+        // belongs to whoever started it. The FIRST home is where new
+        // profiles save (default_path/named_path) and where lookups find
+        // them first.
+        let resolve = |u: &str| match u {
+            "kyo" => Some(PathBuf::from("/home/kyo")),
+            _ => None,
+        };
+        // sudo kyo: invoking user first, /root second (still searched).
+        assert_eq!(
+            profile_homes_for(Some(Path::new("/root")), Some("kyo"), &resolve),
+            vec![PathBuf::from("/home/kyo"), PathBuf::from("/root")]
+        );
+        // Genuine root run (no SUDO_USER) → $HOME alone.
+        assert_eq!(
+            profile_homes_for(Some(Path::new("/root")), None, &resolve),
+            vec![PathBuf::from("/root")]
+        );
+        // root elevating further (SUDO_USER=root) → $HOME alone.
+        assert_eq!(
+            profile_homes_for(Some(Path::new("/root")), Some("root"), &resolve),
+            vec![PathBuf::from("/root")]
+        );
+        // Unresolvable sudo user (getent miss) → fall back to $HOME.
+        assert_eq!(
+            profile_homes_for(Some(Path::new("/root")), Some("ghost"), &resolve),
+            vec![PathBuf::from("/root")]
+        );
+        // Empty SUDO_USER → same as no SUDO_USER.
+        assert_eq!(
+            profile_homes_for(Some(Path::new("/home/kyo")), Some(""), &resolve),
+            vec![PathBuf::from("/home/kyo")]
+        );
+        // Dedupe when HOME already IS the invoking user's home.
+        assert_eq!(
+            profile_homes_for(Some(Path::new("/home/kyo")), Some("kyo"), &resolve),
+            vec![PathBuf::from("/home/kyo")]
+        );
+        // No HOME at all → just the resolved sudo home.
+        assert_eq!(
+            profile_homes_for(None, Some("kyo"), &resolve),
+            vec![PathBuf::from("/home/kyo")]
+        );
     }
 
     #[test]
