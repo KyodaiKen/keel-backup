@@ -89,8 +89,16 @@ enum Cmd {
     /// Interactive TUI
     Tui,
     /// Restore one backup day — write a self-contained RESTORE.sh (default),
-    /// or plan + execute natively (--native)
+    /// or plan + execute natively (--native); --scan lists the day dirs
+    /// under a backup root instead
     Restore {
+        /// List the backup days under a backup root (P9 day scan — the
+        /// ISO front door: on a live image there is no cwd day dir, so
+        /// point this at the backup SSD's mount and keel lists every day
+        /// dir it finds, newest first). Lists and exits; no other restore
+        /// flag may be combined with it.
+        #[arg(long, value_name = "ROOT")]
+        scan: Option<std::path::PathBuf>,
         /// Day dir (…/YYYY-MM-DD) — or its manifest.yaml — or any dir inside it
         #[arg(long)]
         day: Option<std::path::PathBuf>,
@@ -144,9 +152,10 @@ fn main() -> Result<()> {
         Some(Cmd::Run { dry_run, yes, json_events }) => {
             cmd_run(cli.profile.as_deref(), dry_run, yes, json_events)
         }
-        Some(Cmd::Restore { day, out, emit_script, native, target_dir, source, method, selection, yes }) => {
+        Some(Cmd::Restore { scan, day, out, emit_script, native, target_dir, source, method, selection, yes }) => {
             cmd_restore(&RestoreArgs {
                 profile: cli.profile.as_deref(),
+                scan: scan.as_deref(),
                 day: day.as_deref(),
                 out: out.as_deref(),
                 emit_script,
@@ -161,9 +170,10 @@ fn main() -> Result<()> {
     }
 }
 
-/// One `keel restore` invocation — script mode (default) or native.
+/// One `keel restore` invocation — day scan, script mode (default) or native.
 struct RestoreArgs<'a> {
     profile: Option<&'a str>,
+    scan: Option<&'a std::path::Path>,
     day: Option<&'a std::path::Path>,
     out: Option<&'a std::path::Path>,
     emit_script: bool,
@@ -205,6 +215,26 @@ fn cmd_restore(a: &RestoreArgs) -> Result<()> {
     // Flag validation: the two modes are mutually exclusive, and the
     // native-only flags mean nothing without --native (never silently
     // ignored).
+    if a.scan.is_some() {
+        // --scan lists day dirs and exits — it is not a restore mode, so
+        // no other restore flag may ride along (never silently ignored).
+        for (flag, given) in [
+            ("--day", a.day.is_some()),
+            ("--native", a.native),
+            ("--emit-script", a.emit_script),
+            ("--out", a.out.is_some()),
+            ("--target-dir", a.target_dir.is_some()),
+            ("--source", a.source.is_some()),
+            ("--method", a.method.is_some()),
+            ("--selection", a.selection.is_some()),
+            ("--yes", a.yes),
+        ] {
+            if given {
+                bail!("{flag} cannot be combined with --scan — --scan only lists day dirs");
+            }
+        }
+        return cmd_restore_scan(a.scan.expect("checked above"));
+    }
     if a.native && a.emit_script {
         bail!("--native and --emit-script are mutually exclusive — pick one mode");
     }
@@ -242,6 +272,46 @@ fn cmd_restore(a: &RestoreArgs) -> Result<()> {
     println!();
     println!("  sanity check:  bash -n {}", out.display());
     println!("  on the live image (as root):\n    cd {}\n    ./RESTORE.sh --disk /dev/<target-disk> [--yes]", day.display());
+    Ok(())
+}
+
+/// P9 day scan: list the keel day dirs under a backup root, newest first.
+/// The ISO front door — on a live image keel has no cwd day dir, so the
+/// backup SSD's mount is the entry point and the scan finds the days.
+fn cmd_restore_scan(root: &std::path::Path) -> Result<()> {
+    let days = restore::scan::scan_backups(root)?;
+    println!("backup root : {}", root.display());
+    if days.is_empty() {
+        println!(
+            "no keel day dirs found (searching for manifest.yaml, max depth {})",
+            restore::scan::MAX_DEPTH
+        );
+        return Ok(());
+    }
+    println!("found {} day dir(s), newest first:\n", days.len());
+    for (i, d) in days.iter().enumerate() {
+        let completed = d.completed_utc.as_deref().unwrap_or("?");
+        let host = d.host.as_deref().unwrap_or("?");
+        let state = match d.complete {
+            Some(true) => "complete",
+            Some(false) => "INCOMPLETE",
+            None => "manifest unreadable",
+        };
+        let sources = match d.source_count {
+            Some(n) => format!("{n} source(s)"),
+            None => "? sources".to_string(),
+        };
+        println!(
+            "  {:>2}. {}  {}  {}  {}  {}",
+            i + 1,
+            completed,
+            host,
+            state,
+            sources,
+            d.day_dir.display()
+        );
+    }
+    println!("\nrestore one with: keel restore --day <path> [--native]");
     Ok(())
 }
 

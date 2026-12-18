@@ -20,6 +20,7 @@ mod gen;
 mod helpers;
 mod model;
 pub(crate) mod native;
+pub(crate) mod scan;
 
 pub use gen::generate;
 pub(crate) use native::load_day;
