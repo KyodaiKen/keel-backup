@@ -15,11 +15,12 @@ pub(crate) fn bash_mount_os(ctx: &GenCtx) -> String {
             "mkdir -p \"$MROOT/boot\"\nmount \"${{DISK}}p{num}\" \"$MROOT/boot\"\n"
         ));
     }
-    if let Some(num) = ctx.efi_num {
-        mount_extra.push_str(&format!(
-            "mkdir -p \"$MROOT/boot/efi\"\nmount \"${{DISK}}p{num}\" \"$MROOT/boot/efi\"\n"
-        ));
-    }
+    // The ESP mount is NOT here: it belongs AFTER the /boot content restore
+    // (field bug 2026-12-18 — the /boot archive carries the `boot/efi`
+    // mountpoint dir with its SELinux xattr; restoring it onto an
+    // already-mounted vfat fails ENOTSUP -> borg exit 1 -> set -e killed
+    // the script). The boot section emits the mount right before the
+    // /boot/efi content block.
 
     // Step 7: preserve the captured subvolume name for the OS root. A named
     // subvolume is received into a scratch top-level mount, renamed to the
@@ -172,18 +173,19 @@ mount \"${{DISK}}p{rootnum}\" \"$MROOT\"
             // (BORG_REPO/BORG_ARCHIVE are set in the confirm section, where
             // the passphrase is requested too). `borg extract` has NO -C
             // (verified against borg 1.4.5): it extracts into the cwd.
-            // keel/3 trees were captured from a read-only snapshot → exactly
-            // one top-level component in the archive → strip it so the
-            // contents land directly in the OS root. keel/2 (no kind:) has
-            // an unknown archive shape → extract as-is and say so.
+            // The archive stores the FULL capture path, so strip = the
+            // snapshot path's component count (`/.keel-rootfs` -> 1,
+            // `/mnt/.keel-x` -> 2) unpacks the contents directly into the
+            // OS root. keel/2 (no kind:) has an unknown archive shape ->
+            // extract as-is and say so.
             let (_repo, _archive, strip) = ctx.os_borg.as_ref().expect("borg engine carries repo+archive");
-            let strip_flag = if *strip { " --strip-components 1" } else { "" };
-            let k2_note = if *strip { "" } else {
+            let strip_flag = if *strip > 0 { format!(" --strip-components {strip}") } else { String::new() };
+            let k2_note = if *strip > 0 { "" } else {
                 "  # keel/2 manifest — archive shape unknown, extracting as-is\n"
             };
             format!(
                 "if [ ! -d \"$BORG_REPO\" ]; then\n
-echo \"  the borg repo $BORG_REPO is not visible — is the backup disk mounted where the source system had it? (edit BORG_REPO in this script if not)\"\nfalse\nfi\n{note}# --bypass-lock only when the repo sits on the read-only discovery\n# mount (/mnt/keel-borg): borg's lock check fails on a write-protected\n# repo dir even for reads (verified borg 1.4.5). A rw-mounted repo keeps\n# the normal lock semantics.\nBYP=\"\"; case \"$BORG_REPO\" in /mnt/keel-borg/*) BYP=\"--bypass-lock\";; esac\ncd \"{cdtgt}\"\nborg extract $BYP --progress \"$BORG_REPO::$BORG_ARCHIVE\"{strip}\ncd /
+echo \"  the borg repo $BORG_REPO is not visible — is the backup disk mounted where the source system had it? (edit BORG_REPO in this script if not)\"\nfalse\nfi\n{note}# --bypass-lock only when the repo sits on the read-only discovery\n# mount (/mnt/keel-borg): borg's lock check fails on a write-protected\n# repo dir even for reads (verified borg 1.4.5). A rw-mounted repo keeps\n# the normal lock semantics.\nBYP=\"\"; case \"$BORG_REPO\" in /mnt/keel-borg/*) BYP=\"--bypass-lock\";; esac\ncd \"{cdtgt}\"\nborg extract $BYP --progress \"$BORG_REPO::$BORG_ARCHIVE\"{strip} || {{ rc=$?; [ \"$rc\" = 1 ] || exit \"$rc\"; echo \"  ⚠ borg finished the OS archive with warnings (exit 1) — data extracted; attributes the target filesystem cannot hold were skipped\" >&2; }}\ncd /
 ",
                 note = k2_note,
                 strip = strip_flag,

@@ -56,6 +56,10 @@ pub(crate) struct NativeMethod {
     pub(crate) repo: Option<String>,
     /// borg only: archive name inside the repo.
     pub(crate) archive: Option<String>,
+    /// borg only: the manifest's recorded snapshot path — the archive
+    /// stores the FULL capture path, so its component count is the
+    /// `--strip-components` value for the extract (field bug 2026-12-18).
+    pub(crate) snapshot: Option<String>,
     /// Manifest error text when `ok` is false.
     pub(crate) error: Option<String>,
     /// Raw bytes the method captured (manifest `raw_bytes`) — the executor
@@ -189,6 +193,7 @@ fn load_method(day_dir: &Path, m: &MMethod) -> NativeMethod {
         payload_present,
         repo,
         archive: m.archive.clone(),
+        snapshot: m.snapshot.clone(),
         error: m.error.clone(),
         raw_bytes: m.raw_bytes,
     }

@@ -27,6 +27,33 @@ pub(crate) struct MMethod {
     /// restore's finite progress bar. keel/2 manifests lack it (default).
     #[serde(default)]
     pub(crate) raw_bytes: Option<u64>,
+    /// keel/3 borg: the snapshot/capture path handed to `borg create`.
+    /// The archive stores FULL paths (leading slash stripped — verified
+    /// borg 1.4.5), so the number of leading components to strip on
+    /// extract equals the number of components of this path
+    /// (`/boot/efi` → 2, `/.keel-rootfs` → 1). Kyo field bug 2026-12-18:
+    /// a hardcoded strip-1 nested the ESP as `efi/efi/...`.
+    #[serde(default)]
+    pub(crate) snapshot: Option<String>,
+}
+
+/// Leading path components a borg archive stores for one capture: the
+/// snapshot path's components (empty segments ignored; a bare `/` or an
+/// empty string falls back to 1). keel/2 (kind `""`) → 0 = unknown
+/// archive shape, extract as-is. keel/3 without a recorded snapshot
+/// falls back to 1 (the pre-field-fix behavior — snapshots were always
+/// single-component until multi-level capture paths existed).
+pub(crate) fn borg_strip_components(kind: &str, snapshot: Option<&str>) -> usize {
+    if kind.is_empty() {
+        return 0;
+    }
+    match snapshot {
+        Some(p) => {
+            let n = p.split('/').filter(|c| !c.is_empty()).count();
+            if n == 0 { 1 } else { n }
+        }
+        None => 1,
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]

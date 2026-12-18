@@ -46,8 +46,17 @@ pub(crate) fn bash_head(ctx: &GenCtx) -> String {
     s.push_str("    for (i = 1; i <= n; i++) if (seg[i] != \"\") cur = seg[i]\n");
     s.push_str("    if (cur != \"\") print cur\n");
     s.push_str("}'\n");
+    // Field bug 2026-12-18 (log tail lost): the tee→awk pipeline BLOCK-
+    // BUFFERED its file writes, so when the script died the tail — including
+    // the FATAL line — was still sitting in the pipe buffer and lost when
+    // the target shut down to move the SSD. stdbuf makes both stages
+    // line-buffered when present; the EXIT trap appends the exit marker
+    // DIRECTLY to the log (a shell redirect, unbuffered, no pipeline in
+    // between), so the log ALWAYS ends with the failure point.
+    s.push_str("command -v stdbuf >/dev/null 2>&1 && KBUF=\"stdbuf -oL\" || KBUF=\"\"\n");
     s.push_str("if [ -w . ]; then\n");
-    s.push_str("    exec > >(tee >(awk \"$KEEL_AWK_FILTER\" >> \"$PWD/restore.log\")) 2> >(tee >(awk \"$KEEL_AWK_FILTER\" >> \"$PWD/restore.log\") >&2)\n");
+    s.push_str("    trap 'st=$?; echo \"── keel restore exited (status $st; last command: ${BASH_COMMAND})\" >> \"$PWD/restore.log\"' EXIT\n");
+    s.push_str("    exec > >($KBUF tee >($KBUF awk \"$KEEL_AWK_FILTER\" >> \"$PWD/restore.log\")) 2> >($KBUF tee >($KBUF awk \"$KEEL_AWK_FILTER\" >> \"$PWD/restore.log\") >&2)\n");
     s.push_str("    echo \"logging this run to $PWD/restore.log (progress lines stripped)\"\n");
     s.push_str("else\n");
     s.push_str("    echo \"note: day dir is not writable — no restore.log will be written\" >&2\n");

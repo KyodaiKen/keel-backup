@@ -94,9 +94,10 @@ pub enum AuxPlan {
         /// restore time when the backup disk is mounted elsewhere).
         repo: String,
         archive: String,
-        /// keel/3 tree captures store paths with exactly one leading
-        /// component (the snapshot path) → strip it on extract.
-        strip: bool,
+        /// Leading path components to strip on extract (the snapshot
+        /// path's component count — `/.keel-rootfs` → 1, `/mnt/.keel-x` →
+        /// 2, `/boot/efi` → 2). 0 = keel/2, unknown shape, extract as-is.
+        strip: usize,
         /// Subvolume name to create on the OS disk (fstab mounts by it).
         subvol: String,
     },
@@ -109,7 +110,8 @@ pub enum AuxPlan {
         source: String,
         repo: String,
         archive: String,
-        strip: bool,
+        /// Leading path components to strip on extract (see IntoRootBorg).
+        strip: usize,
         uuid: String,
         label: Option<String>,
         members: usize,
@@ -125,7 +127,8 @@ pub enum AuxPlan {
         source: String,
         repo: String,
         archive: String,
-        strip: bool,
+        /// Leading path components to strip on extract (see IntoRootBorg).
+        strip: usize,
         /// Path relative to `$MROOT` (e.g. `/srv` → `srv`).
         target: String,
     },
@@ -137,7 +140,8 @@ pub enum AuxPlan {
         source: String,
         repo: String,
         archive: String,
-        strip: bool,
+        /// Leading path components to strip on extract (see IntoRootBorg).
+        strip: usize,
         fstype: String,
         uuid: String,
         label: Option<String>,
@@ -153,9 +157,11 @@ pub enum AuxPlan {
 /// (repo, archive, strip) of the first successful borg method of a source —
 /// the aux borg placement fallback (field bug 2026-12-18). The repo is
 /// normalized (clean_repo): a trailing-slash path breaks the RESTORE.sh
-/// basename derivation. `strip` mirrors the OS borg path: keel/3 tree
-/// captures carry exactly one leading component (the snapshot path).
-fn pick_borg(s: &MSource) -> Option<(String, String, bool)> {
+/// basename derivation. `strip` = the snapshot path's component count
+/// (the archive stores full paths — `/mnt/.keel-x` needs strip 2, a
+/// hardcoded 1 nested the contents one level too deep; Kyo field bug
+/// 2026-12-18).
+fn pick_borg(s: &MSource) -> Option<(String, String, usize)> {
     s.methods
         .iter()
         .find(|m| m.ok && m.engine == "borg" && m.repo.is_some() && m.archive.is_some())
@@ -163,7 +169,7 @@ fn pick_borg(s: &MSource) -> Option<(String, String, bool)> {
             (
                 crate::manifest::clean_repo(m.repo.as_deref().unwrap()),
                 m.archive.clone().unwrap(),
-                !s.kind.is_empty(),
+                crate::restore::model::borg_strip_components(&s.kind, m.snapshot.as_deref()),
             )
         })
 }
@@ -251,7 +257,7 @@ pub fn plan_aux(entries: &[MSource], root_uuid: Option<&str>) -> Vec<AuxPlan> {
                                     Some(sv) => out.push(AuxPlan::Manual {
                                         name: s.name.clone(),
                                         source: s.source.clone(),
-                                        reason: format!("nested subvolume path '{sv}' — create the subvolume chain manually, then `borg extract --strip-components 1` the archive into it"),
+                                        reason: format!("nested subvolume path '{sv}' — create the subvolume chain manually, then `borg extract --strip-components N` (N = the capture path's component count) the archive into it"),
                                     }),
                                     None => out.push(AuxPlan::Manual {
                                         name: s.name.clone(),
@@ -672,11 +678,36 @@ mod tests {
             AuxPlan::FreshFsBorg { repo, archive, strip, subvol, data_raid, .. } => {
                 assert_eq!(repo, "/mnt/backup/borg-test", "repo normalized (clean_repo)");
                 assert_eq!(archive, "test-data-2026");
-                assert!(strip, "kind: tree → strip the leading snapshot component");
+                assert_eq!(*strip, 1, "keel/3 tree, no snapshot recorded → legacy strip-1 fallback");
                 assert!(subvol.is_none());
                 assert_eq!(data_raid.as_deref(), Some("raid0"));
             }
             other => panic!("expected FreshFsBorg, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn plan_aux_borg_strip_follows_snapshot_path_components() {
+        // Field bug 2026-12-18 (latent): borg archives store the FULL
+        // capture path — `/mnt/.keel-mnt_data` has TWO components, so a
+        // hardcoded strip-1 nested the contents one level too deep (the
+        // ESP `/boot/efi` case: `efi/efi/...` → unbootable ESP).
+        let fs = btrfs_fs("4e9169ee-0de2-4cb8-bab9-a1b109ea26cc", vec![fs_member("/dev/nvme0n1")], None, None);
+        let mut s = borg_src("data", "/mnt/data", Some(fs), None, "/mnt/backup/borg-test", "test-data");
+        s.methods[0].snapshot = Some("/mnt/.keel-mnt_data".into());
+        let plans = plan_aux(&[s], Some(ROOT_UUID));
+        match &plans[0] {
+            AuxPlan::FreshFsBorg { strip, .. } => assert_eq!(*strip, 2, "2-component snapshot path → strip 2"),
+            other => panic!("expected FreshFsBorg, got {other:?}"),
+        }
+        // Single-component snapshot → strip 1 (the rootfs/home case).
+        let fs2 = btrfs_fs(ROOT_UUID, vec![fs_member("/dev/nvme1n1p3")], None, None);
+        let mut s2 = borg_src("home", "/home", Some(fs2), Some("home"), "/mnt/backup/borg-test", "test-home");
+        s2.methods[0].snapshot = Some("/.keel-home".into());
+        let plans2 = plan_aux(&[s2], Some(ROOT_UUID));
+        match &plans2[0] {
+            AuxPlan::IntoRootBorg { strip, .. } => assert_eq!(*strip, 1),
+            other => panic!("expected IntoRootBorg, got {other:?}"),
         }
     }
 
@@ -747,7 +778,7 @@ mod tests {
             AuxPlan::IntoRootFsBorg { target, repo, strip, .. } => {
                 assert_eq!(target, "srv");
                 assert_eq!(repo, "/mnt/backup/borg");
-                assert!(strip);
+                assert_eq!(*strip, 1);
             }
             other => panic!("expected IntoRootFsBorg, got {other:?}"),
         }

@@ -321,13 +321,13 @@ pub(super) fn run_borg(step: &Step, mp: &MultiProgress) -> Result<()> {
     let repo = step.repo.as_deref().context("no repo for borg step")?;
     let archive = step.archive.as_deref().context("no archive for borg step")?;
 
-    // keel/3 trees are captured as a read-only snapshot (/.keel-<name>-<ts>),
-    // so the archive holds exactly ONE top-level component — strip it so the
-    // contents land directly in the target. keel/2 (no kind) has an unknown
-    // archive shape → extract as-is and warn (before the bar: stderr is the
-    // spinner's surface too).
-    let strip = !step.kind.is_empty();
-    if !strip {
+    // The archive stores the FULL capture path, so strip = the snapshot
+    // path's component count (`/.keel-rootfs` → 1, `/mnt/.keel-x` → 2;
+    // field bug 2026-12-18) unpacks the contents directly into the target.
+    // keel/2 (no kind) has an unknown archive shape → extract as-is and
+    // warn (before the bar: stderr is the spinner's surface too).
+    let strip = step.strip;
+    if strip == 0 {
         eprintln!(
             "warning: '{}' has no kind (keel/2 manifest) — borg archive shape unknown, \
              extracting as-is; contents may land nested in the target",
@@ -346,8 +346,8 @@ pub(super) fn run_borg(step: &Step, mp: &MultiProgress) -> Result<()> {
 
     let mut cmd = Command::new("borg");
     cmd.arg("extract").arg("--progress").arg(format!("{repo}::{archive}"));
-    if strip {
-        cmd.arg("--strip-components").arg("1");
+    if strip > 0 {
+        cmd.arg("--strip-components").arg(strip.to_string());
     }
     cmd.current_dir(&step.target)
         .stdout(Stdio::null())
@@ -411,6 +411,19 @@ pub(super) fn run_borg(step: &Step, mp: &MultiProgress) -> Result<()> {
     let err = tail.lock().unwrap().clone();
     bar.finish_and_clear();
     if !st.success() {
+        // borg exit 1 = EXIT_WARNING: the archive WAS extracted, but some
+        // attributes the target filesystem cannot hold were skipped (field
+        // bug 2026-12-18: the /boot archive carries the boot/efi
+        // mountpoint's SELinux xattr; setting it on vfat fails ENOTSUP).
+        // Data is on disk — warn loudly, keep going. >= 2 stays fatal.
+        if st.code() == Some(1) {
+            eprintln!(
+                "warning: `borg extract {repo}::{archive}` finished with warnings (exit 1) — \
+                 data extracted; attributes the target filesystem cannot hold were skipped{}",
+                if err.trim().is_empty() { String::new() } else { format!(": {}", err.trim()) }
+            );
+            return Ok(());
+        }
         bail!(
             "`borg extract {repo}::{archive}` failed ({}): {}",
             st.code().map(|c| c.to_string()).unwrap_or_default(),

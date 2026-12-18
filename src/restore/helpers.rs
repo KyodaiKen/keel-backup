@@ -131,13 +131,15 @@ keel_borg_find_repo() {
 }
 
 # extract one borg tree archive into a destination directory.
-# $1=captured repo  $2=archive  $3=strip (1|0)  $4=destination dir
-# borg stores keel/3 tree captures with exactly one leading component (the
-# snapshot path, leading slash stripped — verified borg 1.4.5), so strip=1
-# unpacks the tree's CONTENTS into $dst. The repo is resolved per call: the
-# captured path when mounted, else re-discovered (the confirm section's
-# discovery may have left the disk mounted ro at /mnt/keel-borg, which the
-# mount scan finds immediately).
+# $1=captured repo  $2=archive  $3=strip (numeric N; 0 = extract as-is)
+# $4=destination dir
+# borg stores keel/3 tree captures with the FULL capture path as leading
+# components (the snapshot path, leading slash stripped — verified borg
+# 1.4.5), so strip = the component count (`/.keel-rootfs` → 1,
+# `/mnt/.keel-x` → 2, `/boot/efi` → 2) unpacks the tree's CONTENTS into
+# $dst. The repo is resolved per call: the captured path when mounted, else
+# re-discovered (the confirm section's discovery may have left the disk
+# mounted ro at /mnt/keel-borg, which the mount scan finds immediately).
 keel_borg_place() {
     local cap="$1" archive="$2" strip="$3" dst="$4" repo byp=""
     if [ -d "$cap" ]; then
@@ -153,11 +155,19 @@ keel_borg_place() {
     # (verified borg 1.4.5). A rw-mounted repo keeps normal lock semantics.
     case "$repo" in /mnt/keel-borg/*) byp="--bypass-lock";; esac
     mkdir -p "$dst"
-    if [ "$strip" = "1" ]; then
-        (cd "$dst" && borg extract $byp --progress --strip-components 1 "$repo::$archive")
-    else
-        (cd "$dst" && borg extract $byp --progress "$repo::$archive")
-    fi
+    local strip_args=""
+    [ "$strip" = "0" ] || strip_args="--strip-components $strip"
+    # borg exit 1 = EXIT_WARNING: the archive was extracted, but some
+    # attributes the target filesystem cannot hold were skipped (field bug
+    # 2026-12-18: the /boot archive carries the boot/efi mountpoint's
+    # SELinux xattr; setting it on vfat fails ENOTSUP → borg exit 1 →
+    # `set -e` killed the script). Data is on disk — warn loudly, keep
+    # going. Anything >= 2 is a real error and stays fatal.
+    (cd "$dst" && borg extract $byp --progress $strip_args "$repo::$archive") || {
+        rc=$?
+        [ "$rc" = 1 ] || return "$rc"
+        echo "  ⚠ borg finished '$archive' with warnings (exit 1) — data extracted; some attributes the target filesystem cannot hold were skipped" >&2
+    }
 }
 "#;
 

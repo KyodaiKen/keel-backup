@@ -132,17 +132,18 @@ fn would_run(m: &NativeMethod, src: &NativeSource, target: &str) -> String {
             // extracts into the cwd — the runner sets current_dir, so the
             // plan shows the cd shape, never a fictional flag.
             //
-            // keel/3 trees are captured as a read-only snapshot
-            // (/.keel-<name>-<ts>), so the archive holds exactly ONE
-            // top-level component — strip it so the contents land directly
-            // in the target. keel/2 (no kind:) has an unknown archive shape
-            // → extract as-is and say so.
+            // The archive stores the FULL capture path, so strip = the
+            // snapshot path's component count (`/.keel-rootfs` → 1,
+            // `/mnt/.keel-x` → 2; field bug 2026-12-18) unpacks the
+            // contents directly into the target. keel/2 (no kind:) has an
+            // unknown archive shape → extract as-is and say so.
+            let strip = crate::restore::model::borg_strip_components(&src.kind, m.snapshot.as_deref());
             let mut cmd = format!("cd {target} && borg extract --progress {repo}::{arch}");
-            if !src.kind.is_empty() {
-                cmd.push_str(" --strip-components 1");
+            if strip > 0 {
+                cmd.push_str(&format!(" --strip-components {strip}"));
             }
             cmd.push_str("  # needs BORG_PASSPHRASE or BORG_PASSCOMMAND in the environment");
-            if src.kind.is_empty() {
+            if strip == 0 {
                 cmd.push_str("; keel/2 manifest — archive shape unknown, extracting as-is");
             }
             cmd

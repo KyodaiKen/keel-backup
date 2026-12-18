@@ -238,11 +238,12 @@ fi
                     );
                 }
                 // Field bug 2026-12-18: borg-only captures are first-class
-                // placement artifacts.borg extract has NO -C (it extracts
+                // placement artifacts. borg extract has NO -C (it extracts
                 // into the cwd — verified borg 1.4.5), so keel_borg_place
-                // cds into the destination. keel/3 tree archives carry
-                // exactly one leading component (the snapshot path) →
-                // --strip-components 1 unpacks the tree's CONTENTS.
+                // cds into the destination. The archive stores the FULL
+                // capture path, so `strip` = the snapshot path's component
+                // count (`/.keel-home` → 1, `/mnt/.keel-x` → 2, `/boot/efi`
+                // → 2) unpacks the tree's CONTENTS into the destination.
                 AuxPlan::IntoRootBorg { name, source, repo, archive, strip, subvol } => {
                     let tmpl = r#"
 # --- INTO ROOT (borg): {name} ({source}) → subvolume '{subvol}' ---
@@ -260,7 +261,7 @@ umount "$AUXMNT" && rm -rf "$AUXMNT"
                             .replace("{source}", source)
                             .replace("{repo}", repo)
                             .replace("{archive}", archive)
-                            .replace("{strip}", if *strip { "1" } else { "0" })
+                            .replace("{strip}", &strip.to_string())
                             .replace("{subvol}", subvol)
                             .replace("{rootnum}", &ctx.root_num.to_string()),
                     );
@@ -281,11 +282,11 @@ umount "$AUXMNT" && rm -rf "$AUXMNT"
                         Some(sv) => format!(
                             "    btrfs subvolume create \"{mountpt}/{sv}\"\n    keel_borg_place \"{repo}\" \"{archive}\" {strip} \"{mountpt}/{sv}\"",
                             mountpt = mountpt, sv = sv, repo = repo, archive = archive,
-                            strip = if *strip { "1" } else { "0" },
+                            strip = strip.to_string(),
                         ),
                         None => format!(
                             "    keel_borg_place \"{repo}\" \"{archive}\" {strip} \"{mountpt}\"",
-                            repo = repo, archive = archive, strip = if *strip { "1" } else { "0" },
+                            repo = repo, archive = archive, strip = strip.to_string(),
                             mountpt = mountpt,
                         ),
                     };
@@ -337,7 +338,7 @@ keel_borg_place "{repo}" "{archive}" {strip} "$MROOT/{target}"
                             .replace("{source}", source)
                             .replace("{repo}", repo)
                             .replace("{archive}", archive)
-                            .replace("{strip}", if *strip { "1" } else { "0" })
+                            .replace("{strip}", &strip.to_string())
                             .replace("{target}", target),
                     );
                 }
@@ -409,7 +410,7 @@ fi
                             .replace("{fstype}", fstype)
                             .replace("{repo}", repo)
                             .replace("{archive}", archive)
-                            .replace("{strip}", if *strip { "1" } else { "0" })
+                            .replace("{strip}", &strip.to_string())
                             .replace("{devvar}", &devvar)
                             .replace("{mountpt}", &mountpt)
                             .replace("{uuid}", uuid)

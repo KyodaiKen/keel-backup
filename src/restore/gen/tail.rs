@@ -468,8 +468,13 @@ mod tests {
             !s.contains("umount -R \"$MROOT\" 2>/dev/null || true"),
             "silent umount at FINISH must not survive"
         );
-        // the log tee is in place (Kyo field request 2026-12-17)
-        assert!(s.contains("tee >(awk \"$KEEL_AWK_FILTER\" >> \"$PWD/restore.log\")"), "restore.log tee with progress filter emitted");
+        // the log tee is in place (Kyo field request 2026-12-17), LINE-
+        // BUFFERED (field bug 2026-12-18: the block-buffered pipeline lost
+        // the log tail — incl. the FATAL line — when the script died) and
+        // EXIT-trap-annotated so the log always ends at the failure point.
+        assert!(s.contains("tee >($KBUF awk \"$KEEL_AWK_FILTER\" >> \"$PWD/restore.log\")"), "restore.log tee with progress filter emitted");
+        assert!(s.contains("KBUF=\"stdbuf -oL\""), "log pipeline stages line-buffered when stdbuf exists");
+        assert!(s.contains("keel restore exited (status $st"), "EXIT trap appends the exit marker directly to the log");
         assert!(
             s.contains("split($0, seg, \"\\r\")"),
             "awk filter splits on carriage returns"

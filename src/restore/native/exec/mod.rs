@@ -55,10 +55,11 @@ struct Step {
     repo: Option<String>,
     /// borg only: archive name inside the repo.
     archive: Option<String>,
-    /// Source kind (manifest `kind:`); "" for keel/2 manifests. borg uses it
-    /// to decide `--strip-components 1` (keel/3 trees archive under a single
-    /// top-level component; keel/2 shape unknown → extract as-is).
-    kind: String,
+    /// borg only: leading path components to strip on extract — the
+    /// snapshot path's component count (the archive stores the FULL capture
+    /// path; field bug 2026-12-18). 0 = keel/2 or unknown shape → extract
+    /// as-is.
+    strip: usize,
     /// Manifest `raw_bytes` — the finite progress-bar total for tar.
     raw_total: Option<u64>,
 }
@@ -148,7 +149,7 @@ fn build_steps(day: &NativeDay, opts: &NativeOpts) -> Result<Vec<Step>> {
             subvol: src.subvol.clone(),
             repo: m.repo.clone(),
             archive: m.archive.clone(),
-            kind: src.kind.clone(),
+            strip: crate::restore::model::borg_strip_components(&src.kind, m.snapshot.as_deref()),
             raw_total: m.raw_bytes,
         });
     }
@@ -220,7 +221,7 @@ fn build_steps_selected(day: &NativeDay, sel: &[dryrun::SelectedSource]) -> Resu
             subvol: src.subvol.clone(),
             repo: m.repo.clone(),
             archive: m.archive.clone(),
-            kind: src.kind.clone(),
+            strip: crate::restore::model::borg_strip_components(&src.kind, m.snapshot.as_deref()),
             raw_total: m.raw_bytes,
         });
     }
@@ -412,6 +413,7 @@ entries:
     ok: true
     stream_rel: null
     archive: home-2026-12-14
+    snapshot: /.keel-home
     repo: {repo}
 ",
             repo = repo.display()
@@ -424,7 +426,7 @@ entries:
         assert_eq!(steps[0].repo.as_deref(), Some(repo.to_str().unwrap()));
         assert_eq!(steps[0].archive.as_deref(), Some("home-2026-12-14"));
         assert!(steps[0].payload.is_none(), "the repo is the payload");
-        assert_eq!(steps[0].kind, "tree", "kind rides along for the strip decision");
+        assert_eq!(steps[0].strip, 1, "strip = snapshot path component count (/.keel-home → 1)");
         std::fs::remove_dir_all(&day).ok();
         std::fs::remove_dir_all(&repo).ok();
     }

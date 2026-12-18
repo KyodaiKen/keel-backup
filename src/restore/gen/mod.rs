@@ -32,10 +32,10 @@ pub(crate) struct GenCtx {
     pub(crate) os_rel: String,
     /// borg OS capture (dca19fa:1): `(repo, archive, strip_components)`.
     /// The archive lives in the borg repo, NOT in the day dir — `os_rel`
-    /// is empty for this engine. `strip_components` = true for keel/3
-    /// trees (captured from a snapshot → the archive carries exactly one
-    /// top-level component); false for keel/2 (unknown shape → as-is).
-    pub(crate) os_borg: Option<(String, String, bool)>,
+    /// is empty for this engine. `strip_components` = the snapshot path's
+    /// component count (the archive stores full paths — `/.keel-rootfs`
+    /// → 1); 0 for keel/2 (unknown shape → extract as-is).
+    pub(crate) os_borg: Option<(String, String, usize)>,
     pub(crate) root_subvol: Option<String>,
     /// The root partition's filesystem is btrfs (manifest fs identity or
     /// the GPT partition role) — decides whether a packaged OS restore can
@@ -263,7 +263,8 @@ fn collect(day_dir: &Path) -> Result<GenCtx> {
                 // clean_repo: a trailing-slash repo path from an old manifest
                 // breaks the RESTORE.sh basename derivation (Kyo 2026-12-18).
                 ("borg".to_string(), String::new(),
-                 Some((crate::manifest::clean_repo(&m2.repo.clone().unwrap()), m2.archive.clone().unwrap(), !s.kind.is_empty())))
+                 Some((crate::manifest::clean_repo(&m2.repo.clone().unwrap()), m2.archive.clone().unwrap(),
+                       crate::restore::model::borg_strip_components(&s.kind, m2.snapshot.as_deref()))))
             })
     });
     let (os_engine, os_rel, os_borg) = os.context(
@@ -323,9 +324,38 @@ fn collect(day_dir: &Path) -> Result<GenCtx> {
     let root_uuid: Option<String> = os_entry.and_then(|s| s.fs.as_ref()).map(|f| f.uuid.clone());
     let aux_plans = plan_aux(&m.entries, root_uuid.as_deref());
 
+    // --- partition roles ------------------------------------------------------
+    let root = pick_role(&info.partitions, "root", &["btrfs", "ext4", "xfs"])
+        .context("no root partition in the captured layout (add role hints to the gpt source?)")?;
+    let efi = pick_role(&info.partitions, "efi", &["vfat"]);
+    let boot = pick_role(&info.partitions, "boot", &["ext4", "xfs"])
+        .filter(|p| p.num != root.num);
+
+    let disk_base = info.disk.strip_prefix("/dev/").unwrap_or(&info.disk);
+    let disk_dev = format!("/dev/{}", disk_base);
+    let size_str = info
+        .size_bytes
+        .map(|b| crate::engine::human(b))
+        .unwrap_or_else(|| "?".into());
+
+
     // boot/efi content trees (captured under /boot)
     let mut boot_blocks = String::new();
     for s in m.entries.iter().filter(|s| s.source.starts_with("/boot") && s.source != "/") {
+        // Field bug 2026-12-18: the ESP mounts HERE — after the /boot
+        // content block, before the /boot/efi content block. The /boot
+        // archive carries the `boot/efi` mountpoint dir (with the source
+        // ext4's SELinux xattr), and restoring that xattr onto an
+        // already-mounted vfat fails (ENOTSUP → borg exit 1 → set -e
+        // killed the script). Mounting p1 after the /boot restore lets the
+        // mountpoint dir land on ext4 first; vfat covers it afterwards.
+        if s.source == "/boot/efi" {
+            if let Some(num) = efi.map(|p| p.num) {
+                boot_blocks.push_str(&format!(
+                    "mkdir -p \"$MROOT/boot/efi\"\nmount \"${{DISK}}p{num}\" \"$MROOT/boot/efi\"\n"
+                ));
+            }
+        }
         let mut made = false;
         for e in ["squashfs", "tar"] {
             if let Some(m2) = s
@@ -359,7 +389,8 @@ fn collect(day_dir: &Path) -> Result<GenCtx> {
             if let Some(m2) = s.methods.iter().find(|m2| m2.ok && m2.engine == "borg" && m2.repo.is_some() && m2.archive.is_some()) {
                 let repo = crate::manifest::clean_repo(m2.repo.as_deref().unwrap());
                 let archive = m2.archive.clone().unwrap();
-                let strip = if s.kind.is_empty() { "0" } else { "1" };
+                let strip =
+                    crate::restore::model::borg_strip_components(&s.kind, m2.snapshot.as_deref()).to_string();
                 let target = format!("$MROOT/{}", s.source.trim_start_matches('/'));
                 boot_blocks.push_str(&format!(
                     "step \"restoring {src} → {target} (borg archive)\"\nkeel_borg_place \"{repo}\" \"{archive}\" {strip} \"{target}\"\n",
@@ -372,21 +403,6 @@ fn collect(day_dir: &Path) -> Result<GenCtx> {
             }
         }
     }
-
-    // --- partition roles ------------------------------------------------------
-    let root = pick_role(&info.partitions, "root", &["btrfs", "ext4", "xfs"])
-        .context("no root partition in the captured layout (add role hints to the gpt source?)")?;
-    let efi = pick_role(&info.partitions, "efi", &["vfat"]);
-    let boot = pick_role(&info.partitions, "boot", &["ext4", "xfs"])
-        .filter(|p| p.num != root.num);
-
-    let disk_base = info.disk.strip_prefix("/dev/").unwrap_or(&info.disk);
-    let disk_dev = format!("/dev/{}", disk_base);
-    let size_str = info
-        .size_bytes
-        .map(|b| crate::engine::human(b))
-        .unwrap_or_else(|| "?".into());
-
 
     // partition numbers first: root/efi/boot borrow `info`, which moves below
     let root_num = root.num;
@@ -867,11 +883,17 @@ mod tests {
         let day = synth_day("borg-os-k2", &m);
         let s = generate(&day).unwrap();
         let _ = std::fs::remove_dir_all(&day);
-        assert!(s.contains("borg extract $BYP --progress \"$BORG_REPO::$BORG_ARCHIVE\"\n"), "keel/2 → extract as-is, no strip");
-        // The exact OS extract line above is the whole strip story for
-        // keel/2: no --strip-components. (keel_borg_place carries the flag
-        // as a runtime 1/0 parameter for keel/3 trees — never applies to
-        // this day, which has no aux borg sources.)
+        let line = s
+            .lines()
+            .find(|l| l.contains("borg extract $BYP --progress \"$BORG_REPO::$BORG_ARCHIVE\""))
+            .expect("OS borg extract line present");
+        assert!(!line.contains("--strip-components"), "keel/2 → extract as-is, no strip");
+        // The OS extract line carries the exit-1 tolerance (field bug
+        // 2026-12-18: borg EXIT_WARNING on attributes the target cannot
+        // hold must not kill the script under `set -e`). (keel_borg_place
+        // carries the strip count as a runtime parameter for keel/3 trees —
+        // never applies to this day, which has no aux borg sources.)
+        assert!(line.contains("|| { rc=$?;"), "exit-1 tolerance on the OS extract");
         assert!(!s.contains("keel_borg_place \"/mnt/backup/borg2\""), "no aux borg placement on a keel/2 OS day");
         assert!(s.contains("keel/2") || s.contains("archive shape unknown"), "the script says the shape is unknown");
     }
