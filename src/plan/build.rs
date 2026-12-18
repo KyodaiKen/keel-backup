@@ -176,41 +176,24 @@ fn method_artifact(kind: MethodKind, category: &str, name: &str) -> String {
     }
 }
 
-/// Binary/config preconditions for the resolved methods (tar needs tar+zstd,
-/// squashfs needs mksquashfs, borg needs the config block + binary).
-fn check_method_bins(i: usize, kind_list: &[MethodKind], borg_cfg: Option<&crate::profile::BorgMethod>) -> Result<()> {
-    if kind_list.contains(&MethodKind::Tar) {
-        if which("tar").is_none() {
-            bail!("sources[{}]: method `tar` but no `tar` binary on PATH", i);
-        }
-        if which("zstd").is_none() {
-            bail!("sources[{}]: method `tar` but no `zstd` binary on PATH", i);
-        }
-    }
-    if kind_list.contains(&MethodKind::Squashfs) {
-        if which("mksquashfs").is_none() {
-            bail!(
-                "sources[{}]: method `squashfs` but no `mksquashfs` binary on PATH (squashfs-tools)",
-                i
-            );
-        }
-    }
-    if kind_list.contains(&MethodKind::Borg) {
-        let bc = match borg_cfg {
-            Some(bc) => bc,
-            None => bail!(
-                "sources[{}]: method `borg` but the profile has no `methods.borg` block \n\
-                 (repo + passphrase_file are required)\n\
-                 TUI: press `e` (settings editor) — the borg fields appear once a source \n\
-                 selects borg; set repo + passphrase_file there, then save. \n\
-                 As YAML: add a `methods.borg` block with `repo` + `passphrase_file`.",
-                i
-            ),
-        };
-        if which("borg").is_none() {
-            bail!("sources[{}]: method `borg` but no `borg` binary on PATH", i);
-        }
-        let _ = bc; // settings validated at run time
+/// Profile-level precondition for the resolved methods: the borg CONFIG
+/// block (repo + passphrase_file). Binary presence (tar/zstd/mksquashfs/
+/// borg) is deliberately NOT checked here anymore — a missing packager
+/// fails its METHOD at run time, isolated like any other method error
+/// (see `push_bin_fail` in plan/methods.rs), so a profile stays
+/// loadable/editable/plannable on machines that lack one tool
+/// (Kyo 2026-12-18, lab-pc: CachyOS ships no mksquashfs — the whole
+/// profile was un-plan-able because of one method token).
+fn check_method_cfg(i: usize, kind_list: &[MethodKind], borg_cfg: Option<&crate::profile::BorgMethod>) -> Result<()> {
+    if kind_list.contains(&MethodKind::Borg) && borg_cfg.is_none() {
+        bail!(
+            "sources[{}]: method `borg` but the profile has no `methods.borg` block \n\
+             (repo + passphrase_file are required)\n\
+             TUI: press `e` (settings editor) — the borg fields appear once a source \n\
+             selects borg; set repo + passphrase_file there, then save. \n\
+             As YAML: add a `methods.borg` block with `repo` + `passphrase_file`.",
+            i
+        );
     }
     Ok(())
 }
@@ -284,7 +267,7 @@ pub fn build_plan(profile_path: &Path, profile: &Profile) -> Result<Plan> {
                         i, path.display()
                     );
                 }
-                check_method_bins(i, &kind_list, borg_cfg)?;
+                check_method_cfg(i, &kind_list, borg_cfg)?;
 
                 let name = name.clone().unwrap_or_else(|| engine::name_for(path));
                 let methods_art: Vec<Method> = kind_list
@@ -331,7 +314,7 @@ pub fn build_plan(profile_path: &Path, profile: &Profile) -> Result<Plan> {
                     category: category.clone(),
                     methods: {
                         let kl = parse_methods(i, methods.as_ref(), &[MethodKind::Tar])?;
-                        check_method_bins(i, &kl, borg_cfg)?;
+                        check_method_cfg(i, &kl, borg_cfg)?;
                         kl.into_iter()
                             .map(|k| Method {
                                 kind: k,
@@ -369,7 +352,7 @@ pub fn build_plan(profile_path: &Path, profile: &Profile) -> Result<Plan> {
                     category: category.clone(),
                     methods: {
                         let kl = parse_methods(i, methods.as_ref(), &[MethodKind::Tar])?;
-                        check_method_bins(i, &kl, borg_cfg)?;
+                        check_method_cfg(i, &kl, borg_cfg)?;
                         kl.into_iter()
                             .map(|k| Method {
                                 kind: k,
@@ -394,7 +377,7 @@ pub fn build_plan(profile_path: &Path, profile: &Profile) -> Result<Plan> {
                     category: category.clone(),
                     methods: {
                         let kl = parse_methods(i, methods.as_ref(), &[MethodKind::Tar])?;
-                        check_method_bins(i, &kl, borg_cfg)?;
+                        check_method_cfg(i, &kl, borg_cfg)?;
                         kl.into_iter()
                             .map(|k| Method {
                                 kind: k,
@@ -421,7 +404,7 @@ pub fn build_plan(profile_path: &Path, profile: &Profile) -> Result<Plan> {
                     category: category.clone(),
                     methods: {
                         let kl = parse_methods(i, methods.as_ref(), &[MethodKind::Plain])?;
-                        check_method_bins(i, &kl, borg_cfg)?;
+                        check_method_cfg(i, &kl, borg_cfg)?;
                         kl.into_iter()
                             .map(|k| Method {
                                 kind: k,
@@ -445,7 +428,7 @@ pub fn build_plan(profile_path: &Path, profile: &Profile) -> Result<Plan> {
                     category: category.clone(),
                     methods: {
                         let kl = parse_methods(i, methods.as_ref(), &[MethodKind::Plain])?;
-                        check_method_bins(i, &kl, borg_cfg)?;
+                        check_method_cfg(i, &kl, borg_cfg)?;
                         kl.into_iter()
                             .map(|k| Method {
                                 kind: k,
@@ -467,7 +450,7 @@ pub fn build_plan(profile_path: &Path, profile: &Profile) -> Result<Plan> {
                     category: category.clone(),
                     methods: {
                         let kl = parse_methods(i, methods.as_ref(), &[MethodKind::Plain])?;
-                        check_method_bins(i, &kl, borg_cfg)?;
+                        check_method_cfg(i, &kl, borg_cfg)?;
                         kl.into_iter()
                             .map(|k| Method {
                                 kind: k,

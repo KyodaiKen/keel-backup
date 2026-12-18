@@ -687,7 +687,7 @@ mod tests {
     /// `plain` needs no engine binary, `tar` finds tar+zstd, `borg` fails
     /// on the missing `[methods.borg]` block (the restore path).
     #[test]
-    fn method_toggle_materializes_list_and_restores_on_failed_rebuild() {
+    fn method_toggle_materialises_borg_block_and_plan_stays_consistent() {
         let dir = tmp_dir("creds");
         let pp = dir.join("profile.yaml");
         std::fs::write(
@@ -752,44 +752,27 @@ sources:
         // previous list is restored and the error surfaces.
         // Check `borg`: no [methods.borg] block → dca19fa:2 materialises a
         // default block so the toggle ENABLES borg instead of dead-ending on
-        // the config error. Whether the rebuild then succeeds depends on the
-        // `borg` binary (absent in the test container — the plan's binary
-        // check still fails, but on the BINARY, never on the block).
-        let borg_bin = crate::detect::which("borg").is_some();
+        // the config error. The rebuild now succeeds WHETHER OR NOT the
+        // `borg` binary is present — the binary check moved to run time
+        // (Kyo 2026-12-18, lab-pc: a missing packager must not block the
+        // profile/plan; the METHOD fails isolated at run — see
+        // push_bin_fail in plan/methods.rs).
         st.plan_sel = method_row(&st, 0, "borg").unwrap();
         plan_toggle(&mut st);
-        if let Some(err) = &st.plan_err {
-            assert!(
-                !err.contains("no `methods.borg` block"),
-                "the dead-end block error must be gone, got: {err}",
-            );
-            assert!(!borg_bin, "with the borg binary present the toggle must succeed");
-            // A failed rebuild restores the list AND removes the fresh block.
-            assert_eq!(
-                methods_of(&st.profile.as_ref().unwrap().1.sources[0]),
-                Some(&vec!["tar".to_string()]),
-                "a failed rebuild must restore the previous list",
-            );
-            assert!(
-                st.profile.as_ref().unwrap().1.methods.borg.is_none(),
-                "a failed rebuild must not leave the materialised block behind",
-            );
-        } else {
-            assert!(borg_bin, "without the borg binary the rebuild must fail");
-            assert_eq!(
-                methods_of(&st.profile.as_ref().unwrap().1.sources[0]),
-                Some(&vec!["tar".to_string(), "borg".to_string()]),
-            );
-            assert!(
-                st.profile.as_ref().unwrap().1.methods.borg.is_some(),
-                "the default borg block must be materialised",
-            );
-        }
-        let expected_methods: Vec<String> = if borg_bin {
-            vec!["tar".to_string(), "borg".to_string()]
-        } else {
-            vec!["tar".to_string()]
-        };
+        assert!(
+            st.plan_err.is_none(),
+            "a missing borg binary must not fail the rebuild, got: {:?}",
+            st.plan_err,
+        );
+        assert_eq!(
+            methods_of(&st.profile.as_ref().unwrap().1.sources[0]),
+            Some(&vec!["tar".to_string(), "borg".to_string()]),
+        );
+        assert!(
+            st.profile.as_ref().unwrap().1.methods.borg.is_some(),
+            "the default borg block must be materialised",
+        );
+        let expected_methods: Vec<String> = vec!["tar".to_string(), "borg".to_string()];
         assert_eq!(
             st.plan.as_ref().unwrap().items[0].methods.len(),
             expected_methods.len(),

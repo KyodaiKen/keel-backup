@@ -5,12 +5,49 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 
+use crate::detect::which;
 use crate::engine::{self, SnapGuard};
 use crate::profile::{Profile, SourceSpec};
 
 use super::capture::Capture;
 use super::run::{RunState, SourceProgress};
 use super::types::{emit, EventArc, MethodKind, PlanItem, RunEvent};
+
+/// Runtime binary gate (Kyo 2026-12-18, lab-pc): a missing packager binary
+/// fails ONE method — isolated, manifest-recorded (`ok: false` + hint) —
+/// while the source's other methods still run. The old plan-time `bail!`
+/// made a whole profile un-plan-able because one method token named a tool
+/// the machine didn't have (CachyOS: no mksquashfs).
+#[allow(clippy::too_many_arguments)]
+fn push_bin_fail(
+    state: &mut RunState,
+    m_entries: &mut Vec<crate::manifest::MethodEntry>,
+    ev: &EventArc,
+    idx: usize,
+    base_extra: &std::collections::BTreeMap<String, String>,
+    engine: &str,
+    artifact: &str,
+    err: String,
+) {
+    state.any_fail = true;
+    m_entries.push(crate::manifest::MethodEntry {
+        engine: engine.into(),
+        ok: false,
+        error: Some(err.clone()),
+        snapshot: String::new(),
+        stream_rel: if artifact.is_empty() {
+            None
+        } else {
+            Some(artifact.into())
+        },
+        raw_bytes: None,
+        size_bytes: None,
+        archive: None,
+        repo: None,
+        extra: base_extra.clone(),
+    });
+    emit(ev, &RunEvent::SourceFail { idx, err });
+}
 
 /// Phase 2: run every packaging method of ONE source. Each method's
 /// outcome lands in `m_entries`; the shared run state (failures, borg
@@ -339,6 +376,16 @@ pub(crate) fn run_methods(
                 }
             }
             MethodKind::Tar => {
+                // Runtime binary gate (Kyo 2026-12-18, lab-pc): missing
+                // packagers fail THIS method — isolated, manifest-recorded —
+                // never the plan/profile load.
+                if let Some(bin) = ["tar", "zstd"].into_iter().find(|b| which(b).is_none()) {
+                    push_bin_fail(
+                        state, m_entries, ev, it.idx, base_extra, "tar", &m.artifact,
+                        format!("method `tar` but no `{bin}` binary on PATH"),
+                    );
+                    continue;
+                }
                 let out = day.join(&m.artifact);
                 if let Some(parent) = out.parent() {
                     std::fs::create_dir_all(parent)?;
@@ -419,6 +466,15 @@ pub(crate) fn run_methods(
                 }
             }
             MethodKind::Borg => {
+                // Runtime binary gate — the CONFIG block stays plan-time
+                // (the Borg arm `.expect`s it); the binary itself is run-time.
+                if which("borg").is_none() {
+                    push_bin_fail(
+                        state, m_entries, ev, it.idx, base_extra, "borg", "",
+                        "method `borg` but no `borg` binary on PATH".to_string(),
+                    );
+                    continue;
+                }
                 let bc = profile.methods.borg.as_ref().expect("validated in build_plan");
                 emit(
                     ev,
@@ -530,6 +586,16 @@ pub(crate) fn run_methods(
                 }
             }
             MethodKind::Squashfs => {
+                // Runtime binary gate — CachyOS (and minimal Fedora spins)
+                // ship no mksquashfs; that must not block the profile.
+                if which("mksquashfs").is_none() {
+                    push_bin_fail(
+                        state, m_entries, ev, it.idx, base_extra, "squashfs", &m.artifact,
+                        "method `squashfs` but no `mksquashfs` binary on PATH (squashfs-tools)"
+                            .to_string(),
+                    );
+                    continue;
+                }
                 let out = day.join(&m.artifact);
                 if let Some(parent) = out.parent() {
                     std::fs::create_dir_all(parent)?;
