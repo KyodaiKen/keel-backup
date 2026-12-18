@@ -109,6 +109,20 @@ pub(crate) fn write_profile_to_disk(st: &mut State) {
             )
         }
     };
+    // Save-time round-trip validation (Kyo's TUI trap, 2026-12-18): the
+    // in-memory Profile carries no validation — only DESERIALIZATION does.
+    // An edited in-memory state (e.g. granularity fields on a non-btrfs
+    // methods list) would serialize to a file that refuses to load, bricking
+    // the TUI (no editor without a loaded profile). Parse the final text with
+    // the real loader BEFORE writing: a profile that would not load back is
+    // refused — the file stays as it was and the changes stay dirty.
+    if let Err(e) = serde_yaml::from_str::<profile::Profile>(&text) {
+        st.msg = format!(
+            "save refused — this profile would not load back: {e}\n\
+             (nothing was written; fix the offending field, then [s] again)"
+        );
+        return;
+    }
     // Onboarding saves to ~/.config/keel/profile.yaml, which may not exist
     // yet — create the parent dir.
     if let Some(parent) = pp.parent() {
@@ -597,6 +611,72 @@ retention:
         let re: profile::Profile = serde_yaml::from_str(&text).unwrap();
         assert_eq!(re.sources.len(), 2, "both sources on disk");
         assert!(!re.sources[1].active(), "the second source is inactive on disk");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Kyo's TUI trap (2026-12-18): the in-memory Profile carries no
+    /// validation — only DESERIALIZATION does — so an edited state the
+    /// validator would refuse (btrfs-only granularity fields on a non-btrfs
+    /// methods list) must NEVER reach disk: the round-trip check refuses the
+    /// save, the file stays byte-identical, the changes stay dirty, and the
+    /// message names the problem. Once the state is fixed, the save goes
+    /// through and the file loads back.
+    #[test]
+    fn save_refuses_profile_that_would_not_load_back() {
+        let dir = std::env::temp_dir().join(format!("keel-tui-trap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pp = dir.join("profile.yaml");
+        std::fs::write(
+            &pp,
+            r#"name: trap
+destination:
+  mount_point: /mnt/backup
+sources:
+- path: /
+  name: rootfs
+  methods: [btrfs]
+  subvolumes: [root]
+"#,
+        )
+        .unwrap();
+
+        let mut st = State::new(Some(pp.display().to_string()));
+        assert!(st.profile.is_some(), "profile must load: {:?}", st.profile_err);
+        // Corrupt the in-memory state exactly like the pre-fix editor could:
+        // methods → [borg] (no btrfs) while `subvolumes: [root]` survives.
+        // (Direct field mutation — the deserializer would refuse to BUILD
+        // this state; that is precisely the hole the editor fell through.)
+        if let profile::SourceSpec::Tree { methods, .. } = &mut st.profile.as_mut().unwrap().1.sources[0] {
+            *methods = Some(vec!["borg".to_string()]);
+        } else {
+            panic!("the fixture source must be a tree");
+        }
+        st.touched.insert("sources");
+        st.profile_dirty = true;
+        let before = std::fs::read_to_string(&pp).unwrap();
+
+        save_profile(&mut st);
+        assert_eq!(
+            std::fs::read_to_string(&pp).unwrap(),
+            before,
+            "a profile that would not load back must never be written"
+        );
+        assert!(st.profile_dirty, "a refused save must keep the changes dirty");
+        assert!(st.msg.contains("save refused"), "got: {}", st.msg);
+        assert!(st.msg.contains("btrfs"), "the reason must name the problem: {}", st.msg);
+
+        // Fix the state the way the Methods guard now does — the save goes
+        // through and the file loads back through the real validator.
+        st.profile.as_mut().unwrap().1.sources[0] =
+            serde_yaml::from_str("path: /\nname: rootfs\nmethods: [borg]\n").unwrap();
+        save_profile(&mut st);
+        assert!(!st.profile_dirty, "the fixed state must save cleanly, got: {}", st.msg);
+        let text = std::fs::read_to_string(&pp).unwrap();
+        let re: profile::Profile =
+            serde_yaml::from_str(&text).unwrap_or_else(|e| panic!("saved file must load: {e}\n{text}"));
+        assert_eq!(re.sources.len(), 1);
 
         std::fs::remove_dir_all(&dir).ok();
     }

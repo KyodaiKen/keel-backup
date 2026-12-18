@@ -462,9 +462,17 @@ pub(crate) fn render_plan(f: &mut Frame, st: &State, area: ratatui::layout::Rect
                 .clone()
                 .or_else(|| st.profile_err.clone())
                 .unwrap_or_else(|| "no plan".into());
+            // Kyo's TUI trap (2026-12-18): a saved-but-unloadable profile used
+            // to strand the user on this screen — the editor needs a loaded
+            // profile, and nothing said the escape keys existed. Name them.
             f.render_widget(
-                Paragraph::new(format!("   {msg}\n\n   Fix the profile, then press [r] to reload."))
-                    .block(Block::default().borders(ratatui::widgets::Borders::ALL).title(title)),
+                Paragraph::new(format!(
+                    "   {msg}\n\n   \
+                     Fix the profile file, then press [r] to reload.\n   \
+                     Or get unstuck without touching the file:\n   \
+                     [p] switch to another profile · [n] new profile · [o] seed from detection"
+                ))
+                .block(Block::default().borders(ratatui::widgets::Borders::ALL).title(title)),
                 area,
             );
         }

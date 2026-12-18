@@ -372,6 +372,24 @@ pub(crate) fn src_field_apply(id: SrcFieldId, spec: &mut profile::SourceSpec, ra
             } else {
                 profile::SubvolumeSelection::List(parse_items(t)?)
             };
+            // Granularity is btrfs-only (the file validator refuses a tree
+            // that pins `subvolumes`/`per` on a methods list without btrfs —
+            // Kyo's TUI trap, 2026-12-18). Refuse to CREATE that state here;
+            // `all` stays allowed (it is the non-granular default).
+            if sel != profile::SubvolumeSelection::All {
+                if let profile::SourceSpec::Tree { methods, .. } = spec {
+                    let pinned_without_btrfs = methods
+                        .as_ref()
+                        .is_some_and(|m| !m.iter().any(|x| x == "btrfs"));
+                    if pinned_without_btrfs {
+                        return Err(
+                            "subvolumes are btrfs-only — this source's methods list has no \
+                             `btrfs` (add btrfs to the methods, or set subvolumes = all)"
+                                .into(),
+                        );
+                    }
+                }
+            }
             if let profile::SourceSpec::Tree { subvolumes, .. } = spec {
                 *subvolumes = sel;
             }
@@ -479,7 +497,26 @@ pub(crate) fn src_field_apply(id: SrcFieldId, spec: &mut profile::SourceSpec, ra
         SrcFieldId::Methods => {
             // `plain` is a kind-source method; trees must be packaged.
             let allow_plain = !matches!(spec, profile::SourceSpec::Tree { .. });
-            set_methods(spec, parse_method_list(t, allow_plain)?)
+            set_methods(spec, parse_method_list(t, allow_plain)?);
+            // Kyo's TUI trap (2026-12-18): the file validator refuses a tree
+            // source whose pinned methods lack `btrfs` while it still carries
+            // `subvolumes`/`per` (btrfs-only fields). The in-memory Profile
+            // has no validation, so without this the editor could produce a
+            // state that saves to an unloadable file. Clear the granularity
+            // fields when btrfs leaves a pinned methods list — they cannot
+            // apply without it. (The save-time round-trip check in
+            // profile_save.rs is the backstop for any other path.)
+            if let profile::SourceSpec::Tree { methods, subvolumes, per, .. } = spec {
+                let pinned_without_btrfs = methods
+                    .as_ref()
+                    .is_some_and(|m| !m.iter().any(|x| x == "btrfs"));
+                if pinned_without_btrfs
+                    && (*subvolumes != profile::SubvolumeSelection::All || !per.is_empty())
+                {
+                    *subvolumes = profile::SubvolumeSelection::All;
+                    per.clear();
+                }
+            }
         }
     }
     Ok(())
@@ -726,5 +763,59 @@ mod tests {
         let err = src_field_apply(SrcFieldId::Methods, &mut tree, "plain").unwrap_err();
         assert!(err.contains("plain"), "got: {err}");
         assert!(src_field_apply(SrcFieldId::Methods, &mut tree, "tar").is_ok());
+    }
+
+    /// Kyo's TUI trap (2026-12-18): the file validator refuses a tree whose
+    /// PINNED methods lack `btrfs` while it carries `subvolumes`/`per`
+    /// (btrfs-only) — but the in-memory Profile has no validation, so the
+    /// editor could produce a state that saved to an unloadable file and
+    /// bricked the TUI. The Methods edit clears the granularity fields;
+    /// the Subvolumes edit refuses to create them.
+    #[test]
+    fn btrfs_only_granularity_guards() {
+        // 1. btrfs leaves a pinned methods list → granular fields cleared.
+        let mut t: profile::SourceSpec =
+            serde_yaml::from_str("path: /\nsubvolumes: [root, home]\n").unwrap();
+        assert_eq!(src_field_value(SrcFieldId::Subvolumes, &t), "root, home");
+        src_field_apply(SrcFieldId::Methods, &mut t, "borg").unwrap();
+        assert_eq!(
+            src_field_value(SrcFieldId::Subvolumes, &t),
+            "all",
+            "granularity must be cleared when btrfs leaves the pinned methods"
+        );
+        // The result must survive the real file validator.
+        let y = serde_yaml::to_string(&t).unwrap();
+        serde_yaml::from_str::<profile::SourceSpec>(&y)
+            .unwrap_or_else(|e| panic!("cleared state must load back: {e}\n{y}"));
+
+        // 2. Same for a `per` override (no field editor — check the YAML).
+        let mut t: profile::SourceSpec =
+            serde_yaml::from_str("path: /\nper:\n- subvolume: home\n  zstd_level: 9\n").unwrap();
+        src_field_apply(SrcFieldId::Methods, &mut t, "tar").unwrap();
+        let y = serde_yaml::to_string(&t).unwrap();
+        assert!(!y.contains("per:"), "per must be cleared with btrfs, got: {y}");
+        serde_yaml::from_str::<profile::SourceSpec>(&y)
+            .unwrap_or_else(|e| panic!("cleared state must load back: {e}\n{y}"));
+
+        // 3. UNPINNED methods (kind default) keep the granularity — the
+        //    validator only refuses PINNED lists without btrfs.
+        let mut t: profile::SourceSpec =
+            serde_yaml::from_str("path: /\nsubvolumes: [root]\n").unwrap();
+        src_field_apply(SrcFieldId::Methods, &mut t, "").unwrap(); // "" = kind default
+        assert_eq!(src_field_value(SrcFieldId::Subvolumes, &t), "root", "unpinned methods must not clear");
+
+        // 4. The Subvolumes edit refuses to CREATE the invalid state…
+        let mut t: profile::SourceSpec =
+            serde_yaml::from_str("path: /\nmethods: [borg]\n").unwrap();
+        let err = src_field_apply(SrcFieldId::Subvolumes, &mut t, "root, home").unwrap_err();
+        assert!(err.contains("btrfs-only"), "got: {err}");
+        assert_eq!(src_field_value(SrcFieldId::Subvolumes, &t), "all", "a refused edit changes nothing");
+        // …but `all` (the non-granular default) stays allowed.
+        src_field_apply(SrcFieldId::Subvolumes, &mut t, "all").unwrap();
+        // …and with btrfs IN the methods, granular edits work as before.
+        let mut t2: profile::SourceSpec =
+            serde_yaml::from_str("path: /\nmethods: [btrfs, borg]\n").unwrap();
+        src_field_apply(SrcFieldId::Subvolumes, &mut t2, "root, home").unwrap();
+        assert_eq!(src_field_value(SrcFieldId::Subvolumes, &t2), "root, home");
     }
 }
