@@ -20,6 +20,7 @@ pub(crate) struct RestoreArgs<'a> {
     pub(crate) source: Option<&'a str>,
     pub(crate) method: Option<&'a str>,
     pub(crate) selection: Option<&'a std::path::Path>,
+    pub(crate) disk: Option<&'a std::path::Path>,
     pub(crate) yes: bool,
 }
 
@@ -65,6 +66,7 @@ pub(crate) fn cmd_restore(a: &RestoreArgs) -> Result<()> {
             ("--source", a.source.is_some()),
             ("--method", a.method.is_some()),
             ("--selection", a.selection.is_some()),
+            ("--disk", a.disk.is_some()),
             ("--yes", a.yes),
         ] {
             if given {
@@ -80,11 +82,19 @@ pub(crate) fn cmd_restore(a: &RestoreArgs) -> Result<()> {
         ("--target-dir", a.target_dir.is_some()),
         ("--source", a.source.is_some()),
         ("--method", a.method.is_some()),
+        ("--disk", a.disk.is_some()),
         ("--yes", a.yes),
     ] {
         if given && !a.native {
             bail!("{flag} needs --native (script mode just writes RESTORE.sh)");
         }
+    }
+    // --disk = bare-metal provisioning mode (stages a+b): it restores no
+    // content yet, so content flags would be silently ignored — refuse.
+    if a.disk.is_some()
+        && (a.target_dir.is_some() || a.source.is_some() || a.method.is_some() || a.selection.is_some())
+    {
+        bail!("--disk (provisioning mode) restores no content yet — drop the content flags (they land with the next bare-metal stage)");
     }
     if a.out.is_some() && a.native {
         bail!("--out is script-mode only (where to write RESTORE.sh)");
@@ -202,6 +212,14 @@ fn cmd_restore_native(a: &RestoreArgs) -> Result<()> {
         Some(d) => resolve_day_dir(d)?,
         None => resolve_day_dir(&std::env::current_dir().context("no --day given and no cwd")?)?,
     };
+    // Bare-metal provisioning mode (stages a+b, Kyo's locked design
+    // 2026-12-18): --disk wipes the target, recreates the captured GPT
+    // layout + filesystems, then stops — content re-targeting at the new
+    // partitions lands in a later stage. The Q③ session above (run lock,
+    // signal handlers, stale-mount sweep) already covers this path.
+    if let Some(disk) = a.disk {
+        return restore::native::provision::run_provision(&day, disk, a.yes);
+    }
     // #04 (bedroom-pc field test): the borg step needs BORG_PASSPHRASE —
     // `keel run` loads it from the profile's env_file, restore never did.
     // Load BEFORE the plan renders so every borg-touching step sees it.

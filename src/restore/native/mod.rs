@@ -16,6 +16,7 @@ use super::model::{MManifest, MMethod, MSource};
 
 pub(crate) mod dryrun;
 pub(crate) mod exec;
+pub(crate) mod provision;
 
 /// Engine preference for the default method pick: the generator's order
 /// (btrfs-send > squashfs > tar, see `gen::collect`) extended with borg

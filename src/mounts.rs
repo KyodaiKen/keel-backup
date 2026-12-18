@@ -300,7 +300,7 @@ pub fn enter_restore_session() -> anyhow::Result<Option<crate::engine::cleanup::
 
 /// Effective uid == 0? (`id -u` — same no-libc style as the restore runners;
 /// libc here is only for the sigaction FFI.)
-fn is_root() -> bool {
+pub(crate) fn is_root() -> bool {
     Command::new("id")
         .arg("-u")
         .output()

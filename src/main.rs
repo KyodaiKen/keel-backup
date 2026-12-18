@@ -137,6 +137,14 @@ enum Cmd {
         /// --target-dir. The child reads it once, then deletes it.
         #[arg(long, value_name = "FILE")]
         selection: Option<std::path::PathBuf>,
+        /// Native: bare-metal provisioning mode — wipe <DISK>, recreate the
+        /// captured GPT layout (original partition GUIDs), mkfs with the
+        /// captured labels + UUID stamps (stages a+b), then stop. Content
+        /// re-targeting at the new partitions lands in a later stage.
+        /// DESTRUCTIVE — the confirmation asks you to type the disk name
+        /// (--yes skips).
+        #[arg(long, value_name = "DISK")]
+        disk: Option<std::path::PathBuf>,
         /// Native: skip the confirmation prompt and execute immediately
         #[arg(short = 'y', long)]
         yes: bool,
@@ -153,7 +161,7 @@ fn main() -> Result<()> {
         Some(Cmd::Run { dry_run, yes, json_events }) => {
             cmd_run(cli.profile.as_deref(), dry_run, yes, json_events)
         }
-        Some(Cmd::Restore { scan, day, out, emit_script, native, target_dir, source, method, selection, yes }) => {
+        Some(Cmd::Restore { scan, day, out, emit_script, native, target_dir, source, method, selection, disk, yes }) => {
             restore::cli::cmd_restore(&restore::cli::RestoreArgs {
                 profile: cli.profile.as_deref(),
                 scan: scan.as_deref(),
@@ -165,6 +173,7 @@ fn main() -> Result<()> {
                 source: source.as_deref(),
                 method: method.as_deref(),
                 selection: selection.as_deref(),
+                disk: disk.as_deref(),
                 yes,
             })
         }
