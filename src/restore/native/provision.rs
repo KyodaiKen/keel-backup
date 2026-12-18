@@ -311,6 +311,14 @@ fn resolve_part_disk(disk: &Path, num: u32) -> Result<PathBuf> {
 
 /// Run one command, failing the run on non-zero exit (the bash script's
 /// `set -e` + `step` semantics).
+/// wipefs argv for the (a) wipe stage. The disk argument is MANDATORY —
+/// `wipefs -a` without a device is a usage error. Field bug, lab-pc E.0.4
+/// (2026-12-18): the hermetic loop rehearsal caught it before any real disk
+/// was touched; a silent no-op would have let sfdisk run on a dirty disk.
+fn wipe_argv(disk: &str) -> Vec<String> {
+    vec!["wipefs".into(), "-a".into(), disk.into()]
+}
+
 fn run_must(argv: &[&str], what: &str) -> Result<()> {
     let (cmd, args) = argv.split_first().context("empty command")?;
     let st = Command::new(cmd).args(args).status().with_context(|| format!("spawning {what}"))?;
@@ -393,7 +401,9 @@ pub(crate) fn run_provision(day_dir: &Path, disk: &Path, yes: bool) -> Result<()
 
     // --- (a) WIPE + LAYOUT (original GPT partition GUIDs) ------------------
     println!("wiping {disk:?} and recreating the captured GPT layout");
-    run_must(&["wipefs", "-a"], "wipefs")?;
+    let argv = wipe_argv(&disk.display().to_string());
+    let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+    run_must(&argv, "wipefs")?;
     let captured = format!("/dev/{}", spec.info.disk.strip_prefix("/dev/").unwrap_or(&spec.info.disk));
     let layout_text = render_layout(&spec.layout, &captured, &disk.display().to_string());
     let tmp = std::env::temp_dir().join(format!(
@@ -563,6 +573,11 @@ mod tests {
     }
 
     #[test]
+    #[test]
+    fn wipe_argv_carries_the_disk() {
+        assert_eq!(wipe_argv("/dev/loop0"), vec!["wipefs", "-a", "/dev/loop0"]);
+    }
+
     fn mkfs_plan_btrfs_ext4_xfs_swap() {
         let s = |fs: &str, label: &str, uuid: &str| MkfsSpec {
             num: 3, fstype: fs.into(), label: label.into(), uuid: uuid.into(),
