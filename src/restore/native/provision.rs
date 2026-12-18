@@ -293,7 +293,13 @@ fn is_fat_serial(u: &str) -> bool {
 /// `<disk>p<N>` first, then sda-style `<disk><N>`. After sfdisk + partprobe
 /// + the settle sleep both candidates are real nodes when they exist.
 fn resolve_part_disk(disk: &Path, num: u32) -> Result<PathBuf> {
-    let p = disk.join(format!("p{num}"));
+    // Kernel naming: loop + nvme/mmc disks get the `pN` suffix APPENDED to
+    // the disk name (/dev/loop0p1, /dev/nvme0n1p1); plain SCSI/SATA/USB
+    // disks get a bare N (/dev/sda1). String-concat both — NEVER
+    // `disk.join("pN")`, which makes /dev/loop0/p1 (a subpath that never
+    // exists). Field bug, lab-pc E.0.4 (2026-12-18): the loop rehearsal
+    // failed here with "partition p1 not found" although loop0p1 existed.
+    let p = PathBuf::from(format!("{}p{}", disk.display(), num));
     if p.exists() {
         return Ok(p);
     }
@@ -576,6 +582,33 @@ mod tests {
     #[test]
     fn wipe_argv_carries_the_disk() {
         assert_eq!(wipe_argv("/dev/loop0"), vec!["wipefs", "-a", "/dev/loop0"]);
+    }
+
+    /// Partition-node naming (lab-pc E.0.4 regression): loop/nvme use the
+    /// APPENDED `pN` suffix (/dev/loop0p1), plain disks a bare N
+    /// (/dev/sda1) — never a `disk/pN` subpath.
+    #[test]
+    fn resolve_part_disk_finds_p_suffix_and_plain_forms() {
+        let dir = std::env::temp_dir().join(format!("keel-partdisk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Loop form: loop0 + loop0p1 (no loop0/1 subpath).
+        let loop0 = dir.join("loop0");
+        std::fs::write(&loop0, b"").unwrap();
+        let loop0p1 = dir.join("loop0p1");
+        std::fs::write(&loop0p1, b"").unwrap();
+        assert_eq!(resolve_part_disk(&loop0, 1).unwrap(), loop0p1);
+        // Plain form: sda + sda1.
+        let sda = dir.join("sda");
+        std::fs::write(&sda, b"").unwrap();
+        let sda2 = dir.join("sda2");
+        std::fs::write(&sda2, b"").unwrap();
+        assert_eq!(resolve_part_disk(&sda, 2).unwrap(), sda2);
+        // Neither form → honest error.
+        let ghost = dir.join("nvme9n9");
+        std::fs::write(&ghost, b"").unwrap();
+        assert!(resolve_part_disk(&ghost, 1).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn mkfs_plan_btrfs_ext4_xfs_swap() {
