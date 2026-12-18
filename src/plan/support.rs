@@ -42,11 +42,14 @@ pub(crate) fn write_restore_script(day: &Path, complete: bool, has_gpt: bool, fa
     let rs = day.join("RESTORE.sh");
     let lines = script.lines().count();
     std::fs::write(&rs, &script).map_err(|e| e.to_string())?;
-    // sealed like every other artifact: 0600 + ownership restored to the
-    // invoking user (a root:root script is useless to the person holding
-    // the USB stick)
+    // 0755, NOT the artifacts' 0600: the script holds no secrets (the borg
+    // passphrase is prompted at runtime) and the user must be able to run
+    // `./RESTORE.sh` on the live image without hand-chmodding first (Kyo,
+    // field-tested repeatedly 2026-12-17/18). Ownership still restored to
+    // the invoking user (a root:root script is useless to the person
+    // holding the USB stick).
     let owner = sudo_owner();
-    sh(&["chmod".into(), "600".into(), rs.to_string_lossy().into_owned()])
+    sh(&["chmod".into(), "755".into(), rs.to_string_lossy().into_owned()])
         .map(|_| ())
         .map_err(|e| e)?;
     if let Some((u, g)) = owner {
@@ -57,7 +60,7 @@ pub(crate) fn write_restore_script(day: &Path, complete: bool, has_gpt: bool, fa
     emit(
         ev,
         &RunEvent::Note(format!(
-            "RESTORE.sh generated ({lines} lines) — the offline restore for this day (sealed 600{})",
+            "RESTORE.sh generated ({lines} lines) — the offline restore for this day (executable 755{}",
             if owner.is_some() { " + owner restored" } else { "" }
         )),
     );
@@ -730,7 +733,7 @@ entries:
         let rs = std::fs::read_to_string(day.join("RESTORE.sh")).unwrap();
         assert!(rs.starts_with("#!"), "must be a shell script, got: {}…", &rs[..20.min(rs.len())]);
         assert!(!rs.contains("PARTIAL"), "a complete run must NOT carry the banner");
-        assert_eq!(mode_of(&day.join("RESTORE.sh")), "600", "sealed like any artifact");
+        assert_eq!(mode_of(&day.join("RESTORE.sh")), "755", "executable — the user runs ./RESTORE.sh on the live image");
         // legit skip: no gpt source (borg-only offsite) — nothing to restore offline
         assert!(!write_restore_script(&day, true, false, &[], &ev).unwrap(), "must skip (no gpt)");
         // #15: an incomplete run STILL gets its script — with the PARTIAL banner.
