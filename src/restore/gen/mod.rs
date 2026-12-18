@@ -326,12 +326,14 @@ fn collect(day_dir: &Path) -> Result<GenCtx> {
     // boot/efi content trees (captured under /boot)
     let mut boot_blocks = String::new();
     for s in m.entries.iter().filter(|s| s.source.starts_with("/boot") && s.source != "/") {
+        let mut made = false;
         for e in ["squashfs", "tar"] {
             if let Some(m2) = s
                 .methods
                 .iter()
                 .find(|m2| m2.ok && m2.engine == e && m2.stream_rel.is_some())
             {
+                made = true;
                 let rel = m2.stream_rel.clone().unwrap();
                 let target = format!("$MROOT/{}", s.source.trim_start_matches('/'));
                 let cmd = match e {
@@ -345,6 +347,27 @@ fn collect(day_dir: &Path) -> Result<GenCtx> {
                     target = target,
                     cmd = cmd,
                     e = e,
+                ));
+            }
+        }
+        // Field bug 2026-12-18 (same family as the aux MANUAL skip): a
+        // borg-only day produced NO boot block at all — the restored system
+        // would have no kernel. borg sits last (priority
+        // btrfs-send-free: squashfs → tar → borg); keel_borg_place resolves
+        // the repo itself and strips the snapshot component for keel/3 trees.
+        if !made {
+            if let Some(m2) = s.methods.iter().find(|m2| m2.ok && m2.engine == "borg" && m2.repo.is_some() && m2.archive.is_some()) {
+                let repo = crate::manifest::clean_repo(m2.repo.as_deref().unwrap());
+                let archive = m2.archive.clone().unwrap();
+                let strip = if s.kind.is_empty() { "0" } else { "1" };
+                let target = format!("$MROOT/{}", s.source.trim_start_matches('/'));
+                boot_blocks.push_str(&format!(
+                    "step \"restoring {src} → {target} (borg archive)\"\nkeel_borg_place \"{repo}\" \"{archive}\" {strip} \"{target}\"\n",
+                    src = s.source,
+                    target = target,
+                    repo = repo,
+                    archive = archive,
+                    strip = strip,
                 ));
             }
         }
@@ -845,7 +868,11 @@ mod tests {
         let s = generate(&day).unwrap();
         let _ = std::fs::remove_dir_all(&day);
         assert!(s.contains("borg extract $BYP --progress \"$BORG_REPO::$BORG_ARCHIVE\"\n"), "keel/2 → extract as-is, no strip");
-        assert!(!s.contains("--strip-components"), "no strip for unknown archive shape");
+        // The exact OS extract line above is the whole strip story for
+        // keel/2: no --strip-components. (keel_borg_place carries the flag
+        // as a runtime 1/0 parameter for keel/3 trees — never applies to
+        // this day, which has no aux borg sources.)
+        assert!(!s.contains("keel_borg_place \"/mnt/backup/borg2\""), "no aux borg placement on a keel/2 OS day");
         assert!(s.contains("keel/2") || s.contains("archive shape unknown"), "the script says the shape is unknown");
     }
 }

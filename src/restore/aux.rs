@@ -81,12 +81,91 @@ pub enum AuxPlan {
         uuid: String,
         label: Option<String>,
     },
+    /// borg-only capture on the SAME filesystem as the OS root, single-level
+    /// subvolume (Kyo field bug 2026-12-18: home/data were borg-only and got
+    /// marked MANUAL "by design" — but with repo discovery + pre-wipe
+    /// validation in place, a borg archive is a first-class placement
+    /// artifact). The script creates the subvolume on the OS disk and
+    /// extracts the archive into it.
+    IntoRootBorg {
+        name: String,
+        source: String,
+        /// Captured repo path (normalized at plan time; re-discovered at
+        /// restore time when the backup disk is mounted elsewhere).
+        repo: String,
+        archive: String,
+        /// keel/3 tree captures store paths with exactly one leading
+        /// component (the snapshot path) → strip it on extract.
+        strip: bool,
+        /// Subvolume name to create on the OS disk (fstab mounts by it).
+        subvol: String,
+    },
+    /// borg-only capture on a SEPARATE btrfs filesystem → fresh target
+    /// disk(s) (`--fs-disk`), captured RAID profile + UUID stamped, the
+    /// subvolume created (or the tree unpacked straight in, top-level) and
+    /// the borg archive extracted into it.
+    FreshFsBorg {
+        name: String,
+        source: String,
+        repo: String,
+        archive: String,
+        strip: bool,
+        uuid: String,
+        label: Option<String>,
+        members: usize,
+        data_raid: Option<String>,
+        meta_raid: Option<String>,
+        /// Captured subvolume name (None = top-level capture → unpack in).
+        subvol: Option<String>,
+    },
+    /// borg-only non-btrfs tree on the SAME filesystem as the OS root →
+    /// extract into `$MROOT/<target>` after the OS restore.
+    IntoRootFsBorg {
+        name: String,
+        source: String,
+        repo: String,
+        archive: String,
+        strip: bool,
+        /// Path relative to `$MROOT` (e.g. `/srv` → `srv`).
+        target: String,
+    },
+    /// borg-only non-btrfs tree on a separate filesystem → fresh single-
+    /// device FS on a user-selected target disk, captured UUID + label
+    /// stamped, the borg archive extracted into it.
+    FreshGenericBorg {
+        name: String,
+        source: String,
+        repo: String,
+        archive: String,
+        strip: bool,
+        fstype: String,
+        uuid: String,
+        label: Option<String>,
+    },
     /// Cannot be placed automatically — the script prints a manual hint.
     Manual {
         name: String,
         source: String,
         reason: String,
     },
+}
+
+/// (repo, archive, strip) of the first successful borg method of a source —
+/// the aux borg placement fallback (field bug 2026-12-18). The repo is
+/// normalized (clean_repo): a trailing-slash path breaks the RESTORE.sh
+/// basename derivation. `strip` mirrors the OS borg path: keel/3 tree
+/// captures carry exactly one leading component (the snapshot path).
+fn pick_borg(s: &MSource) -> Option<(String, String, bool)> {
+    s.methods
+        .iter()
+        .find(|m| m.ok && m.engine == "borg" && m.repo.is_some() && m.archive.is_some())
+        .map(|m| {
+            (
+                crate::manifest::clean_repo(m.repo.as_deref().unwrap()),
+                m.archive.clone().unwrap(),
+                !s.kind.is_empty(),
+            )
+        })
 }
 
 /// Classify every capturable tree source (other than the OS root and the
@@ -136,16 +215,70 @@ pub fn plan_aux(entries: &[MSource], root_uuid: Option<&str>) -> Vec<AuxPlan> {
         if fs.fstype == "btrfs" {
             // The btrfs planner places btrfs streams; a packaged-only day
             // (squashfs/tar, #19) is still auto-placeable — the
-            // subvolume gets created and the archive unpacked into it.
-            // Borg-only (and other non-packaged) sources get a manual hint.
+            // subvolume gets created and the archive unpacked into it; a
+            // borg-only day (field bug 2026-12-18) extracts the archive
+            // into the placed subvolume instead. Priority: btrfs-send →
+            // squashfs/tar → borg (borg needs repo + passphrase at restore
+            // time, so it sits last).
             let packaged = pick_artifact(s, &["squashfs", "tar"]);
             let (artifact, pack_engine) = match pick_artifact(s, &["btrfs-send"]) {
                 Some((_, a)) => (a, None),
                 None => match &packaged {
                     Some((e, a)) => (a.clone(), Some(e.clone())),
                     None => {
+                        if let Some((repo, archive, strip)) = pick_borg(s) {
+                            let root_uuid = match root_uuid {
+                                Some(u) => u,
+                                None => {
+                                    out.push(AuxPlan::Manual {
+                                        name: s.name.clone(),
+                                        source: s.source.clone(),
+                                        reason: "no root filesystem UUID in the manifest — cannot tell same-fs subvolume from separate filesystem".into(),
+                                    });
+                                    continue;
+                                }
+                            };
+                            if fs.uuid == root_uuid {
+                                match subvol {
+                                    Some(sv) if !sv.contains('/') => out.push(AuxPlan::IntoRootBorg {
+                                        name: s.name.clone(),
+                                        source: s.source.clone(),
+                                        repo,
+                                        archive,
+                                        strip,
+                                        subvol: sv.to_string(),
+                                    }),
+                                    Some(sv) => out.push(AuxPlan::Manual {
+                                        name: s.name.clone(),
+                                        source: s.source.clone(),
+                                        reason: format!("nested subvolume path '{sv}' — create the subvolume chain manually, then `borg extract --strip-components 1` the archive into it"),
+                                    }),
+                                    None => out.push(AuxPlan::Manual {
+                                        name: s.name.clone(),
+                                        source: s.source.clone(),
+                                        reason: "top-level capture on the OS filesystem — its content is already part of the rootfs capture".into(),
+                                    }),
+                                }
+                            } else {
+                                let members = fs.members.len().max(1);
+                                out.push(AuxPlan::FreshFsBorg {
+                                    name: s.name.clone(),
+                                    source: s.source.clone(),
+                                    repo,
+                                    archive,
+                                    strip,
+                                    uuid: fs.uuid.clone(),
+                                    label: fs.label.clone(),
+                                    members,
+                                    data_raid: fs.data_raid.clone(),
+                                    meta_raid: fs.meta_raid.clone(),
+                                    subvol: subvol.map(|v| v.to_string()),
+                                });
+                            }
+                            continue;
+                        }
                         let reason = if s.methods.iter().any(|m| m.ok && m.engine == "borg") {
-                            "only a borg archive — offsite by design; extract it from the repo manually (borg extract <repo>::<archive>)".to_string()
+                            "borg capture incomplete (no repo/archive recorded) — extract it from the repo manually (borg extract <repo>::<archive>)".to_string()
                         } else if s.methods.iter().any(|m| m.ok) {
                             let found: Vec<&str> = s.methods.iter().filter(|m| m.ok).map(|m| m.engine.as_str()).collect();
                             format!("btrfs source but this day only has {} artifact(s) — re-capture with a btrfs stream, or place {} manually", found.join(", "), found.join(", "))
@@ -226,11 +359,47 @@ pub fn plan_aux(entries: &[MSource], root_uuid: Option<&str>) -> Vec<AuxPlan> {
             let (engine, artifact) = match pick_artifact(s, &["tar", "squashfs"]) {
                 Some(pair) => pair,
                 None => {
+                    // borg fallback (field bug 2026-12-18) — same placement
+                    // rules as the tar/squashfs paths below.
+                    if let Some((repo, archive, strip)) = pick_borg(s) {
+                        if let Some(ru) = root_uuid {
+                            if fs.uuid == ru {
+                                out.push(AuxPlan::IntoRootFsBorg {
+                                    name: s.name.clone(),
+                                    source: s.source.clone(),
+                                    repo,
+                                    archive,
+                                    strip,
+                                    target: s.source.trim_start_matches('/').to_string(),
+                                });
+                                continue;
+                            }
+                        }
+                        if fs.members.len() != 1 {
+                            out.push(AuxPlan::Manual {
+                                name: s.name.clone(),
+                                source: s.source.clone(),
+                                reason: format!("{} devices under a {} filesystem — a stacked array (mdraid/LVM/zpool); assemble it manually, then `borg extract` the archive into it", fs.members.len(), fs.fstype),
+                            });
+                            continue;
+                        }
+                        out.push(AuxPlan::FreshGenericBorg {
+                            name: s.name.clone(),
+                            source: s.source.clone(),
+                            repo,
+                            archive,
+                            strip,
+                            fstype: fs.fstype.clone(),
+                            uuid: fs.uuid.clone(),
+                            label: fs.label.clone(),
+                        });
+                        continue;
+                    }
                     let reason = if s.methods.iter().any(|m| m.ok && m.engine == "borg") {
-                        "only a borg archive — offsite by design; extract it from the repo manually (borg extract <repo>::<archive>)".to_string()
+                        "borg capture incomplete (no repo/archive recorded) — extract it from the repo manually (borg extract <repo>::<archive>)".to_string()
                     } else if s.methods.iter().any(|m| m.ok) {
                         let found: Vec<&str> = s.methods.iter().filter(|m| m.ok).map(|m| m.engine.as_str()).collect();
-                        format!("{} filesystem — restore needs a tar/squashfs archive, this day only has: {}", fs.fstype, found.join(", "))
+                        format!("{} filesystem — restore needs a tar/squashfs/borg archive, this day only has: {}", fs.fstype, found.join(", "))
                     } else {
                         format!("{} filesystem — no successful method produced a restorable artifact", fs.fstype)
                     };
@@ -331,6 +500,16 @@ mod tests {
                 ..Default::default()
             }],
         }
+    }
+
+    /// keel/3 borg-only source: no stream, but repo + archive recorded.
+    fn borg_src(name: &str, source: &str, fs: Option<MFsIdentity>, subvol: Option<&str>, repo: &str, archive: &str) -> MSource {
+        let mut s = tree_src(name, source, fs, subvol, "borg", true);
+        // borg carries no day-dir stream — the archive lives in the repo
+        s.methods[0].stream_rel = None;
+        s.methods[0].repo = Some(repo.into());
+        s.methods[0].archive = Some(archive.into());
+        s
     }
 
     const ROOT_UUID: &str = "c9128c9a-51e9-42fd-aaaa-7874cff6d0f3";
@@ -482,14 +661,107 @@ mod tests {
     }
 
     #[test]
-    fn plan_aux_borg_only_is_manual() {
-        // Only a borg archive (no btrfs stream) → manual extraction hint.
+    fn plan_aux_borg_only_separate_fs_is_fresh_borg() {
+        // Field bug 2026-12-18: a borg-only capture is a first-class
+        // placement artifact (was: Manual "offsite by design"). Separate
+        // btrfs filesystem → FreshFsBorg with the RAID profile carried.
         let fs = btrfs_fs("4e9169ee-0de2-4cb8-bab9-a1b109ea26cc", vec![fs_member("/dev/nvme0n1")], Some("raid0"), Some("raid1"));
-        let entries = vec![tree_src("data", "/mnt/data", Some(fs), None, "borg", true)];
+        let entries = vec![borg_src("data", "/mnt/data", Some(fs), None, "/mnt/backup/borg-test/", "test-data-2026")];
         let plans = plan_aux(&entries, Some(ROOT_UUID));
         match &plans[0] {
-            AuxPlan::Manual { reason, .. } => assert!(reason.contains("borg"), "hint should mention borg: {reason}"),
+            AuxPlan::FreshFsBorg { repo, archive, strip, subvol, data_raid, .. } => {
+                assert_eq!(repo, "/mnt/backup/borg-test", "repo normalized (clean_repo)");
+                assert_eq!(archive, "test-data-2026");
+                assert!(strip, "kind: tree → strip the leading snapshot component");
+                assert!(subvol.is_none());
+                assert_eq!(data_raid.as_deref(), Some("raid0"));
+            }
+            other => panic!("expected FreshFsBorg, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn plan_aux_borg_only_same_fs_subvol_is_into_root_borg() {
+        // Kyo's actual field shape: /home + /mnt/data as named subvols on
+        // the OS btrfs, borg-only → IntoRootBorg (create subvol + extract).
+        let fs = btrfs_fs(ROOT_UUID, vec![fs_member("/dev/nvme1n1p3")], Some("single"), Some("single"));
+        let entries = vec![
+            borg_src("home", "/home", Some(fs.clone()), Some("home"), "/mnt/backup/borg-test", "test-home-2026"),
+            borg_src("mnt_data", "/mnt/data", Some(fs), Some("data"), "/mnt/backup/borg-test", "test-mnt_data-2026"),
+        ];
+        let plans = plan_aux(&entries, Some(ROOT_UUID));
+        assert_eq!(plans.len(), 2);
+        match &plans[0] {
+            AuxPlan::IntoRootBorg { name, subvol, repo, archive, .. } => {
+                assert_eq!(name, "home");
+                assert_eq!(subvol, "home");
+                assert_eq!(repo, "/mnt/backup/borg-test");
+                assert_eq!(archive, "test-home-2026");
+            }
+            other => panic!("expected IntoRootBorg, got {other:?}"),
+        }
+        match &plans[1] {
+            AuxPlan::IntoRootBorg { name, subvol, .. } => {
+                assert_eq!(name, "mnt_data");
+                assert_eq!(subvol, "data");
+            }
+            other => panic!("expected IntoRootBorg, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn plan_aux_btrfs_stream_wins_over_borg() {
+        // Priority: btrfs-send → squashfs/tar → borg. A day carrying both a
+        // btrfs stream and a borg archive places via the stream.
+        let fs = btrfs_fs(ROOT_UUID, vec![fs_member("/dev/nvme1n1p3")], None, None);
+        let mut s = tree_src("home", "/home", Some(fs), Some("home"), "btrfs-send", true);
+        let mut bm = MMethod { engine: "borg".into(), ok: true, stream_rel: None, extra: Default::default(), ..Default::default() };
+        bm.repo = Some("/mnt/backup/borg".into());
+        bm.archive = Some("test-home".into());
+        s.methods.push(bm);
+        let plans = plan_aux(&[s], Some(ROOT_UUID));
+        assert!(matches!(plans[0], AuxPlan::IntoRoot { .. }), "got {:?}", plans[0]);
+    }
+
+    #[test]
+    fn plan_aux_borg_without_repo_or_archive_stays_manual() {
+        // A failed/incomplete borg method (no repo/archive recorded) cannot
+        // be placed → manual hint, but the reason must say WHY.
+        let fs = btrfs_fs(ROOT_UUID, vec![fs_member("/dev/nvme1n1p3")], None, None);
+        let entries = vec![tree_src("home", "/home", Some(fs), Some("home"), "borg", true)];
+        let plans = plan_aux(&entries, Some(ROOT_UUID));
+        match &plans[0] {
+            AuxPlan::Manual { reason, .. } => assert!(reason.contains("incomplete"), "reason should explain: {reason}"),
             other => panic!("expected Manual, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn plan_aux_ext4_borg_placements() {
+        // ext4 on the OS root fs → IntoRootFsBorg; ext4 elsewhere →
+        // FreshGenericBorg.
+        let mut fs_same = btrfs_fs(ROOT_UUID, vec![fs_member("/dev/nvme1n1p3")], None, None);
+        fs_same.fstype = "ext4".into();
+        let plans = plan_aux(&[borg_src("srv", "/srv", Some(fs_same), None, "/mnt/backup/borg", "test-srv")], Some(ROOT_UUID));
+        match &plans[0] {
+            AuxPlan::IntoRootFsBorg { target, repo, strip, .. } => {
+                assert_eq!(target, "srv");
+                assert_eq!(repo, "/mnt/backup/borg");
+                assert!(strip);
+            }
+            other => panic!("expected IntoRootFsBorg, got {other:?}"),
+        }
+        let mut fs_sep = btrfs_fs("ext4-uuid", vec![fs_member("/dev/sdb1")], None, None);
+        fs_sep.fstype = "ext4".into();
+        fs_sep.label = Some("srvdx".into());
+        let plans = plan_aux(&[borg_src("srv", "/srv", Some(fs_sep), None, "/mnt/backup/borg", "test-srv")], Some(ROOT_UUID));
+        match &plans[0] {
+            AuxPlan::FreshGenericBorg { fstype, uuid, label, .. } => {
+                assert_eq!(fstype, "ext4");
+                assert_eq!(uuid, "ext4-uuid");
+                assert_eq!(label.as_deref(), Some("srvdx"));
+            }
+            other => panic!("expected FreshGenericBorg, got {other:?}"),
         }
     }
 

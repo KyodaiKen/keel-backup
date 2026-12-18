@@ -3,8 +3,9 @@
 
 use std::collections::BTreeMap;
 use crate::restore::gen::GenCtx;
-use crate::restore::helpers::{BASE_TOOLS, MOUNT_RSYNC_HELPER, PV_HELPER, engine_tools,
-    part_num_from_device, tools_for_fstype};
+use crate::restore::aux::AuxPlan;
+use crate::restore::helpers::{BASE_TOOLS, BORG_HELPER, MOUNT_RSYNC_HELPER, PV_HELPER,
+    engine_tools, part_num_from_device, tools_for_fstype};
 
 /// Script head: shebang, banner, usage, `set -euo pipefail`, cd to the day dir.
 pub(crate) fn bash_head(ctx: &GenCtx) -> String {
@@ -96,6 +97,9 @@ step() { echo "  $*"; }
     // `generate` stays a pure function of the day, so the script text can
     // never depend on what the manifest happens to carry.
     s.push_str(MOUNT_RSYNC_HELPER);
+    // Borg repo discovery + per-archive placement (OS, aux and boot content
+    // alike) — same unconditional-push rule as above.
+    s.push_str(BORG_HELPER);
 
     // Root check FIRST — the bootstrap's package install needs root, and the
     // error for a forgotten sudo must be the root error, not "tools missing".
@@ -258,59 +262,40 @@ fi
         .replace("{disk}", &ctx.info.disk)
         .replace("{size}", &ctx.size_str),
     );
-    // dca19fa:1 — borg OS capture: the repo/archive + passphrase are
-    // requested HERE, before the first destructive step. A missing
-    // passphrase (or an unreachable repo) must abort with the disk still
-    // intact — never after the wipe.
-    if let Some((repo, archive, _strip)) = &ctx.os_borg {
+    // dca19fa:1 + field bug 2026-12-18 (borg-only aux sources): the repo +
+    // passphrase are requested HERE, before the first destructive step —
+    // needed when the OS capture is borg OR when any aux source is borg-only.
+    // A missing passphrase (or an unreachable repo) must abort with the disk
+    // still intact — never after the wipe.
+    let aux_borg = ctx.aux_plans.iter().find_map(|p| match p {
+        AuxPlan::IntoRootBorg { repo, archive, .. }
+        | AuxPlan::FreshFsBorg { repo, archive, .. }
+        | AuxPlan::IntoRootFsBorg { repo, archive, .. }
+        | AuxPlan::FreshGenericBorg { repo, archive, .. } => Some((repo.clone(), archive.clone())),
+        _ => None,
+    });
+    // The archive validated pre-wipe: the OS one when present, else the
+    // first aux archive. Repo + passphrase are shared by every borg block
+    // (each aux placement re-resolves its own repo via keel_borg_place).
+    let borg_validate = ctx
+        .os_borg
+        .as_ref()
+        .map(|(r, a, _)| (r.clone(), a.clone()))
+        .or(aux_borg);
+    if let Some((repo, archive)) = &borg_validate {
         s.push_str(&format!(
             r#"
-# --- borg OS capture: repo + passphrase (before anything is destroyed) -----
+# --- borg captures: repo + passphrase (before anything is destroyed) ------
 BORG_REPO="{repo}"
 BORG_ARCHIVE="{archive}"
 # Auto-discovery (Kyo 2026-12-18): the captured path assumed the backup
 # disk was mounted where the source system had it. On a live image it
-# often is not — find the repo wherever the disk lives: first among the
-# existing mounts, then by probing unmounted filesystems READ-ONLY (the
-# backup disk is never modified; a found disk is mounted ro at
-# /mnt/keel-borg so `borg extract` — a read operation — stays safe).
+# often is not — keel_borg_find_repo (helpers above) finds the repo
+# wherever the disk lives and may mount it read-only at /mnt/keel-borg
+# so `borg extract` — a read operation — stays safe.
 BORG_REPO_BASE="${{BORG_REPO##*/}}"
-# Defense in depth (Kyo 2026-12-18): a malformed BORG_REPO (e.g. a bare
-# trailing slash) yields an EMPTY basename, and the discovery below would
-# then match `[ -d "$m/" ]` on the FIRST mount (`/`) → false-positive "//".
-# The generator now normalizes repo paths, but a hand-edited script can
-# reintroduce this — refuse instead of discovering garbage.
-if [ -z "$BORG_REPO_BASE" ]; then
-    echo "  the captured repo path '$BORG_REPO' has no usable directory name"
-    die "borg repo path is malformed — fix BORG_REPO in this script (disk NOT touched)"
-fi
-keel_borg_find_repo() {{
-    local m d tmp
-    # 1. the backup disk is already mounted somewhere
-    while read -r m; do
-        [ -n "$m" ] && [ -d "$m/$BORG_REPO_BASE" ] && {{ printf '%s\n' "$m/$BORG_REPO_BASE"; return 0; }}
-    done < <(findmnt -rn -o TARGET 2>/dev/null)
-    # 2. not mounted: probe candidate filesystems read-only
-    tmp=$(mktemp -d /mnt/keel-repo.XXXXXX 2>/dev/null) || return 1
-    while read -r d; do
-        mount -o ro "$d" "$tmp" 2>/dev/null || continue
-        if [ -d "$tmp/$BORG_REPO_BASE" ]; then
-            umount "$tmp" 2>/dev/null
-            mkdir -p /mnt/keel-borg 2>/dev/null
-            if mount -o ro "$d" /mnt/keel-borg 2>/dev/null; then
-                printf '%s\n' "/mnt/keel-borg/$BORG_REPO_BASE"; return 0
-            fi
-            if mount -o ro "$d" "$tmp" 2>/dev/null; then
-                printf '%s\n' "$tmp/$BORG_REPO_BASE"; return 0
-            fi
-        fi
-        umount "$tmp" 2>/dev/null
-    done < <(lsblk -rno NAME,FSTYPE,MOUNTPOINT 2>/dev/null | awk '$3 == "" && $2 ~ /^(ext2|ext3|ext4|xfs|btrfs|vfat)$/ {{ print "/dev/" $1 }}')
-    rmdir "$tmp" 2>/dev/null
-    return 1
-}}
 if [ ! -d "$BORG_REPO" ]; then
-    FOUND="$(keel_borg_find_repo)" || FOUND=""
+    FOUND="$(keel_borg_find_repo "$BORG_REPO")" || FOUND=""
     if [ -n "$FOUND" ]; then
         say "borg repo found at $FOUND (the captured path $BORG_REPO was not mounted — using the found location)"
         BORG_REPO="$FOUND"
@@ -319,16 +304,16 @@ fi
 if [ ! -d "$BORG_REPO" ]; then
     echo "  the borg repo '$BORG_REPO_BASE' was not found on any mounted or probeable filesystem"
     echo "  mount the backup disk and re-run, or edit BORG_REPO in this script"
-    die "borg repo not found — the OS capture cannot be restored (disk NOT touched)"
+    die "borg repo not found — the borg restore cannot proceed (disk NOT touched)"
 fi
 if [ -z "${{BORG_PASSPHRASE:-}}" ]; then
-    printf 'borg passphrase (BORG_PASSPHRASE) for the OS restore: '
+    printf 'borg passphrase (BORG_PASSPHRASE) for the restore: '
     read -rs BORG_PASSPHRASE || BORG_PASSPHRASE=""
     export BORG_PASSPHRASE
     echo
 fi
 if [ -z "${{BORG_PASSPHRASE:-}}" ]; then
-    die "no borg passphrase supplied — the OS capture is a borg archive and cannot be restored without it (disk NOT touched)"
+    die "no borg passphrase supplied — the borg captures cannot be restored without it (disk NOT touched)"
 fi
 say "borg passphrase supplied"
 # Pre-wipe guarantee (Kyo 2026-12-18): the target disk must NEVER be
@@ -685,11 +670,16 @@ mod tests {
             "no trailing slash left in the baked path"
         );
         let wipe = s.find("WIPE + LAYOUT").expect("wipe section");
-        // defense 2: empty-basename guard, before discovery can run
+        // defense 2: empty-basename guard, before discovery can run. The
+        // guard lives inside keel_borg_find_repo (parameterized so every aux
+        // source resolves its own repo — field bug 2026-12-18); the helper
+        // is pushed at the top of the script, ahead of confirm and wipe.
         let guard = s
-            .find("if [ -z \"$BORG_REPO_BASE\" ]")
+            .find("if [ -z \"$base\" ]")
             .expect("empty-basename guard");
         assert!(guard < wipe, "empty-basename guard runs before anything is destroyed");
+        let find_repo = s.find("keel_borg_find_repo() {").expect("discovery helper");
+        assert!(find_repo < wipe, "discovery helper defined before the wipe");
         // defense 3: pre-wipe validation (borg info opens repo + archive +
         // passphrase in one read-only call; --bypass-lock because the lock
         // check fails on a write-protected repo dir even for reads, borg 1.4.5)

@@ -155,6 +155,18 @@ mount \"${{DISK}}p{rootnum}\" \"$MROOT\"
                 ctx.os_nested_count, ctx.os_engine
             ));
         }
+        // Named btrfs root subvolume — the same handling the squashfs
+        // branch has carried since field round 4: the subvolume is
+        // recreated on the fs top, the archive unpacked INTO it, then it is
+        // mounted at $MROOT — so fstab's `subvol=<name>` and the kernel's
+        // rootflags resolve on first boot. Without it a tar/borg root
+        // landed FLAT on the btrfs top level and the first boot dropped
+        // into an emergency shell (subvol=root missing).
+        let named_sv = ctx.root_subvol.as_ref().filter(|_| ctx.root_btrfs);
+        let cdtgt = match named_sv {
+            Some(sv) => format!("$TOPMNT/{sv}"),
+            None => "$MROOT".to_string(),
+        };
         let mount_os = if ctx.os_engine == "borg" {
             // dca19fa:1 — borg OS capture: the archive lives in the repo
             // (BORG_REPO/BORG_ARCHIVE are set in the confirm section, where
@@ -162,8 +174,8 @@ mount \"${{DISK}}p{rootnum}\" \"$MROOT\"
             // (verified against borg 1.4.5): it extracts into the cwd.
             // keel/3 trees were captured from a read-only snapshot → exactly
             // one top-level component in the archive → strip it so the
-            // contents land directly in $MROOT. keel/2 (no kind:) has an
-            // unknown archive shape → extract as-is and say so.
+            // contents land directly in the OS root. keel/2 (no kind:) has
+            // an unknown archive shape → extract as-is and say so.
             let (_repo, _archive, strip) = ctx.os_borg.as_ref().expect("borg engine carries repo+archive");
             let strip_flag = if *strip { " --strip-components 1" } else { "" };
             let k2_note = if *strip { "" } else {
@@ -171,16 +183,44 @@ mount \"${{DISK}}p{rootnum}\" \"$MROOT\"
             };
             format!(
                 "if [ ! -d \"$BORG_REPO\" ]; then\n
-echo \"  the borg repo $BORG_REPO is not visible — is the backup disk mounted where the source system had it? (edit BORG_REPO in this script if not)\"\nfalse\nfi\n{note}# --bypass-lock only when the repo sits on the read-only discovery\n# mount (/mnt/keel-borg): borg's lock check fails on a write-protected\n# repo dir even for reads (verified borg 1.4.5). A rw-mounted repo keeps\n# the normal lock semantics.\nBYP=\"\"; case \"$BORG_REPO\" in /mnt/keel-borg/*) BYP=\"--bypass-lock\";; esac\ncd \"$MROOT\"\nborg extract $BYP --progress \"$BORG_REPO::$BORG_ARCHIVE\"{strip}\ncd /
+echo \"  the borg repo $BORG_REPO is not visible — is the backup disk mounted where the source system had it? (edit BORG_REPO in this script if not)\"\nfalse\nfi\n{note}# --bypass-lock only when the repo sits on the read-only discovery\n# mount (/mnt/keel-borg): borg's lock check fails on a write-protected\n# repo dir even for reads (verified borg 1.4.5). A rw-mounted repo keeps\n# the normal lock semantics.\nBYP=\"\"; case \"$BORG_REPO\" in /mnt/keel-borg/*) BYP=\"--bypass-lock\";; esac\ncd \"{cdtgt}\"\nborg extract $BYP --progress \"$BORG_REPO::$BORG_ARCHIVE\"{strip}\ncd /
 ",
                 note = k2_note,
                 strip = strip_flag,
+                cdtgt = cdtgt,
             )
         } else {
-            format!("keel_pv \"{rel}\" | zstd -dc | tar -x -C \"$MROOT\" --numeric-owner", rel = ctx.os_rel)
+            format!(
+                "keel_pv \"{rel}\" | zstd -dc | tar -x -C \"{cdtgt}\" --numeric-owner",
+                rel = ctx.os_rel,
+                cdtgt = cdtgt,
+            )
         };
-        s.push_str(&format!(
-            "
+        if let Some(sv) = named_sv {
+            s.push_str(&format!(
+                "
+# --- MOUNT + RESTORE OS ({engine}, named subvolume '{sv}') ----------------------------
+MROOT=/mnt/keel-root
+say \"restoring the operating system onto ${{DISK}}p{rootnum} (btrfs subvolume '{sv}')\"
+TOPMNT=/mnt/keel-top
+mkdir -p \"$TOPMNT\"
+mount -o subvolid=5 \"${{DISK}}p{rootnum}\" \"$TOPMNT\"
+btrfs subvolume create \"$TOPMNT/{sv}\"
+{mount_os}
+umount \"$TOPMNT\" && rm -rf \"$TOPMNT\"
+mkdir -p \"$MROOT\"
+mount -o subvol={sv} \"${{DISK}}p{rootnum}\" \"$MROOT\"
+{mount_extra}
+",
+                sv = sv,
+                rootnum = ctx.root_num,
+                engine = ctx.os_engine,
+                mount_os = mount_os,
+                mount_extra = mount_extra,
+            ));
+        } else {
+            s.push_str(&format!(
+                "
 # --- MOUNT + RESTORE OS ({engine}) --------------------------------------------------------
 MROOT=/mnt/keel-root
 say \"restoring the operating system onto ${{DISK}}p{rootnum} ({engine})\"
@@ -189,11 +229,12 @@ mount \"${{DISK}}p{rootnum}\" \"$MROOT\"
 {mount_os}
 {mount_extra}
 ",
-            rootnum = ctx.root_num,
-            engine = ctx.os_engine,
-            mount_os = mount_os,
-            mount_extra = mount_extra,
-        ));
+                rootnum = ctx.root_num,
+                engine = ctx.os_engine,
+                mount_os = mount_os,
+                mount_extra = mount_extra,
+            ));
+        }
     }
     s
 }
@@ -336,6 +377,58 @@ mod tests {
         // live env without an SELinux LSM)
         assert!(s.contains("retrying WITHOUT extended attributes"));
         assert!(s.contains("rsync -aHA --numeric-ids --no-i-r --whole-file --info=progress2"));
+    }
+
+    #[test]
+    fn borg_root_named_subvol_recreates_it_before_extract() {
+        // Kyo field day 2026-12-18: rootfs = borg archive of the NAMED btrfs
+        // subvolume 'root'. The subvolume must be recreated on the fs top,
+        // the archive extracted INTO it, and it mounted at $MROOT — else the
+        // contents land FLAT on the btrfs top level and the first boot
+        // (rootflags=subvol=root) drops into an emergency shell.
+        let m = TAR_ROOT_MANIFEST
+            .replace("  fs:", "  subvol: root\n  fs:")
+            .replace(
+                "  - engine: tar\n    ok: true\n    stream_rel: os/rootfs.tar.zst\n",
+                "  - engine: borg\n    ok: true\n    archive: test-rootfs-2026\n    repo: /mnt/backup/borg\n",
+            );
+        let day = synth_day("borg-subvol", &m);
+        let s = generate(&day).unwrap();
+        let _ = std::fs::remove_dir_all(&day);
+        assert!(s.contains("# --- MOUNT + RESTORE OS (borg, named subvolume 'root')"), "named-subvol header; got:\n{s}");
+        assert!(s.contains("btrfs subvolume create \"$TOPMNT/root\""), "subvolume recreated on the fs top");
+        assert!(
+            s.contains("cd \"$TOPMNT/root\""),
+            "borg extract cds into the recreated subvolume (no -C in borg); got:\n{s}"
+        );
+        let ext = s
+            .find("borg extract $BYP --progress")
+            .expect("borg extract present");
+        let mnt = s
+            .find("mount -o subvol=root \"${DISK}p3\" \"$MROOT\"")
+            .expect("subvolume mounted at $MROOT after the extract");
+        assert!(mnt > ext, "the $MROOT mount comes after the extract");
+        // the OS extract must NOT target the flat top-level mount anymore
+        let cds = s.find("cd \"$TOPMNT/root\"").expect("cd into subvolume");
+        assert!(!s[cds..].contains("cd \"$MROOT\""), "no flat $MROOT cd after the extract");
+        assert!(!s.contains("${{"), "no template brace leaks");
+    }
+
+    #[test]
+    fn tar_root_named_subvol_unpacks_into_recreated_subvolume() {
+        // Same placement rule for a tar OS root on a named btrfs subvolume.
+        let m = TAR_ROOT_MANIFEST.replace("  fs:", "  subvol: root\n  fs:");
+        let day = synth_day("tar-subvol", &m);
+        let s = generate(&day).unwrap();
+        let _ = std::fs::remove_dir_all(&day);
+        assert!(s.contains("# --- MOUNT + RESTORE OS (tar, named subvolume 'root')"), "named-subvol header; got:\n{s}");
+        assert!(s.contains("btrfs subvolume create \"$TOPMNT/root\""));
+        assert!(
+            s.contains("keel_pv \"os/rootfs.tar.zst\" | zstd -dc | tar -x -C \"$TOPMNT/root\" --numeric-owner"),
+            "tar unpacks INTO the recreated subvolume; got:\n{s}"
+        );
+        assert!(s.contains("mount -o subvol=root \"${DISK}p3\" \"$MROOT\""), "mounted at $MROOT after");
+        assert!(!s.contains("${{"), "no template brace leaks");
     }
 
     #[test]

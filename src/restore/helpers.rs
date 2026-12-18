@@ -80,6 +80,87 @@ keel_sq_mount_rsync() {
 }
 "#;
 
+/// Borg helpers for borg-backed restores (OS + aux + boot content). Pushed
+/// unconditionally next to PV_HELPER so `generate` stays a pure function of
+/// the day. `keel_borg_find_repo` re-discovered its shape from the OS-only
+/// inline version (dca19fa:1): the captured repo path is now a parameter,
+/// because aux sources may live in a DIFFERENT repo than the OS capture —
+/// each `keel_borg_place` call resolves its own.
+pub(crate) const BORG_HELPER: &str = r#"
+# find a usable location for a captured borg repo path.
+# $1=captured repo path → prints the resolved repo dir, or fails.
+# Auto-discovery (Kyo 2026-12-18): the captured path assumed the backup
+# disk was mounted where the source system had it. On a live image it
+# often is not — find the repo wherever the disk lives: first among the
+# existing mounts, then by probing unmounted filesystems READ-ONLY (the
+# backup disk is never modified; a found disk is mounted ro at
+# /mnt/keel-borg so `borg extract` — a read operation — stays safe).
+keel_borg_find_repo() {
+    local cap="$1" base m d tmp
+    base="${cap##*/}"
+    # Defense in depth (Kyo 2026-12-18): a malformed captured repo path
+    # (e.g. a bare trailing slash) yields an EMPTY basename, and the mount
+    # scan would then match `[ -d "$m/" ]` on the FIRST mount (`/`) →
+    # false-positive "//". Refuse instead of discovering garbage.
+    if [ -z "$base" ]; then
+        echo "  the captured repo path '$cap' has no usable directory name" >&2
+        return 1
+    fi
+    # 1. the backup disk is already mounted somewhere
+    while read -r m; do
+        [ -n "$m" ] && [ -d "$m/$base" ] && { printf '%s\n' "$m/$base"; return 0; }
+    done < <(findmnt -rn -o TARGET 2>/dev/null)
+    # 2. not mounted: probe candidate filesystems read-only
+    tmp=$(mktemp -d /mnt/keel-repo.XXXXXX 2>/dev/null) || return 1
+    while read -r d; do
+        mount -o ro "$d" "$tmp" 2>/dev/null || continue
+        if [ -d "$tmp/$base" ]; then
+            umount "$tmp" 2>/dev/null
+            mkdir -p /mnt/keel-borg 2>/dev/null
+            if mount -o ro "$d" /mnt/keel-borg 2>/dev/null; then
+                printf '%s\n' "/mnt/keel-borg/$base"; return 0
+            fi
+            if mount -o ro "$d" "$tmp" 2>/dev/null; then
+                printf '%s\n' "$tmp/$base"; return 0
+            fi
+        fi
+        umount "$tmp" 2>/dev/null
+    done < <(lsblk -rno NAME,FSTYPE,MOUNTPOINT 2>/dev/null | awk '$3 == "" && $2 ~ /^(ext2|ext3|ext4|xfs|btrfs|vfat)$/ { print "/dev/" $1 }')
+    rmdir "$tmp" 2>/dev/null
+    return 1
+}
+
+# extract one borg tree archive into a destination directory.
+# $1=captured repo  $2=archive  $3=strip (1|0)  $4=destination dir
+# borg stores keel/3 tree captures with exactly one leading component (the
+# snapshot path, leading slash stripped — verified borg 1.4.5), so strip=1
+# unpacks the tree's CONTENTS into $dst. The repo is resolved per call: the
+# captured path when mounted, else re-discovered (the confirm section's
+# discovery may have left the disk mounted ro at /mnt/keel-borg, which the
+# mount scan finds immediately).
+keel_borg_place() {
+    local cap="$1" archive="$2" strip="$3" dst="$4" repo byp=""
+    if [ -d "$cap" ]; then
+        repo="$cap"
+    else
+        repo="$(keel_borg_find_repo "$cap")" || {
+            echo "  FATAL: borg repo '$cap' not found — cannot extract $archive" >&2
+            return 1
+        }
+    fi
+    # --bypass-lock only when the repo sits on the read-only discovery mount:
+    # borg's lock check fails on a write-protected repo dir even for reads
+    # (verified borg 1.4.5). A rw-mounted repo keeps normal lock semantics.
+    case "$repo" in /mnt/keel-borg/*) byp="--bypass-lock";; esac
+    mkdir -p "$dst"
+    if [ "$strip" = "1" ]; then
+        (cd "$dst" && borg extract $byp --progress --strip-components 1 "$repo::$archive")
+    else
+        (cd "$dst" && borg extract $byp --progress "$repo::$archive")
+    fi
+}
+"#;
+
 /// Progress pipe for stream restores, in the exact pv format the old backup
 /// restore scripts used. `-f` matters: pv ≥1.12 prints NOTHING when stderr is
 /// not a tty — and RESTORE.sh output is routinely piped/tee'd into a log.
