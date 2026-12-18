@@ -97,13 +97,26 @@ places every captured tree:
 | btrfs, separate (multi-device) filesystem | `--fs-disk` per member; recreates the RAID profile, stamps the UUID, receives |
 | ext4/xfs, separate filesystem | `--fs-disk name=/dev/disk`; mkfs + UUID/label stamp + tar unpack |
 | ext4/xfs tree, same fs as root | tar unpack into the restored root at the source path |
-| squashfs / tar artifacts | unsquashfs / tar unpack (any filesystem) |
+| squashfs / tar artifacts | squashfs: mount read-only + rsync (`--whole-file`); tar: zstd + tar unpack (any filesystem) |
 | zfs / f2fs / ufs | manual hint with the exact create/mount/unpack path |
 | borg-only sources | offsite by design — extract from the repo |
 
 Device names are never trusted: the target disk is a CLI argument, separate
 filesystems are `--fs-disk` arguments, and UUIDs/labels are stamped from the
 manifest so the restored fstab resolves.
+
+**Live-environment tools** (re-evaluated 2026-12-18, Kyo): before the first
+destructive step the script checks the tools this day actually needs — base
+tools (util-linux/coreutils: findmnt, lsblk, sfdisk, wipefs, mount, …), the
+mkfs tools for each captured filesystem type, `rsync` for squashfs artifacts,
+and `efibootmgr` when NVRAM was captured — and installs what's missing via
+the first available package manager (network probe first; otherwise it dies
+with the list BEFORE the disk is touched; offline path: `tools-portable/bin`).
+`unsquashfs`/squashfs-tools are deliberately **not** fetched: squashfs images
+restore by mount + rsync, and unsquashfs is only a last-resort fallback if a
+mount ever fails — if it's absent then, the script reports FATAL before
+anything is destroyed. Custom keel ISOs should bake the tools in; the
+bootstrap then degrades from installer to sanity check.
 
 ### Restore in the TUI
 
