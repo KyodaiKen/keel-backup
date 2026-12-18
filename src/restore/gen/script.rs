@@ -54,13 +54,50 @@ pub(crate) fn bash_head(ctx: &GenCtx) -> String {
     // DIRECTLY to the log (a shell redirect, unbuffered, no pipeline in
     // between), so the log ALWAYS ends with the failure point.
     s.push_str("command -v stdbuf >/dev/null 2>&1 && KBUF=\"stdbuf -oL\" || KBUF=\"\"\n");
+    // Field bug 2026-12-18 (Kyo, lsblk after a failed run): every keel
+    // mount point stayed mounted — the FINISH unmounts only run on success,
+    // and a signal death skips the EXIT trap entirely. So the EXIT trap now
+    // ALSO unmounts everything under /mnt/keel* for ANY reason, and INT/TERM
+    // route through `exit` so the trap always fires.
+    s.push_str(r#"
+keel_umount_all() {
+    # Unmount every keel mount point, deepest first, with retries.
+    # Idempotent — the FINISH section's explicit unmounts make this a
+    # no-op on success. Never changes the script's exit status.
+    local t pass pending
+    for pass in 1 2 3; do
+        pending=0
+        while read -r t; do
+            [ -n "$t" ] || continue
+            pending=1
+            umount -R "$t" 2>/dev/null || true
+        done < <(findmnt -rn -o TARGET 2>/dev/null | grep '^/mnt/keel' | awk '{ print length($0), $0 }' | sort -rn | cut -d' ' -f2-)
+        if [ "$pending" -eq 0 ]; then break; fi
+        sleep 1
+    done
+    # Last resort: lazy-detach whatever still holds on (a dying borg/
+    # rsync can keep files open for a moment after the trap fires).
+    while read -r t; do
+        [ -n "$t" ] || continue
+        if umount -l "$t" 2>/dev/null; then
+            echo "  note: lazy-unmounted $t (a process was still holding it)"
+        else
+            echo "  WARN: could not unmount $t — do NOT pull the backup disk yet" >&2
+        fi
+    done < <(findmnt -rn -o TARGET 2>/dev/null | grep '^/mnt/keel' || true)
+    return 0
+}
+"#);
+
     s.push_str("if [ -w . ]; then\n");
-    s.push_str("    trap 'st=$?; echo \"── keel restore exited (status $st; last command: ${BASH_COMMAND})\" >> \"$PWD/restore.log\"' EXIT\n");
+    s.push_str("    trap 'st=$?; keel_umount_all; echo \"── keel restore exited (status $st; last command: ${BASH_COMMAND})\" >> \"$PWD/restore.log\"' EXIT\n");
     s.push_str("    exec > >($KBUF tee >($KBUF awk \"$KEEL_AWK_FILTER\" >> \"$PWD/restore.log\")) 2> >($KBUF tee >($KBUF awk \"$KEEL_AWK_FILTER\" >> \"$PWD/restore.log\") >&2)\n");
     s.push_str("    echo \"logging this run to $PWD/restore.log (progress lines stripped)\"\n");
     s.push_str("else\n");
+    s.push_str("    trap 'keel_umount_all' EXIT\n");
     s.push_str("    echo \"note: day dir is not writable — no restore.log will be written\" >&2\n");
-    s.push_str("fi\n\n");
+    s.push_str("fi\n");
+    s.push_str("trap 'exit 130' INT\ntrap 'exit 143' TERM\n\n");
     s.push_str("[ -d tools-portable/bin ] && export PATH=\"$PWD/tools-portable/bin:$PATH\" \\\n                           LD_LIBRARY_PATH=\"$PWD/tools-portable/bin:${LD_LIBRARY_PATH:-}\"\n\n");
     s
 }
@@ -214,13 +251,10 @@ fi
 pub(crate) fn bash_safety() -> String {
     let mut s = String::new();
     s.push_str(r#"
-# clean up mount points left by an interrupted earlier keel run — they are
-# ours by naming convention; anything ELSE mounted still dies below.
-for m in /mnt/keel-top /mnt/keel-root /mnt/keel-aux; do
-    if mountpoint -q "$m"; then
-        umount -R "$m" 2>/dev/null || umount "$m" 2>/dev/null || true
-    fi
-done
+# clean up mount points left by an interrupted earlier keel run (a SIGKILL
+# skips even the EXIT trap) — every /mnt/keel* point is ours by naming
+# convention; anything ELSE mounted still dies below.
+keel_umount_all
 
 [ -e "/sys/block/$NAME" ] || die "$NAME is not a whole disk (no /sys/block/$NAME)"
 

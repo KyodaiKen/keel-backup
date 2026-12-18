@@ -309,7 +309,7 @@ mod tests {
         assert!(s.contains("grub2-mkconfig -o /boot/grub2/grub.cfg"));
         assert!(!s.contains(r#"wait it out.\n"#), "literal backslash-n leaked into the finish message");
         let guard = s.find("is not a whole disk").expect("guard");
-        let cleanup = s.find("/mnt/keel-top /mnt/keel-root /mnt/keel-aux").expect("stale-mount cleanup");
+        let cleanup = s.find("\nkeel_umount_all\n").expect("stale-mount cleanup call");
         assert!(cleanup < guard, "stale keel mounts cleaned before the guard");
         // /dev/log hand-off (dracut's "No '/dev/log'" noise): bind-mounted
         // when the live image has one, unmounted before /dev itself.
@@ -475,6 +475,14 @@ mod tests {
         assert!(s.contains("tee >($KBUF awk \"$KEEL_AWK_FILTER\" >> \"$PWD/restore.log\")"), "restore.log tee with progress filter emitted");
         assert!(s.contains("KBUF=\"stdbuf -oL\""), "log pipeline stages line-buffered when stdbuf exists");
         assert!(s.contains("keel restore exited (status $st"), "EXIT trap appends the exit marker directly to the log");
+        // Field bug 2026-12-18 (lsblk: all targets still mounted): the EXIT
+        // trap must unmount every keel mount point on ANY exit, and INT/TERM
+        // must route through `exit` (a bare signal death skips the EXIT trap).
+        assert!(s.contains("keel_umount_all() {"), "unmount-all cleanup function defined");
+        assert!(s.contains("st=$?; keel_umount_all;"), "EXIT trap unmounts before writing the log marker");
+        assert!(s.contains("trap 'keel_umount_all' EXIT"), "unwritable day dir still gets the cleanup trap");
+        assert!(s.contains("trap 'exit 130' INT"), "INT routes through exit so the trap fires");
+        assert!(s.contains("trap 'exit 143' TERM"), "TERM routes through exit so the trap fires");
         assert!(
             s.contains("split($0, seg, \"\\r\")"),
             "awk filter splits on carriage returns"
