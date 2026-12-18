@@ -206,16 +206,19 @@ fn collect(day_dir: &Path) -> Result<GenCtx> {
             let rel = m2.stream_rel.clone().unwrap();
             Some((
                 rel.clone(),
-                // --xattrs: restore SELinux/user xattrs stored at capture
-                // (tar 1.35 default extract restores nothing — kernel
-                // assigns default contexts instead → mislabeled system).
-                format!("keel_pv \"{rel}\" | zstd -dc | tar -x -C \"$MROOT\" --numeric-owner --xattrs"),
+                // --xattrs + --xattrs-include='*': restore the SELinux/user
+                // xattrs stored at capture. tar 1.35's EXTRACT side restores
+                // ONLY user.* xattrs without an include pattern (xattrs.c:
+                // xattrs_kw_included, archiving=false) — security.selinux is
+                // silently masked before setxattr is ever called → mislabeled
+                // system (field bug 2026-12-18).
+                format!("keel_pv \"{rel}\" | zstd -dc | tar -x -C \"$MROOT\" --numeric-owner --xattrs --xattrs-include='*'"),
             ))
         } else if let Some((eng, art)) = first_ok_artifact(s) {
             match eng.as_str() {
                 "tar" => Some((
                     art.clone(),
-                    format!("keel_pv \"{art}\" | zstd -dc | tar -x -C \"$MROOT\" --numeric-owner --xattrs"),
+                    format!("keel_pv \"{art}\" | zstd -dc | tar -x -C \"$MROOT\" --numeric-owner --xattrs --xattrs-include='*'"),
                 )),
                 "squashfs" => Some((art.clone(), format!("keel_sq_mount_rsync \"{art}\" \"$MROOT\""))),
                 "btrfs-send" => Some((art.clone(), format!(
@@ -371,7 +374,19 @@ fn collect(day_dir: &Path) -> Result<GenCtx> {
                 let target = format!("$MROOT/{}", s.source.trim_start_matches('/'));
                 let cmd = match e {
                     "squashfs" => format!("keel_sq_mount_rsync \"{rel}\" \"{target}\""),
-                    _ => format!("keel_pv \"{rel}\" | zstd -dc | tar -x -C \"{target}\" --numeric-owner --xattrs"),
+                    // ESP stays on tar's extract defaults: vfat cannot hold
+                    // xattrs (the policy's genfscon synthesizes dosfs_t, so
+                    // nothing needs restoring) and --xattrs-include='*' there
+                    // would spam a per-file ENOTSUP warning.
+                    _ if s.source == "/boot/efi" => {
+                        format!("keel_pv \"{rel}\" | zstd -dc | tar -x -C \"{target}\" --numeric-owner --xattrs")
+                    }
+                    // --xattrs-include='*': tar 1.35 extract restores ONLY
+                    // user.* xattrs by default (xattrs.c:
+                    // xattrs_kw_included, archiving=false) — security.selinux
+                    // would be silently masked → unlabeled_t death spiral
+                    // (field bug 2026-12-18).
+                    _ => format!("keel_pv \"{rel}\" | zstd -dc | tar -x -C \"{target}\" --numeric-owner --xattrs --xattrs-include='*'"),
                 };
                 boot_blocks.push_str(&format!(
                     "if [ -f \"{rel}\" ]; then\n    step \"restoring {src} → {target}\"\n    {cmd}\nelse\n    echo \"  (no {e} capture for {src} — skipped)\"\nfi\n",
@@ -899,5 +914,32 @@ mod tests {
         assert!(line.contains("|| { rc=$?;"), "exit-1 tolerance on the OS extract");
         assert!(!s.contains("keel_borg_place \"/mnt/backup/borg2\""), "no aux borg placement on a keel/2 OS day");
         assert!(s.contains("keel/2") || s.contains("archive shape unknown"), "the script says the shape is unknown");
+    }
+
+    #[test]
+    fn esp_tar_extract_keeps_default_xattrs_other_tar_extracts_get_include_all() {
+        // GNU tar 1.35's extract side restores ONLY user.* xattrs unless
+        // --xattrs-include='*' is given (xattrs.c: xattrs_kw_included with
+        // archiving=false) — security.selinux would be silently masked out
+        // before setxattr (field bug: unlabeled_t death spiral, 2026-12-18).
+        // Every label-carrying extract gets the flag; the ESP (vfat) must
+        // NOT: the fs cannot hold xattrs (genfscon synthesizes dosfs_t) and
+        // the flag would spam a per-file ENOTSUP warning.
+        let m = TAR_ROOT_MANIFEST.replace(
+            "- name: gpt\n",
+            "- name: boot\n  source: /boot\n  category: boot\n  kind: tree\n  methods:\n  - engine: tar\n    ok: true\n    stream_rel: boot/boot.tar.zst\n- name: efi\n  source: /boot/efi\n  category: boot\n  kind: tree\n  methods:\n  - engine: tar\n    ok: true\n    stream_rel: boot/esp.tar.zst\n- name: gpt\n",
+        );
+        let day = synth_day("esp-xattr", &m);
+        let s = generate(&day).unwrap();
+        let _ = std::fs::remove_dir_all(&day);
+
+        let root_line = s.lines().find(|l| l.contains("keel_pv \"os/rootfs.tar.zst\"")).expect("rootfs tar extract line");
+        assert!(root_line.contains("--xattrs-include='*'"), "rootfs extract must restore ALL xattrs: {root_line}");
+        let boot_line = s.lines().find(|l| l.contains("keel_pv \"boot/boot.tar.zst\"")).expect("/boot tar extract line");
+        assert!(boot_line.contains("--xattrs-include='*'"), "/boot extract must restore ALL xattrs: {boot_line}");
+        let esp_line = s.lines().find(|l| l.contains("keel_pv \"boot/esp.tar.zst\"")).expect("/boot/efi tar extract line");
+        assert!(esp_line.contains("--xattrs"), "ESP keeps plain --xattrs");
+        assert!(!esp_line.contains("--xattrs-include"), "ESP (vfat) must NOT pass the include flag (ENOTSUP warning spam): {esp_line}");
+        assert!(!s.contains("${{"), "no template brace leaks");
     }
 }

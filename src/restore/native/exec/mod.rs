@@ -8,7 +8,7 @@
 //!
 //! Pipeline shapes mirror the RESTORE.sh generator (gen/content.rs) and the
 //! dry-run renderer, so the preview never lies about the run:
-//! `zstd -dc <art> | tar -x -C <target> --numeric-owner --xattrs` (+ `--same-owner`
+//! `zstd -dc <art> | tar -x -C <target> --numeric-owner --xattrs --xattrs-include='*'` (+ `--same-owner`
 //! when root), squashfs = `mount -o ro,loop` + `rsync -aHAX --numeric-ids`
 //! with a no-xattr retry pass (unsquashfs only as the non-root fallback),
 //! `cp -a <dir>/. <target>/`.
@@ -62,6 +62,11 @@ struct Step {
     strip: usize,
     /// Manifest `raw_bytes` — the finite progress-bar total for tar.
     raw_total: Option<u64>,
+    /// True for the ESP source (`/boot/efi`): vfat cannot hold xattrs (the
+    /// policy's genfscon synthesizes dosfs_t), so its tar extract keeps the
+    /// defaults — `--xattrs-include='*'` there would spam a per-file ENOTSUP
+    /// warning (field bug 2026-12-18).
+    esp: bool,
 }
 
 /// Resolve the selection into concrete steps. Pure — no binaries run, no
@@ -151,6 +156,7 @@ fn build_steps(day: &NativeDay, opts: &NativeOpts) -> Result<Vec<Step>> {
             archive: m.archive.clone(),
             strip: crate::restore::model::borg_strip_components(&src.kind, m.snapshot.as_deref()),
             raw_total: m.raw_bytes,
+            esp: src.captured.trim_end_matches('/') == "/boot/efi",
         });
     }
     Ok(steps)
@@ -223,6 +229,7 @@ fn build_steps_selected(day: &NativeDay, sel: &[dryrun::SelectedSource]) -> Resu
             archive: m.archive.clone(),
             strip: crate::restore::model::borg_strip_components(&src.kind, m.snapshot.as_deref()),
             raw_total: m.raw_bytes,
+            esp: src.captured.trim_end_matches('/') == "/boot/efi",
         });
     }
     Ok(steps)

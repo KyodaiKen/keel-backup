@@ -19,7 +19,7 @@ use crate::engine::proc::stderr_text;
 /// Spinner frames, same set as `cmd_run`'s bars.
 const TICKS: &str = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏";
 
-/// `zstd -dc <art> | tar -x -C <target> --numeric-owner --xattrs [--same-owner]`.
+/// `zstd -dc <art> | tar -x -C <target> --numeric-owner --xattrs --xattrs-include='*' [--same-owner]`.
 /// The pump thread counts extracted raw bytes (the progress position); both
 /// children's stderr is kept for the error message.
 pub(super) fn run_tar(step: &Step, root: bool, mp: &MultiProgress) -> Result<()> {
@@ -58,6 +58,15 @@ pub(super) fn run_tar(step: &Step, root: bool, mp: &MultiProgress) -> Result<()>
         // system; the /.autorelabel net can't even exec then).
         "--xattrs".to_string(),
     ];
+    // --xattrs-include='*': tar 1.35's extract side restores ONLY user.*
+    // xattrs without an include pattern (xattrs.c: xattrs_kw_included,
+    // archiving=false) — security.selinux is silently masked before
+    // setxattr is ever called (field bug 2026-12-18). No shell here, so the
+    // arg is the literal `*`. ESP (vfat) keeps the defaults: the fs cannot
+    // hold xattrs and the flag would spam a per-file ENOTSUP warning.
+    if !step.esp {
+        targs.push("--xattrs-include=*".to_string());
+    }
     if root {
         targs.push("--same-owner".to_string());
     }

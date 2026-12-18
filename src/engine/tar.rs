@@ -70,9 +70,13 @@ pub fn tar_stream(cfg: &TarStreamConfig) -> Result<SentStream> {
     // compute exec contexts → red "Unable to fix SELinux security context"
     // storm, and the /.autorelabel safety net itself cannot exec (death
     // spiral). Field bug: 2026-12-18 tar day. Restore side must pass
-    // --xattrs too (all extraction sites); harmless for vfat sources
-    // (ESP archives contain no xattrs) and for fs without xattr support
-    // (tar warns, extraction continues).
+    // --xattrs AND --xattrs-include='*': tar 1.35's extract side restores
+    // ONLY user.* xattrs without an include pattern (xattrs.c:
+    // xattrs_kw_included with archiving=false) — security.selinux is
+    // masked out before setxattr is ever called, silently, exit 0. The ESP
+    // (vfat) extract stays on defaults: the fs cannot hold xattrs (the
+    // policy's genfscon synthesizes dosfs_t) and the flag would spam a
+    // per-file ENOTSUP warning.
     let mut targs: Vec<String> =
         vec!["-c".to_string(), "--one-file-system".to_string(), "--xattrs".to_string()];
     for e in cfg.excludes {

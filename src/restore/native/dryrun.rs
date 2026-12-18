@@ -123,7 +123,20 @@ fn would_run(m: &NativeMethod, src: &NativeSource, target: &str) -> String {
             }
             cmd
         }
-        "tar" => format!("zstd -dc {art} | tar -x -C {target} --numeric-owner --xattrs"),
+        "tar" => {
+            // --xattrs-include='*': tar 1.35 extract restores ONLY user.*
+            // xattrs by default (xattrs.c: xattrs_kw_included,
+            // archiving=false) — security.selinux would be silently masked
+            // → unlabeled_t death spiral (field bug 2026-12-18). ESP (vfat)
+            // keeps the defaults: genfscon synthesizes dosfs_t and the flag
+            // would spam a per-file ENOTSUP warning.
+            let inc = if src.captured.trim_end_matches('/') == "/boot/efi" {
+                ""
+            } else {
+                " --xattrs-include='*'"
+            };
+            format!("zstd -dc {art} | tar -x -C {target} --numeric-owner --xattrs{inc}")
+        }
         "squashfs" => format!("mount -t squashfs -o ro,loop {art} <mnt> && rsync -aHAX --numeric-ids --no-i-r --whole-file <mnt>/ {target}/ && umount <mnt>"),
         "borg" => {
             let repo = m.repo.as_deref().unwrap_or("<repo>");
@@ -389,7 +402,7 @@ entries:
         assert!(text.contains("method: tar"));
         // home: tar into /home
         assert!(text.contains("[2] home · tree · home"));
-        assert!(text.contains(&format!("would run: zstd -dc {} | tar -x -C /home --numeric-owner --xattrs", dir.join("home/home.tar.zst").display())));
+        assert!(text.contains(&format!("would run: zstd -dc {} | tar -x -C /home --numeric-owner --xattrs --xattrs-include='*'", dir.join("home/home.tar.zst").display())));
         // creds: plain copy
         assert!(text.contains("would run: cp -a"));
         // gpt: bare-metal note, no command
