@@ -699,7 +699,7 @@ mod tests {
         assert!(valid < wipe, "repo validation runs before the wipe");
         // extract carries the conditional bypass flag, scoped to the ro
         // discovery mount only (a rw-mounted repo keeps normal lock semantics)
-        assert!(s.contains("borg extract $BYP"), "extract carries the conditional bypass flag");
+        assert!(s.contains("borg extract $BYP --progress"), "extract carries the conditional bypass flag + live progress (Kyo 2026-12-18: borg prints nothing without --progress)");
         assert!(
             s.contains("case \"$BORG_REPO\" in /mnt/keel-borg/*)"),
             "bypass scoped to the read-only discovery mount"

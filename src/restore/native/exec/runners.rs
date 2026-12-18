@@ -345,7 +345,7 @@ pub(super) fn run_borg(step: &Step, mp: &MultiProgress) -> Result<()> {
     bar.set_message(format!("extracting {} (borg)", step.name));
 
     let mut cmd = Command::new("borg");
-    cmd.arg("extract").arg(format!("{repo}::{archive}"));
+    cmd.arg("extract").arg("--progress").arg(format!("{repo}::{archive}"));
     if strip {
         cmd.arg("--strip-components").arg("1");
     }
@@ -356,14 +356,59 @@ pub(super) fn run_borg(step: &Step, mp: &MultiProgress) -> Result<()> {
         cmd.env(k, v);
     }
     let mut b = cmd.spawn().context("failed to spawn `borg extract`")?;
+    // --progress + concurrent drain (Kyo 2026-12-18): borg writes progress
+    // to stderr as \r-separated updates ("  42.3% Extracting: …", preceded by
+    // a "Calculating total archive size…" phase). Reading the pipe only
+    // AFTER wait() deadlocks once the 64 KiB pipe buffer fills (the dca19fa
+    // class) — so a drain thread splits updates on \r/\n, feeds the latest
+    // one to the spinner, and keeps a capped tail for the error message.
+    let latest = Arc::new(std::sync::Mutex::new(String::new()));
+    let tail = Arc::new(std::sync::Mutex::new(String::new()));
+    let err_pipe = b.stderr.take();
+    let latest_t = latest.clone();
+    let tail_t = tail.clone();
+    let drainer = std::thread::spawn(move || {
+        let mut seg: Vec<u8> = Vec::new();
+        if let Some(mut h) = err_pipe {
+            let mut buf = [0u8; 4096];
+            loop {
+                match h.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        for &byte in &buf[..n] {
+                            if byte == b'\r' || byte == b'\n' {
+                                borg_progress_note(
+                                    &String::from_utf8_lossy(&seg),
+                                    &latest_t,
+                                    &tail_t,
+                                );
+                                seg.clear();
+                            } else {
+                                seg.push(byte);
+                            }
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+        if !seg.is_empty() {
+            borg_progress_note(&String::from_utf8_lossy(&seg), &latest_t, &tail_t);
+        }
+    });
     loop {
         if b.try_wait().ok().flatten().is_some() {
             break;
         }
+        let l = latest.lock().unwrap().clone();
+        if !l.is_empty() {
+            bar.set_message(format!("extracting {} (borg) \u{00b7} {}", step.name, l));
+        }
         std::thread::sleep(Duration::from_millis(120));
     }
     let st = b.wait().context("waiting for borg extract")?;
-    let err = b.stderr.take().map(|mut h| stderr_text(&mut h)).unwrap_or_default();
+    drainer.join().ok();
+    let err = tail.lock().unwrap().clone();
     bar.finish_and_clear();
     if !st.success() {
         bail!(
@@ -373,6 +418,32 @@ pub(super) fn run_borg(step: &Step, mp: &MultiProgress) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// One borg progress update (\r/\n-delimited): record it as the latest
+/// spinner text and append to a capped tail (last ~4 KiB, char-boundary
+/// safe) used for failure messages — the progress spam itself must not
+/// drown a real error line.
+fn borg_progress_note(
+    seg: &str,
+    latest: &Arc<std::sync::Mutex<String>>,
+    tail: &Arc<std::sync::Mutex<String>>,
+) {
+    let s = seg.trim();
+    if s.is_empty() {
+        return;
+    }
+    *latest.lock().unwrap() = s.to_string();
+    let mut t = tail.lock().unwrap();
+    t.push_str(s);
+    t.push('\n');
+    if t.len() > 8192 {
+        let mut cut = t.len() - 4096;
+        while cut < t.len() && !t.is_char_boundary(cut) {
+            cut += 1;
+        }
+        *t = t[cut..].to_string();
+    }
 }
 
 /// Squashfs restore = mount read-only via loop + `rsync` out — the native

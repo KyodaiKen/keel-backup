@@ -813,7 +813,7 @@ mod tests {
             std::fs::write("/tmp/borg-restore.sh", &s).unwrap();
         }
         assert!(
-            s.contains("borg extract $BYP \"$BORG_REPO::$BORG_ARCHIVE\" --strip-components 1"),
+            s.contains("borg extract $BYP --progress \"$BORG_REPO::$BORG_ARCHIVE\" --strip-components 1"),
             "kind: tree → borg extract with strip-components 1:\n{s}"
         );
         assert!(s.contains("BORG_REPO=\"/mnt/backup/borg\""), "repo from the manifest");
@@ -844,7 +844,7 @@ mod tests {
         let day = synth_day("borg-os-k2", &m);
         let s = generate(&day).unwrap();
         let _ = std::fs::remove_dir_all(&day);
-        assert!(s.contains("borg extract $BYP \"$BORG_REPO::$BORG_ARCHIVE\"\n"), "keel/2 → extract as-is, no strip");
+        assert!(s.contains("borg extract $BYP --progress \"$BORG_REPO::$BORG_ARCHIVE\"\n"), "keel/2 → extract as-is, no strip");
         assert!(!s.contains("--strip-components"), "no strip for unknown archive shape");
         assert!(s.contains("keel/2") || s.contains("archive shape unknown"), "the script says the shape is unknown");
     }

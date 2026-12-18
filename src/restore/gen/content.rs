@@ -171,7 +171,7 @@ mount \"${{DISK}}p{rootnum}\" \"$MROOT\"
             };
             format!(
                 "if [ ! -d \"$BORG_REPO\" ]; then\n
-echo \"  the borg repo $BORG_REPO is not visible — is the backup disk mounted where the source system had it? (edit BORG_REPO in this script if not)\"\nfalse\nfi\n{note}# --bypass-lock only when the repo sits on the read-only discovery\n# mount (/mnt/keel-borg): borg's lock check fails on a write-protected\n# repo dir even for reads (verified borg 1.4.5). A rw-mounted repo keeps\n# the normal lock semantics.\nBYP=\"\"; case \"$BORG_REPO\" in /mnt/keel-borg/*) BYP=\"--bypass-lock\";; esac\ncd \"$MROOT\"\nborg extract $BYP \"$BORG_REPO::$BORG_ARCHIVE\"{strip}\ncd /
+echo \"  the borg repo $BORG_REPO is not visible — is the backup disk mounted where the source system had it? (edit BORG_REPO in this script if not)\"\nfalse\nfi\n{note}# --bypass-lock only when the repo sits on the read-only discovery\n# mount (/mnt/keel-borg): borg's lock check fails on a write-protected\n# repo dir even for reads (verified borg 1.4.5). A rw-mounted repo keeps\n# the normal lock semantics.\nBYP=\"\"; case \"$BORG_REPO\" in /mnt/keel-borg/*) BYP=\"--bypass-lock\";; esac\ncd \"$MROOT\"\nborg extract $BYP --progress \"$BORG_REPO::$BORG_ARCHIVE\"{strip}\ncd /
 ",
                 note = k2_note,
                 strip = strip_flag,

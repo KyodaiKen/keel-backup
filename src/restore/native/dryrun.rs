@@ -137,7 +137,7 @@ fn would_run(m: &NativeMethod, src: &NativeSource, target: &str) -> String {
             // top-level component — strip it so the contents land directly
             // in the target. keel/2 (no kind:) has an unknown archive shape
             // → extract as-is and say so.
-            let mut cmd = format!("cd {target} && borg extract {repo}::{arch}");
+            let mut cmd = format!("cd {target} && borg extract --progress {repo}::{arch}");
             if !src.kind.is_empty() {
                 cmd.push_str(" --strip-components 1");
             }
@@ -497,7 +497,7 @@ entries:
         let dir = synth("borgshape", &manifest, &[]);
         let d = load_day(&dir).unwrap();
         let text = render(&d, &NativeOpts { source: Some("home".into()), ..Default::default() }).unwrap();
-        assert!(text.contains(&format!("borg extract {}::home-2026-12-14 --strip-components 1", repo.display())), "{text}");
+        assert!(text.contains(&format!("borg extract --progress {}::home-2026-12-14 --strip-components 1", repo.display())), "{text}");
         assert!(text.contains("cd /home &&"), "cwd shape: {text}");
         assert!(!text.contains(" -C "), "no fictional -C flag: {text}");
         assert!(!text.contains("keel/2"), "kind: tree → no keel/2 note: {text}");
