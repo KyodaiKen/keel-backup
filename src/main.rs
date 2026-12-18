@@ -20,6 +20,7 @@
 mod detect;
 mod engine;
 mod manifest;
+mod mounts;
 mod plan;
 mod profile;
 mod restore;
@@ -354,6 +355,12 @@ fn load_profile_secrets(profile_ref: Option<&str>) -> Result<()> {
 /// requirement, 2026-12-15). Probing creates target dirs (side effect of an
 /// aborted run: empty dirs at worst, never restored data).
 fn cmd_restore_native(a: &RestoreArgs) -> Result<()> {
+    // Q③ (Kyo 2026-12-18): the unmount-on-ANY-exit session — run lock (so
+    // the startup sweep can never touch a concurrently running keel's live
+    // mounts), signal handlers (SIGINT/SIGTERM → cleanup), and the sweep of
+    // stale /mnt/keel-* from uncatchable exits. Root-only: non-root restores
+    // cannot mount anything and have no /run access (mounts::enter_restore_session).
+    let _session = mounts::enter_restore_session()?;
     let day = match a.day {
         Some(d) => resolve_day_dir(d)?,
         None => resolve_day_dir(&std::env::current_dir().context("no --day given and no cwd")?)?,

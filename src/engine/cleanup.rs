@@ -21,8 +21,11 @@
 //! - The registry/handler covers BACKUP snapshots only (`.keel-*`, created by
 //!   [`super::send::snapshot`]). Restore's transient received-copy snapshots
 //!   are different (different names, deleted immediately, leftover harmless).
-//! - The handler does NOT unmount keel-managed mount points — `process::exit`
-//!   skips that cleanup; the mount stays (harmless, removable later).
+//! - The handler does NOT unmount keel-managed mount points — `keel run`
+//!   mounts nothing, so there is nothing to unmount here. Native restore's
+//!   mounts have their own net: `crate::mounts` (Q③, Kyo 2026-12-18) —
+//!   registry + Drop guard + its own SIGINT/SIGTERM handlers + startup sweep
+//!   of `/mnt/keel-*` (root restores only).
 //! - The sweep only sees the CURRENT profile's sources (a removed source's
 //!   orphans need a manual `btrfs subvolume delete`). Documented limitation.
 

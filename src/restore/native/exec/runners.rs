@@ -507,10 +507,15 @@ pub(super) fn run_squashfs(step: &Step, root: bool, mp: &MultiProgress) -> Resul
             .output()
             .context("failed to spawn mount")?;
         if m.status.success() {
+            // Q③ (2026-12-18): track the mount — MountGuard's Drop tears it
+            // down on ANY unwinding path (success, Err, panic), with a lazy
+            // `-l` fallback if an engine child still holds it; the explicit
+            // umount+remove_dir that used to live here only covered the
+            // two return paths and leaked on panic/SIGINT (handler + next
+            // run's sweep cover those — see crate::mounts).
+            let guard = crate::mounts::MountGuard::new(mnt.clone(), true);
             let res = run_rsync_into(step, &mnt, &bar);
-            // umount best-effort; a failure here must not mask the rsync result
-            let _ = Command::new("umount").arg(&mnt).stderr(Stdio::null()).status();
-            let _ = std::fs::remove_dir(&mnt);
+            drop(guard);
             bar.finish_and_clear();
             return res;
         }
