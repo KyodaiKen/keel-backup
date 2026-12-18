@@ -268,9 +268,48 @@ fi
 # --- borg OS capture: repo + passphrase (before anything is destroyed) -----
 BORG_REPO="{repo}"
 BORG_ARCHIVE="{archive}"
+# Auto-discovery (Kyo 2026-12-18): the captured path assumed the backup
+# disk was mounted where the source system had it. On a live image it
+# often is not — find the repo wherever the disk lives: first among the
+# existing mounts, then by probing unmounted filesystems READ-ONLY (the
+# backup disk is never modified; a found disk is mounted ro at
+# /mnt/keel-borg so `borg extract` — a read operation — stays safe).
+BORG_REPO_BASE="${{BORG_REPO##*/}}"
+keel_borg_find_repo() {{
+    local m d tmp
+    # 1. the backup disk is already mounted somewhere
+    while read -r m; do
+        [ -n "$m" ] && [ -d "$m/$BORG_REPO_BASE" ] && {{ printf '%s\n' "$m/$BORG_REPO_BASE"; return 0; }}
+    done < <(findmnt -rn -o TARGET 2>/dev/null)
+    # 2. not mounted: probe candidate filesystems read-only
+    tmp=$(mktemp -d /mnt/keel-repo.XXXXXX 2>/dev/null) || return 1
+    while read -r d; do
+        mount -o ro "$d" "$tmp" 2>/dev/null || continue
+        if [ -d "$tmp/$BORG_REPO_BASE" ]; then
+            umount "$tmp" 2>/dev/null
+            mkdir -p /mnt/keel-borg 2>/dev/null
+            if mount -o ro "$d" /mnt/keel-borg 2>/dev/null; then
+                printf '%s\n' "/mnt/keel-borg/$BORG_REPO_BASE"; return 0
+            fi
+            if mount -o ro "$d" "$tmp" 2>/dev/null; then
+                printf '%s\n' "$tmp/$BORG_REPO_BASE"; return 0
+            fi
+        fi
+        umount "$tmp" 2>/dev/null
+    done < <(lsblk -rno NAME,FSTYPE,MOUNTPOINT 2>/dev/null | awk '$3 == "" && $2 ~ /^(ext2|ext3|ext4|xfs|btrfs|vfat)$/ {{ print "/dev/" $1 }}')
+    rmdir "$tmp" 2>/dev/null
+    return 1
+}}
 if [ ! -d "$BORG_REPO" ]; then
-    echo "  the borg repo $BORG_REPO is not visible (is the backup disk mounted?)"
-    echo "  if it lives on another mount point, edit BORG_REPO in this script and re-run"
+    FOUND="$(keel_borg_find_repo)" || FOUND=""
+    if [ -n "$FOUND" ]; then
+        say "borg repo found at $FOUND (the captured path $BORG_REPO was not mounted — using the found location)"
+        BORG_REPO="$FOUND"
+    fi
+fi
+if [ ! -d "$BORG_REPO" ]; then
+    echo "  the borg repo '$BORG_REPO_BASE' was not found on any mounted or probeable filesystem"
+    echo "  mount the backup disk and re-run, or edit BORG_REPO in this script"
     die "borg repo not found — the OS capture cannot be restored (disk NOT touched)"
 fi
 if [ -z "${{BORG_PASSPHRASE:-}}" ]; then
@@ -569,6 +608,32 @@ mod tests {
             s.contains("mkfs_one \"${DISK}p2\" \"swap\" \"\" \"\""),
             "swap without an fs identity stays unstamped"
         );
+    }
+
+    #[test]
+    fn borg_day_bakes_repo_autodiscovery() {
+        // Kyo 2026-12-18: RESTORE.sh must find the borg repo wherever the
+        // backup disk lives (mounted anywhere, or probed+mounted read-only),
+        // not assume the captured path — the live image mounts it elsewhere
+        // (KDE: /run/media/...) or not at all.
+        let borg_manifest = TAR_ROOT_MANIFEST.replace(
+            "  - engine: tar\n    ok: true\n    stream_rel: os/rootfs.tar.zst\n",
+            "  - engine: borg\n    ok: true\n    archive: syn-rootfs-2026-01-01\n    repo: /mnt/backup/borg\n",
+        );
+        let day = synth_day("syn-borgauto", &borg_manifest);
+        let s = generate(&day).unwrap();
+        let _ = std::fs::remove_dir_all(&day);
+        assert!(s.contains("BORG_REPO=\"/mnt/backup/borg\""), "captured path stays the default");
+        assert!(s.contains("keel_borg_find_repo"), "discovery function present");
+        assert!(s.contains("BORG_REPO_BASE="), "repo basename derived");
+        assert!(s.contains("findmnt -rn -o TARGET"), "scans existing mounts first");
+        assert!(s.contains("mount -o ro"), "probe/mount is read-only");
+        assert!(s.contains("lsblk -rno NAME,FSTYPE,MOUNTPOINT"), "enumerates unmounted fs devices");
+        // discovery must run BEFORE the first destructive step (the wipe)
+        let disc = s.find("keel_borg_find_repo()").expect("discovery fn");
+        let wipe = s.find("WIPE + LAYOUT").expect("wipe section");
+        assert!(disc < wipe, "discovery happens before anything is destroyed");
+        assert!(!s.contains("${{"), "no double-brace leak from the discovery template");
     }
 
     #[test]
