@@ -454,7 +454,7 @@ pub(super) fn run_squashfs(step: &Step, root: bool, mp: &MultiProgress) -> Resul
     Ok(())
 }
 
-/// `rsync -aHAX --numeric-ids --no-i-r --info=progress2 <mnt>/ <target>/` with a
+/// `rsync -aHAX --numeric-ids --no-i-r --whole-file --info=progress2 <mnt>/ <target>/` with a
 /// byte-counted bar fed from rsync's own progress lines. The mount point is
 /// read-only, so the restore only ADDS files — no --delete. On failure the
 /// pass repeats WITHOUT `-X` (xattr failure — e.g. a live env whose kernel
@@ -479,7 +479,10 @@ fn run_rsync_into(step: &Step, mnt: &Path, bar: &ProgressBar) -> Result<()> {
 
     let src = format!("{}/", mnt.display());
     let dst = format!("{}/", step.target.display());
-    let full = ["-aHAX", "--numeric-ids", "--no-i-r", "--info=progress2"];
+    // --whole-file: the source is a read-only mount and this is a local
+    // copy — the delta algorithm has nothing to gain, so skip its checksum
+    // negotiation and copy whole files (Kyo 2026-12-18).
+    let full = ["-aHAX", "--numeric-ids", "--no-i-r", "--whole-file", "--info=progress2"];
     // --no-i-r builds the full file list before the first byte moves; that
     // pause can look like a hang (Kyo field report 2026-12-17) — say what
     // is happening while the bar shows no progress yet.
@@ -492,7 +495,7 @@ fn run_rsync_into(step: &Step, mnt: &Path, bar: &ProgressBar) -> Result<()> {
     eprintln!(
         "  note: rsync failed — retrying WITHOUT extended attributes (filesystem may not support SELinux labels; first-boot relabel will fix the root)"
     );
-    let nox = ["-aHA", "--numeric-ids", "--no-i-r", "--info=progress2"];
+    let nox = ["-aHA", "--numeric-ids", "--no-i-r", "--whole-file", "--info=progress2"];
     let (ok2, err2) = rsync_pass(bar, &src, &dst, &nox)?;
     if !ok2 {
         bail!("`rsync` from the mounted image failed: {err2}");

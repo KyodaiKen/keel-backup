@@ -37,7 +37,9 @@ keel_recv_rename() {
 /// is mounted read-only via loop and rsynced into the destination; this
 /// replaces unsquashfs everywhere (Kyo 2026-12-17): one copy engine, real
 /// byte progress (`--info=progress2` + `--no-i-r` so the file list is
-/// complete before the copy starts — the percentage stays monotonic), and no
+/// complete before the copy starts — the percentage stays monotonic — and
+/// `--whole-file` because the source is a read-only mount and the local
+/// delta algorithm has nothing to offer here), and no
 /// unsquashfs quirks (the
 /// `-no-xattrs` dance, exit-code games). squashfs carries no hardlinks and
 /// no SELinux labels — tar stays the full-fidelity fallback.
@@ -60,7 +62,7 @@ keel_sq_mount_rsync() {
     # can take a while on big trees, and silence there reads as a hang (Kyo
     # field report 2026-12-17). One line so the pause is explained.
     echo "  building restore index ($(du -sh "$mnt" 2>/dev/null | cut -f1) of image data) …"
-    if rsync -aHAX --numeric-ids --no-i-r --info=progress2 "$mnt/" "$dst/"; then
+    if rsync -aHAX --numeric-ids --no-i-r --whole-file --info=progress2 "$mnt/" "$dst/"; then
         rc=0
     else
         # xattr failure (e.g. a live env whose kernel has no SELinux LSM:
@@ -70,7 +72,7 @@ keel_sq_mount_rsync() {
         # fs is covered by the /.autorelabel first-boot relabel the script
         # queues in post-provisioning.
         echo "  WARN: rsync failed — retrying WITHOUT extended attributes (filesystem may not support SELinux labels; first-boot relabel will fix the root)" >&2
-        rsync -aHA --numeric-ids --no-i-r --info=progress2 "$mnt/" "$dst/" || rc=$?
+        rsync -aHA --numeric-ids --no-i-r --whole-file --info=progress2 "$mnt/" "$dst/" || rc=$?
     fi
     umount "$mnt" || { echo "  WARN: umount $mnt failed" >&2; rc=1; }
     rmdir "$mnt" 2>/dev/null
