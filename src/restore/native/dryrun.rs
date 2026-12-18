@@ -123,7 +123,7 @@ fn would_run(m: &NativeMethod, src: &NativeSource, target: &str) -> String {
             }
             cmd
         }
-        "tar" => format!("zstd -dc {art} | tar -x -C {target} --numeric-owner"),
+        "tar" => format!("zstd -dc {art} | tar -x -C {target} --numeric-owner --xattrs"),
         "squashfs" => format!("mount -t squashfs -o ro,loop {art} <mnt> && rsync -aHAX --numeric-ids --no-i-r --whole-file <mnt>/ {target}/ && umount <mnt>"),
         "borg" => {
             let repo = m.repo.as_deref().unwrap_or("<repo>");
@@ -389,7 +389,7 @@ entries:
         assert!(text.contains("method: tar"));
         // home: tar into /home
         assert!(text.contains("[2] home · tree · home"));
-        assert!(text.contains(&format!("would run: zstd -dc {} | tar -x -C /home --numeric-owner", dir.join("home/home.tar.zst").display())));
+        assert!(text.contains(&format!("would run: zstd -dc {} | tar -x -C /home --numeric-owner --xattrs", dir.join("home/home.tar.zst").display())));
         // creds: plain copy
         assert!(text.contains("would run: cp -a"));
         // gpt: bare-metal note, no command

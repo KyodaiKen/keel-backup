@@ -8,7 +8,7 @@
 //!
 //! Pipeline shapes mirror the RESTORE.sh generator (gen/content.rs) and the
 //! dry-run renderer, so the preview never lies about the run:
-//! `zstd -dc <art> | tar -x -C <target> --numeric-owner` (+ `--same-owner`
+//! `zstd -dc <art> | tar -x -C <target> --numeric-owner --xattrs` (+ `--same-owner`
 //! when root), squashfs = `mount -o ro,loop` + `rsync -aHAX --numeric-ids`
 //! with a no-xattr retry pass (unsquashfs only as the non-root fallback),
 //! `cp -a <dir>/. <target>/`.

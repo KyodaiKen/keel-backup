@@ -172,7 +172,7 @@ impl RunManifest {
             hints.push("btrfs streams: `zstd -dc < day/.../os/rootfs.zst | btrfs receive /target` (target on a btrfs fs; creates /target/<source>)".into());
         }
         if plan.items.iter().any(|i| i.methods.iter().any(|m| m.kind == crate::plan::MethodKind::Tar)) {
-            hints.push("tar archives: `zstd -dc < day/.../boot/boot.tar.zst | tar -x -C /target` (entries are stored tree-root-relative, e.g. ./efi/...)".into());
+            hints.push("tar archives: `zstd -dc < day/.../boot/boot.tar.zst | tar -x -C /target --xattrs` (--xattrs restores the stored SELinux labels; entries are stored tree-root-relative, e.g. ./efi/...)".into());
         }
         if plan.items.iter().any(|i| i.methods.iter().any(|m| m.kind == crate::plan::MethodKind::Borg)) {
             hints.push("borg archives: `cd /target && borg extract <repo>::<archive>` (extracts into the current directory; paths stored root-relative, e.g. home/kyo/...) or `borg mount <repo> /mnt/point` (read-only, all archives)".into());

@@ -62,7 +62,19 @@ pub fn tar_stream(cfg: &TarStreamConfig) -> Result<SentStream> {
     // CoW snapshots (mount points are empty dirs inside them), but for
     // live-tree fallback sources (non-btrfs, e.g. /boot) it keeps tar out of
     // foreign mounts (/boot/efi vfat would otherwise be captured twice).
-    let mut targs: Vec<String> = vec!["-c".to_string(), "--one-file-system".to_string()];
+    // `--xattrs`: STORE extended attributes (verified empirically on tar
+    // 1.35: default -c stores NO xattrs; the security.selinux seen on
+    // extracted files is kernel-assigned at extraction, not from the
+    // archive). Without this a restore yields a mislabeled system: every
+    // file gets the live-image process's default context → systemd cannot
+    // compute exec contexts → red "Unable to fix SELinux security context"
+    // storm, and the /.autorelabel safety net itself cannot exec (death
+    // spiral). Field bug: 2026-12-18 tar day. Restore side must pass
+    // --xattrs too (all extraction sites); harmless for vfat sources
+    // (ESP archives contain no xattrs) and for fs without xattr support
+    // (tar warns, extraction continues).
+    let mut targs: Vec<String> =
+        vec!["-c".to_string(), "--one-file-system".to_string(), "--xattrs".to_string()];
     for e in cfg.excludes {
         targs.push(format!("--exclude={e}"));
     }

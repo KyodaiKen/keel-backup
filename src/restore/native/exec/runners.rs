@@ -19,7 +19,7 @@ use crate::engine::proc::stderr_text;
 /// Spinner frames, same set as `cmd_run`'s bars.
 const TICKS: &str = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏";
 
-/// `zstd -dc <art> | tar -x -C <target> --numeric-owner [--same-owner]`.
+/// `zstd -dc <art> | tar -x -C <target> --numeric-owner --xattrs [--same-owner]`.
 /// The pump thread counts extracted raw bytes (the progress position); both
 /// children's stderr is kept for the error message.
 pub(super) fn run_tar(step: &Step, root: bool, mp: &MultiProgress) -> Result<()> {
@@ -52,6 +52,11 @@ pub(super) fn run_tar(step: &Step, root: bool, mp: &MultiProgress) -> Result<()>
         "-C".to_string(),
         step.target.to_string_lossy().to_string(),
         "--numeric-owner".to_string(),
+        // --xattrs: restore the SELinux/user xattrs the capture side stored
+        // (tar 1.35 default extract restores nothing → kernel assigns the
+        // extracting process's default context → mislabeled, unbootable
+        // system; the /.autorelabel net can't even exec then).
+        "--xattrs".to_string(),
     ];
     if root {
         targs.push("--same-owner".to_string());

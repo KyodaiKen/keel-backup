@@ -193,7 +193,7 @@ echo \"  the borg repo $BORG_REPO is not visible — is the backup disk mounted 
             )
         } else {
             format!(
-                "keel_pv \"{rel}\" | zstd -dc | tar -x -C \"{cdtgt}\" --numeric-owner",
+                "keel_pv \"{rel}\" | zstd -dc | tar -x -C \"{cdtgt}\" --numeric-owner --xattrs",
                 rel = ctx.os_rel,
                 cdtgt = cdtgt,
             )
@@ -347,7 +347,7 @@ mod tests {
         assert!(!s.contains("subvolid=5"), "tar root must not use btrfs subvolume mounts");
         // pv-wrapped zstd|tar unpack into $MROOT, numeric owner preserved
         assert!(
-            s.contains("keel_pv \"os/rootfs.tar.zst\" | zstd -dc | tar -x -C \"$MROOT\" --numeric-owner"),
+            s.contains("keel_pv \"os/rootfs.tar.zst\" | zstd -dc | tar -x -C \"$MROOT\" --numeric-owner --xattrs"),
             "tar root unpack pipeline; got:\n{s}"
         );
         assert!(!s.contains("btrfs receive"), "no btrfs receive for a tar root");
@@ -426,7 +426,7 @@ mod tests {
         assert!(s.contains("# --- MOUNT + RESTORE OS (tar, named subvolume 'root')"), "named-subvol header; got:\n{s}");
         assert!(s.contains("btrfs subvolume create \"$TOPMNT/root\""));
         assert!(
-            s.contains("keel_pv \"os/rootfs.tar.zst\" | zstd -dc | tar -x -C \"$TOPMNT/root\" --numeric-owner"),
+            s.contains("keel_pv \"os/rootfs.tar.zst\" | zstd -dc | tar -x -C \"$TOPMNT/root\" --numeric-owner --xattrs"),
             "tar unpacks INTO the recreated subvolume; got:\n{s}"
         );
         assert!(s.contains("mount -o subvol=root \"${DISK}p3\" \"$MROOT\""), "mounted at $MROOT after");

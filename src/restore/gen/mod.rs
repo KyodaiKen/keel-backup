@@ -206,13 +206,16 @@ fn collect(day_dir: &Path) -> Result<GenCtx> {
             let rel = m2.stream_rel.clone().unwrap();
             Some((
                 rel.clone(),
-                format!("keel_pv \"{rel}\" | zstd -dc | tar -x -C \"$MROOT\" --numeric-owner"),
+                // --xattrs: restore SELinux/user xattrs stored at capture
+                // (tar 1.35 default extract restores nothing — kernel
+                // assigns default contexts instead → mislabeled system).
+                format!("keel_pv \"{rel}\" | zstd -dc | tar -x -C \"$MROOT\" --numeric-owner --xattrs"),
             ))
         } else if let Some((eng, art)) = first_ok_artifact(s) {
             match eng.as_str() {
                 "tar" => Some((
                     art.clone(),
-                    format!("keel_pv \"{art}\" | zstd -dc | tar -x -C \"$MROOT\" --numeric-owner"),
+                    format!("keel_pv \"{art}\" | zstd -dc | tar -x -C \"$MROOT\" --numeric-owner --xattrs"),
                 )),
                 "squashfs" => Some((art.clone(), format!("keel_sq_mount_rsync \"{art}\" \"$MROOT\""))),
                 "btrfs-send" => Some((art.clone(), format!(
@@ -368,7 +371,7 @@ fn collect(day_dir: &Path) -> Result<GenCtx> {
                 let target = format!("$MROOT/{}", s.source.trim_start_matches('/'));
                 let cmd = match e {
                     "squashfs" => format!("keel_sq_mount_rsync \"{rel}\" \"{target}\""),
-                    _ => format!("keel_pv \"{rel}\" | zstd -dc | tar -x -C \"{target}\" --numeric-owner"),
+                    _ => format!("keel_pv \"{rel}\" | zstd -dc | tar -x -C \"{target}\" --numeric-owner --xattrs"),
                 };
                 boot_blocks.push_str(&format!(
                     "if [ -f \"{rel}\" ]; then\n    step \"restoring {src} → {target}\"\n    {cmd}\nelse\n    echo \"  (no {e} capture for {src} — skipped)\"\nfi\n",

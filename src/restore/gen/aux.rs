@@ -27,7 +27,7 @@ pub(crate) fn bash_aux(ctx: &GenCtx) -> String {
                 AuxPlan::IntoRootPackaged { name, source, artifact, engine, subvol } => {
                     let unpack = match engine.as_str() {
                         "squashfs" => format!("keel_sq_mount_rsync \"{artifact}\" \"$AUXMNT/{subvol}\""),
-                        _ => format!("keel_pv \"{artifact}\" | zstd -dc | tar -x -C \"$AUXMNT/{subvol}\" --numeric-owner"),
+                        _ => format!("keel_pv \"{artifact}\" | zstd -dc | tar -x -C \"$AUXMNT/{subvol}\" --numeric-owner --xattrs"),
                     };
                     aux.push_str(&format!(
                         "if [ -f \"{art}\" ]; then\n    say \"placing {name} ({src}) as subvolume '{sv}' ({eng} image)\"\n    AUXMNT=/mnt/keel-aux\n    mkdir -p \"$AUXMNT\"\n    mount -o subvolid=5 \"${{DISK}}p{rootnum}\" \"$AUXMNT\"\n    btrfs subvolume create \"$AUXMNT/{sv}\"\n    {unpack}\n    umount \"$AUXMNT\" && rm -rf \"$AUXMNT\"\nelse\n    echo \"  (no {eng} capture for {name} — skipped)\"\nfi\n",
@@ -51,7 +51,7 @@ pub(crate) fn bash_aux(ctx: &GenCtx) -> String {
                     let (place, miss) = if let Some(eng) = packaged {
                         let unpack = |dir: String| match eng.as_str() {
                             "squashfs" => format!("keel_sq_mount_rsync \"{artifact}\" \"{dir}\""),
-                            _ => format!("keel_pv \"{artifact}\" | zstd -dc | tar -x -C \"{dir}\" --numeric-owner"),
+                            _ => format!("keel_pv \"{artifact}\" | zstd -dc | tar -x -C \"{dir}\" --numeric-owner --xattrs"),
                         };
                         // NOTE: the template has no $mountpt bash variable — the
                         // mount point is a literal token resolved at generation
@@ -141,7 +141,7 @@ fi
                     let place = if engine == "squashfs" {
                         format!("keel_sq_mount_rsync \"{artifact}\" \"{mountpt}\"")
                     } else {
-                        format!("keel_pv \"{artifact}\" | zstd -dc | tar -x -C \"{mountpt}\" --numeric-owner")
+                        format!("keel_pv \"{artifact}\" | zstd -dc | tar -x -C \"{mountpt}\" --numeric-owner --xattrs")
                     };
                     // Template with {placeholder} tokens (plain .replace, NOT format!)
                     // so bash's ${...}/$(...) and array syntax pass through untouched.
@@ -214,7 +214,7 @@ fi
                     let place = if engine == "squashfs" {
                         format!("keel_sq_mount_rsync \"{artifact}\" \"$MROOT/{target}\"")
                     } else {
-                        format!("keel_pv \"{artifact}\" | zstd -dc | tar -x -C \"$MROOT/{target}\" --numeric-owner")
+                        format!("keel_pv \"{artifact}\" | zstd -dc | tar -x -C \"$MROOT/{target}\" --numeric-owner --xattrs")
                     };
                     let tmpl = r#"
 # --- INTO ROOT FS: {name} ({source}) — same {fstype} filesystem as the OS root ---
@@ -506,7 +506,7 @@ entries:
             "packaged home must get its subvolume created; got:\n{s}"
         );
         assert!(
-            s.contains("keel_pv \"home/home.tar.zst\" | zstd -dc | tar -x -C \"$AUXMNT/home\" --numeric-owner"),
+            s.contains("keel_pv \"home/home.tar.zst\" | zstd -dc | tar -x -C \"$AUXMNT/home\" --numeric-owner --xattrs"),
             "home tar unpacks into the new subvolume"
         );
         // srv: squashfs-only same-fs subvolume → mount+rsync into it
@@ -519,7 +519,7 @@ entries:
         // subvolume (manifest carries subvol: root on a btrfs root, so the
         // named-subvol branch applies: fstab's subvol=root resolves on boot)
         assert!(
-            s.contains("keel_pv \"os/rootfs.tar.zst\" | zstd -dc | tar -x -C \"$TOPMNT/root\" --numeric-owner"),
+            s.contains("keel_pv \"os/rootfs.tar.zst\" | zstd -dc | tar -x -C \"$TOPMNT/root\" --numeric-owner --xattrs"),
             "tar root unpacks into the recreated root subvolume alongside packaged aux"
         );
         assert!(s.contains("btrfs subvolume create \"$TOPMNT/root\""), "root subvolume recreated");
@@ -541,7 +541,7 @@ entries:
         );
         assert!(!s.contains("tune2fs -q"), "tune2fs has no -q flag (that is mke2fs)");
         assert!(
-            s.contains("keel_pv \"extra/oldroot.tar.zst\" | zstd -dc | tar -x -C \"/mnt/keel-oldroot\" --numeric-owner"),
+            s.contains("keel_pv \"extra/oldroot.tar.zst\" | zstd -dc | tar -x -C \"/mnt/keel-oldroot\" --numeric-owner --xattrs"),
             "ext4 tree unpacks straight into its fresh mount"
         );
         // btrfs tree on its own disk, tar-only → FreshFs packaged: mkfs.btrfs,
@@ -554,7 +554,7 @@ entries:
         );
         assert!(s.contains("btrfs subvolume create \"/mnt/keel-mntdata/data\""));
         assert!(
-            s.contains("keel_pv \"extra/mnt_data.tar.zst\" | zstd -dc | tar -x -C \"/mnt/keel-mntdata/data\" --numeric-owner"),
+            s.contains("keel_pv \"extra/mnt_data.tar.zst\" | zstd -dc | tar -x -C \"/mnt/keel-mntdata/data\" --numeric-owner --xattrs"),
             "btrfs tree tar unpacks into the created subvolume"
         );
         // --fs-disk plumbing for both fresh targets
