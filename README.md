@@ -225,6 +225,38 @@ retention:
 
 Layout on the drive: `backups/YYYY-MM-DD/<host>/<category>/<name>.zst` + `manifest.yaml`.
 
+## Distro compatibility & snapshot behavior
+
+**Filesystems & engines.** btrfs-send needs a btrfs subvolume root; every
+other engine (squashfs, tar, borg, plain) is filesystem-agnostic. Ubuntu and
+Debian default to ext4 — btrfs-send simply isn't offered there (the seed
+logic pins squashfs/tar for non-btrfs roots automatically); users who chose
+btrfs at install get the full treatment. All runtime tools (tar, zstd,
+rsync, squashfs-tools, borg, efibootmgr) exist in every major distro's
+repos.
+
+**Snapshots are btrfs-only.** On ext4/xfs/LVM/ZFS roots there is no
+snapshot machinery: capture reads the LIVE tree (hot backup — a running
+system can mutate mid-capture; a torn file is possible). A snapshot failure
+on a real btrfs subvolume root is a HARD error — keel refuses to silently
+degrade to a possibly-inconsistent live-tree capture. Trees holding active
+swap are skipped with a warning (swapoff first if they must be backed up).
+Fully consistent captures of any filesystem need an offline environment —
+that's what the planned slim boot-ISO mode (keel as installer, tree frozen)
+is for. LVM/ZFS snapshot support and fsfreeze-style quiescing are candidate
+future additions.
+
+**xattrs matter everywhere.** tar captures and restores with `--xattrs`:
+on SELinux distros that's the difference between booting and a mislabeled
+death spiral; on AppArmor distros (Ubuntu/Debian) it preserves
+`security.capability` (file capabilities) and `user.*` attributes instead.
+
+**Binary portability.** The default gnu build is dynamically linked against
+the build host's glibc — a binary built on a recent Fedora will NOT start on
+an older distro (e.g. Ubuntu 24.04, glibc 2.39). For broad distribution use
+ship the static musl build (below) — then keel runs on any distro, no
+glibc floor.
+
 ## Building
 
 ```sh
@@ -240,8 +272,10 @@ musl target). Copy it to a USB stick or into any live/rescue environment
 and it runs as-is; only the engine binaries listed below are still needed
 on the target system.
 
-Requires at runtime: `btrfs-progs`, `zstd`, `coreutils` (df, find).
-Optional per engine/source: `squashfs-tools` (mksquashfs), `borgbackup`,
+Requires at runtime: `btrfs-progs`, `zstd`, `tar` (GNU), `coreutils`
+(df, find), `util-linux` (findmnt).
+Optional per engine/source: `squashfs-tools` (mksquashfs; plus `rsync` for
+the squashfs restore path), `borgbackup`, `efibootmgr` (UEFI NVRAM capture),
 `postgresql` client (pg_dump), `podman`, `systemd` (systemctl).
 Runs as root (snapshots, mounting); tree-free profiles can run unprivileged
 if you drop the root check — today `keel run` always wants root.
