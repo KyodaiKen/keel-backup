@@ -93,11 +93,15 @@ pub(crate) fn render(f: &mut Frame, st: &mut State) {
         render_switcher(f, st, chunks[1]);
     }
 
-    if st.name_prompt.is_some() {
-        render_name_prompt(f, st, chunks[1]);
-    }
+    // Name prompt LAST among these: it can open while the field editor is
+    // still up (save-as from the editor asks for a name), and the prompt
+    // must sit ON TOP — drawing it first let the editor bury it (Kyo typed
+    // the name blind, 2026-12-18).
     if st.field_editor.is_some() {
         render_field_editor(f, st, chunks[1]);
+    }
+    if st.name_prompt.is_some() {
+        render_name_prompt(f, st, chunks[1]);
     }
 
     if st.restore_prompt.is_some() {
@@ -560,6 +564,56 @@ mod tests {
         assert_eq!(hint_lines_white("", 60).len(), 1);
         // A short hint stays on one line.
         assert_eq!(hint_lines_white("Enter keeps", 60).len(), 1);
+    }
+
+    /// Render-ORDER regression (Kyo 2026-12-18, lab-pc): saving an unnamed
+    /// profile from the field editor opens the name prompt WHILE the editor
+    /// is still up — the prompt must render ON TOP. The draw order used to
+    /// put the editor last, burying the prompt underneath (Kyo typed the
+    /// name blind and it "worked").
+    #[test]
+    fn name_prompt_renders_on_top_of_field_editor() {
+        use crate::tui::field_editor::open_field_editor;
+        use crate::tui::state::{NamePrompt, NamePurpose};
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let dir = std::env::temp_dir().join(format!("keel-tui-zorder-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pp = dir.join("profile.yaml");
+        std::fs::write(
+            &pp,
+            "name: ZORDertest\ndestination:\n  mount_point: /mnt/backup\nsources:\n  - path: /\n    name: rootfs\n",
+        )
+        .unwrap();
+        let mut st = State::new(Some(pp.display().to_string()));
+        assert!(st.profile.is_some(), "profile must load: {:?}", st.profile_err);
+
+        open_field_editor(&mut st);
+        assert!(st.field_editor.is_some(), "editor must open with a profile loaded");
+        // The save-as flow: the prompt opens, the editor stays underneath.
+        st.name_prompt = Some(NamePrompt {
+            title: "ZORDER-MARKER".into(),
+            chars: Vec::new(),
+            cursor: 0,
+            purpose: NamePurpose::SaveAs,
+        });
+
+        let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        term.draw(|f| render(f, &mut st)).unwrap();
+        let buf = term.backend().buffer();
+        let all: String = buf
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect::<Vec<_>>()
+            .concat();
+        assert!(
+            all.contains("ZORDER-MARKER"),
+            "the name prompt must be visible ON TOP of the open field editor"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Wrap math for the log tab's follow-bottom (Kyo 2026-12-17): a line
