@@ -1,10 +1,13 @@
-//! Bare-metal stage (a)+(b) — disk provisioning: wipe, GPT layout via
+//! Bare-metal stages (a)+(b)+(c) — disk provisioning: wipe, GPT layout via
 //! sfdisk (original partition GUIDs), per-partition mkfs with the captured
-//! labels + UUID stamps. The native twin of RESTORE.sh's wipe/layout +
-//! filesystems block ([`crate::restore::gen::script`]'s `bash_wipe_layout` +
-//! `bash_filesystems`) — same commands, same order, same WARN-on-stamp-
-//! failure posture. Kyo's locked design (2026-12-18): native Rust is the
-//! primary restore path; "all enabled" must equal RESTORE.sh's behavior.
+//! labels + UUID stamps, then the btrfs subvolume layout (create every
+//! captured subvol on a subvolid=5 mount + set-default `@`). The native
+//! twin of RESTORE.sh's wipe/layout + filesystems + subvol blocks
+//! ([`crate::restore::gen::script`]'s `bash_wipe_layout` + `bash_filesystems`
+//! + the `IntoRootPackaged` subvol placement) — same commands, same order,
+//! same WARN-on-stamp-failure posture. Kyo's locked design (2026-12-18):
+//! native Rust is the primary restore path; "all enabled" must equal
+//! RESTORE.sh's behavior.
 //!
 //! Flow (mirrors the bash script exactly):
 //!   size gate → [confirm: type the disk name] → `wipefs -a` → sfdisk layout
@@ -23,8 +26,8 @@
 //! all are). The native twin tries `<disk>p<N>` first, then `<disk><N>`
 //! (sda-style) — identical on nvme, strictly better on sda.
 //!
-//! Stages (c) subvolume layout, (e) ESP + chroot post, (f) NVRAM replay
-//! and (g) the TUI disk picker land on top of this module.
+//! Stages (e) ESP + chroot post, (f) NVRAM replay and (g) the TUI disk
+//! picker land on top of this module.
 
 use std::collections::BTreeMap;
 use std::io::IsTerminal as _;
@@ -62,6 +65,16 @@ pub(crate) enum MkfsPlan {
     Skip,
 }
 
+/// One btrfs subvolume to (re)create on the target (stage c).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct SubvolSpec {
+    /// Target partition number (the sfdisk layout recreates the captured
+    /// numbering, so the member device's number IS the target's).
+    pub(crate) part: u32,
+    /// Subvolume name relative to the FS top (`@`, `@home`, …).
+    pub(crate) name: String,
+}
+
 /// Everything needed to provision the target disk from one backup day.
 #[derive(Debug)]
 pub(crate) struct ProvisionSpec {
@@ -71,6 +84,9 @@ pub(crate) struct ProvisionSpec {
     pub(crate) info: PartitionInfo,
     /// One entry per captured partition, in capture order.
     pub(crate) mkfs: Vec<MkfsSpec>,
+    /// Btrfs subvolumes to recreate after mkfs (stage c), capture order,
+    /// deduplicated. Empty = no btrfs subvol layout to build.
+    pub(crate) subvols: Vec<SubvolSpec>,
 }
 
 /// Load the provisioning spec from a day dir. Three tiers, same as the
@@ -127,7 +143,50 @@ pub(crate) fn load(day_dir: &Path) -> Result<Option<ProvisionSpec>> {
         return Ok(None);
     };
     let mkfs = mkfs_specs(&info, &m.entries);
-    Ok(Some(ProvisionSpec { layout, info, mkfs }))
+    let subvols = subvol_specs(&m.entries);
+    Ok(Some(ProvisionSpec { layout, info, mkfs, subvols }))
+}
+
+/// Stage (c) input: every tree source that lives in a named btrfs
+/// subvolume, in capture order, deduplicated by (partition, name). The
+/// partition comes from the fs identity's member device — `part_num_from_device`
+/// handles every naming scheme (nvme0n1p2 / sda2 / loop0p1).
+pub(crate) fn subvol_specs(entries: &[MSource]) -> Vec<SubvolSpec> {
+    let mut out: Vec<SubvolSpec> = Vec::new();
+    for src in entries {
+        let (Some(sv), Some(fs)) = (&src.subvol, &src.fs) else { continue };
+        if fs.fstype != "btrfs" {
+            continue;
+        }
+        let part = fs
+            .members
+            .iter()
+            .filter_map(|mem| part_num_from_device(&mem.device))
+            .next();
+        if let Some(part) = part {
+            if !out.iter().any(|x| x.part == part && x.name == *sv) {
+                out.push(SubvolSpec { part, name: sv.clone() });
+            }
+        }
+    }
+    out
+}
+
+/// Parse `btrfs subvolume list` output ("ID <oid> gen <g> top level <tl>
+/// path <name>") into name → oid. Field-verified on lab-pc 2026-12-19: the
+/// root `@` subvol IS listed by it (so set-default can resolve it).
+pub(crate) fn parse_subvol_oids(list_out: &str) -> BTreeMap<String, u64> {
+    let mut map = BTreeMap::new();
+    for line in list_out.lines() {
+        let Some(rest) = line.strip_prefix("ID ") else { continue };
+        let Some((oid_part, name)) = rest.split_once(" path ") else { continue };
+        if let (Some(oid), Some(name)) =
+            (oid_part.split_whitespace().next().and_then(|s| s.parse::<u64>().ok()), name.split(' ').next())
+        {
+            map.insert(name.to_string(), oid);
+        }
+    }
+    map
 }
 
 fn read_layout(lp: &Path) -> Result<String> {
@@ -470,14 +529,98 @@ pub(crate) fn run_provision(day_dir: &Path, disk: &Path, yes: bool) -> Result<()
         }
     }
 
+    // --- (c) BTRFS SUBVOLUME LAYOUT ---------------------------------------
+    if !spec.subvols.is_empty() {
+        println!("creating the captured btrfs subvolume layout");
+        run_subvol_layout(disk, &spec.subvols)?;
+    }
+
     println!();
     println!(
         "provisioning complete — {} now carries the captured layout.",
         disk.display()
     );
     println!(
-        "next bare-metal stage: the btrfs subvolume layout + content re-targeted at the new partitions (until then: --target-dir, or RESTORE.sh)."
+        "next bare-metal stage: content re-targeted at the new partitions (until then: --target-dir, or RESTORE.sh)."
     );
+    Ok(())
+}
+
+/// Stage (c): recreate the captured btrfs subvolume layout on the target.
+/// Per partition: mount the FS top (subvolid=5) at a /mnt/keel-sv.* point
+/// (sweep-compatible if a SIGKILL leaks it), `btrfs subvolume create` every
+/// captured name, then — when `@` is among them — resolve its object id
+/// from `btrfs subvolume list` and `set-default` it (a btrfs root without
+/// the default subvol set does NOT boot). MountGuard's Drop tears the
+/// mount down on every unwinding exit; the startup sweep is the SIGKILL
+/// backstop. Mirrors RESTORE.sh's `IntoRootPackaged` placement block.
+pub(crate) fn run_subvol_layout(disk: &Path, subvols: &[SubvolSpec]) -> Result<()> {
+    let mut by_part: BTreeMap<u32, Vec<&str>> = BTreeMap::new();
+    for s in subvols {
+        by_part.entry(s.part).or_default().push(&s.name);
+    }
+    for (num, names) in by_part {
+        let dev = resolve_part_disk(disk, num)?;
+        let mk = Command::new("mktemp")
+            .args(["-d", "/mnt/keel-sv.XXXXXX"])
+            .output()
+            .context("failed to spawn mktemp")?;
+        if !mk.status.success() {
+            bail!(
+                "could not create a mount point under /mnt — run as root, or check /mnt exists and is writable"
+            );
+        }
+        let mnt = PathBuf::from(String::from_utf8_lossy(&mk.stdout).trim().to_string());
+        let m = Command::new("mount")
+            .args(["-o", "subvolid=5"])
+            .arg(&dev)
+            .arg(&mnt)
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .context("failed to spawn mount")?;
+        if !m.status.success() {
+            let _ = std::fs::remove_dir(&mnt);
+            bail!(
+                "mount of {} (subvolid=5) failed: {}",
+                dev.display(),
+                String::from_utf8_lossy(&m.stderr).trim()
+            );
+        }
+        let guard = crate::mounts::MountGuard::new(mnt.clone(), true);
+        for name in &names {
+            let target = mnt.join(name);
+            run_must(
+                &["btrfs", "subvolume", "create", &target.display().to_string()],
+                &format!("btrfs subvolume create {name}"),
+            )?;
+            println!("  ✔ subvol {name} (on {})", dev.display());
+        }
+        if names.contains(&"@") {
+            let list = Command::new("btrfs")
+                .args(["subvolume", "list"])
+                .arg(&mnt)
+                .stderr(std::process::Stdio::piped())
+                .output()
+                .context("failed to spawn btrfs subvolume list")?;
+            if !list.status.success() {
+                bail!("btrfs subvolume list failed on {}", mnt.display());
+            }
+            let oids = parse_subvol_oids(&String::from_utf8_lossy(&list.stdout));
+            match oids.get("@") {
+                Some(oid) => {
+                    run_must(
+                        &["btrfs", "subvolume", "set-default", &oid.to_string(), &mnt.display().to_string()],
+                        "btrfs subvolume set-default",
+                    )?;
+                    println!("  ✔ default subvolume set to @ (ID {oid})");
+                }
+                None => bail!(
+                    "@ was created but `btrfs subvolume list` does not show it — cannot set the default subvolume (a btrfs root without a default does NOT boot)"
+                ),
+            }
+        }
+        drop(guard); // explicit umount + rmdir before the next partition
+    }
     Ok(())
 }
 
@@ -691,5 +834,66 @@ mod tests {
         assert!(!is_fat_serial("1234-AB56-78"));
         assert!(!is_fat_serial("zzzz-ab56"));
         assert!(!is_fat_serial(""));
+    }
+
+    fn src_sv(name: &str, subvol: Option<&str>, fstype: &str, member: &str) -> MSource {
+        MSource {
+            subvol: subvol.map(|s| s.into()),
+            ..src(name, "tree", Some(MFsIdentity {
+                fstype: fstype.into(),
+                uuid: "u".into(),
+                label: None,
+                members: vec![MFsMember { device: member.into() }],
+                data_raid: None,
+                meta_raid: None,
+            }))
+        }
+    }
+
+    /// Stage (c) input extraction: named btrfs subvols in capture order,
+    /// deduplicated; non-btrfs / unnamed / unparseable-member entries skip.
+    #[test]
+    fn subvol_specs_extract_dedupe_and_skip() {
+        let entries = vec![
+            src_sv("rootfs", Some("@"), "btrfs", "/dev/nvme0n1p2"),
+            src_sv("home", Some("@home"), "btrfs", "/dev/nvme0n1p2"),
+            // duplicate of home → dropped
+            src_sv("home2", Some("@home"), "btrfs", "/dev/nvme0n1p2"),
+            // different partition, same name → kept
+            src_sv("other", Some("@home"), "btrfs", "/dev/nvme0n1p5"),
+            // non-btrfs → skipped even with a subvol name
+            src_sv("boot", Some("boot"), "vfat", "/dev/nvme0n1p1"),
+            // no subvol (top-level dir on the fs) → skipped
+            src_sv("varlog", None, "btrfs", "/dev/nvme0n1p2"),
+            // unparseable member device → skipped
+            src_sv("weird", Some("@x"), "btrfs", "nonsense"),
+        ];
+        let sv = subvol_specs(&entries);
+        assert_eq!(
+            sv,
+            vec![
+                SubvolSpec { part: 2, name: "@".into() },
+                SubvolSpec { part: 2, name: "@home".into() },
+                SubvolSpec { part: 5, name: "@home".into() },
+            ]
+        );
+    }
+
+    /// `btrfs subvolume list` parsing (field-verified shape incl. the root
+    /// `@` itself — lab-pc probe 2026-12-19).
+    #[test]
+    fn parse_subvol_oids_handles_real_list_output() {
+        let out = "ID 256 gen 9 top level 5 path @\nID 257 gen 9 top level 5 path @home\nID 258 gen 12 top level 256 path sub/a\n";
+        let map = parse_subvol_oids(out);
+        assert_eq!(map.get("@").copied(), Some(256));
+        assert_eq!(map.get("@home").copied(), Some(257));
+        assert_eq!(map.get("sub/a").copied(), Some(258));
+        assert_eq!(map.len(), 3);
+        // garbage / empty input → empty map, never a panic
+        assert!(parse_subvol_offs_noop().is_empty());
+    }
+
+    fn parse_subvol_offs_noop() -> BTreeMap<String, u64> {
+        parse_subvol_oids("not a list line\n\nID abc path @\n")
     }
 }
