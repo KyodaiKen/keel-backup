@@ -275,6 +275,15 @@ BORG_ARCHIVE="{archive}"
 # backup disk is never modified; a found disk is mounted ro at
 # /mnt/keel-borg so `borg extract` — a read operation — stays safe).
 BORG_REPO_BASE="${{BORG_REPO##*/}}"
+# Defense in depth (Kyo 2026-12-18): a malformed BORG_REPO (e.g. a bare
+# trailing slash) yields an EMPTY basename, and the discovery below would
+# then match `[ -d "$m/" ]` on the FIRST mount (`/`) → false-positive "//".
+# The generator now normalizes repo paths, but a hand-edited script can
+# reintroduce this — refuse instead of discovering garbage.
+if [ -z "$BORG_REPO_BASE" ]; then
+    echo "  the captured repo path '$BORG_REPO' has no usable directory name"
+    die "borg repo path is malformed — fix BORG_REPO in this script (disk NOT touched)"
+fi
 keel_borg_find_repo() {{
     local m d tmp
     # 1. the backup disk is already mounted somewhere
@@ -322,6 +331,18 @@ if [ -z "${{BORG_PASSPHRASE:-}}" ]; then
     die "no borg passphrase supplied — the OS capture is a borg archive and cannot be restored without it (disk NOT touched)"
 fi
 say "borg passphrase supplied"
+# Pre-wipe guarantee (Kyo 2026-12-18): the target disk must NEVER be
+# touched unless the repo actually opens AND holds the archive. `borg
+# info` validates passphrase + repo + archive in one read-only call.
+# `--bypass-lock`: borg's lock check fails even for read commands on a
+# write-protected repo dir (verified against borg 1.4.5) — and the
+# discovery above may have mounted the disk read-only at /mnt/keel-borg.
+if ! borg info --bypass-lock "$BORG_REPO::$BORG_ARCHIVE" >/dev/null 2>&1; then
+    echo "  borg could not open $BORG_REPO::$BORG_ARCHIVE"
+    echo "  (wrong passphrase, wrong repo location, or the archive is missing)"
+    die "borg validation failed — the disk was NOT touched"
+fi
+say "borg repo verified: $BORG_ARCHIVE opens in $BORG_REPO"
 
 "#,
             repo = repo,
@@ -634,6 +655,55 @@ mod tests {
         let wipe = s.find("WIPE + LAYOUT").expect("wipe section");
         assert!(disc < wipe, "discovery happens before anything is destroyed");
         assert!(!s.contains("${{"), "no double-brace leak from the discovery template");
+    }
+
+    #[test]
+    fn borg_day_trailing_slash_repo_cleaned_and_validated_before_wipe() {
+        // Kyo field-test 2026-12-18: the profile carried `repo:
+        // /mnt/backup/borg-test/` (trailing slash) → the baked BORG_REPO's
+        // basename derivation came out EMPTY → discovery matched `[ -d
+        // "$m/" ]` on the FIRST mount (`/`) → false-positive "//" → the
+        // pre-wipe check passed → the disk was WIPED → `borg extract
+        // "//::archive"` died. Three defenses, all pinned here:
+        //  1. the generator normalizes the repo path (clean_repo),
+        //  2. the script refuses an empty basename (hand-edited scripts),
+        //  3. the repo must actually OPEN and hold the archive (`borg info`)
+        //     before the wipe — a doomed restore never touches the disk.
+        let borg_manifest = TAR_ROOT_MANIFEST.replace(
+            "  - engine: tar\n    ok: true\n    stream_rel: os/rootfs.tar.zst\n",
+            "  - engine: borg\n    ok: true\n    archive: syn-rootfs-2026-01-01\n    repo: /mnt/backup/borg-test/\n",
+        );
+        let day = synth_day("syn-borgslash", &borg_manifest);
+        let s = generate(&day).unwrap();
+        let _ = std::fs::remove_dir_all(&day);
+        assert!(
+            s.contains("BORG_REPO=\"/mnt/backup/borg-test\""),
+            "trailing slash stripped from the baked repo path"
+        );
+        assert!(
+            !s.contains("BORG_REPO=\"/mnt/backup/borg-test/\""),
+            "no trailing slash left in the baked path"
+        );
+        let wipe = s.find("WIPE + LAYOUT").expect("wipe section");
+        // defense 2: empty-basename guard, before discovery can run
+        let guard = s
+            .find("if [ -z \"$BORG_REPO_BASE\" ]")
+            .expect("empty-basename guard");
+        assert!(guard < wipe, "empty-basename guard runs before anything is destroyed");
+        // defense 3: pre-wipe validation (borg info opens repo + archive +
+        // passphrase in one read-only call; --bypass-lock because the lock
+        // check fails on a write-protected repo dir even for reads, borg 1.4.5)
+        let valid = s
+            .find("borg info --bypass-lock \"$BORG_REPO::$BORG_ARCHIVE\"")
+            .expect("pre-wipe borg validation");
+        assert!(valid < wipe, "repo validation runs before the wipe");
+        // extract carries the conditional bypass flag, scoped to the ro
+        // discovery mount only (a rw-mounted repo keeps normal lock semantics)
+        assert!(s.contains("borg extract $BYP"), "extract carries the conditional bypass flag");
+        assert!(
+            s.contains("case \"$BORG_REPO\" in /mnt/keel-borg/*)"),
+            "bypass scoped to the read-only discovery mount"
+        );
     }
 
     #[test]

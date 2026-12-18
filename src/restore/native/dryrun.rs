@@ -506,6 +506,44 @@ entries:
     }
 
     #[test]
+    fn load_day_normalizes_trailing_slash_repo() {
+        // Kyo field-test 2026-12-18: old manifests carry `repo:
+        // /mnt/backup/borg-test/` — load_day must hand the executor a
+        // clean path so `borg extract` never sees a doubled location.
+        let repo = std::env::temp_dir().join(format!("keel-dryrun-borgslash-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&repo);
+        std::fs::create_dir_all(&repo).unwrap();
+        let manifest = format!(
+            "\
+host: testbox
+completed_utc: 2026-12-14T22:00:00Z
+complete: true
+entries:
+- name: home
+  source: /home
+  category: home
+  kind: tree
+  methods:
+  - engine: borg
+    ok: true
+    stream_rel: null
+    archive: home-2026-12-14
+    repo: {repo}/
+",
+            repo = repo.display()
+        );
+        let dir = synth("borgslash", &manifest, &[]);
+        let d = load_day(&dir).unwrap();
+        let src = d.sources.iter().find(|s| s.name == "home").unwrap();
+        let m = src.methods.iter().find(|m| m.engine == "borg").unwrap();
+        assert_eq!(m.repo.as_deref(), Some(repo.to_string_lossy().as_ref()), "repo normalized");
+        let text = render(&d, &NativeOpts { source: Some("home".into()), ..Default::default() }).unwrap();
+        assert!(!text.contains(&format!("{}/::", repo.display())), "no trailing slash before ::");
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&repo).ok();
+    }
+
+    #[test]
     fn render_borg_keel2_extracts_as_is_with_warning() {
         // keel/2 manifest (no kind:) — the borg archive shape is unknown,
         // so the plan must NOT strip and must warn instead.

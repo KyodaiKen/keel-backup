@@ -260,8 +260,10 @@ fn collect(day_dir: &Path) -> Result<GenCtx> {
             .iter()
             .find(|m2| m2.ok && m2.engine == "borg" && m2.repo.is_some() && m2.archive.is_some())
             .map(|m2| {
+                // clean_repo: a trailing-slash repo path from an old manifest
+                // breaks the RESTORE.sh basename derivation (Kyo 2026-12-18).
                 ("borg".to_string(), String::new(),
-                 Some((m2.repo.clone().unwrap(), m2.archive.clone().unwrap(), !s.kind.is_empty())))
+                 Some((crate::manifest::clean_repo(&m2.repo.clone().unwrap()), m2.archive.clone().unwrap(), !s.kind.is_empty())))
             })
     });
     let (os_engine, os_rel, os_borg) = os.context(
@@ -811,7 +813,7 @@ mod tests {
             std::fs::write("/tmp/borg-restore.sh", &s).unwrap();
         }
         assert!(
-            s.contains("borg extract \"$BORG_REPO::$BORG_ARCHIVE\" --strip-components 1"),
+            s.contains("borg extract $BYP \"$BORG_REPO::$BORG_ARCHIVE\" --strip-components 1"),
             "kind: tree → borg extract with strip-components 1:\n{s}"
         );
         assert!(s.contains("BORG_REPO=\"/mnt/backup/borg\""), "repo from the manifest");
@@ -842,7 +844,7 @@ mod tests {
         let day = synth_day("borg-os-k2", &m);
         let s = generate(&day).unwrap();
         let _ = std::fs::remove_dir_all(&day);
-        assert!(s.contains("borg extract \"$BORG_REPO::$BORG_ARCHIVE\"\n"), "keel/2 → extract as-is, no strip");
+        assert!(s.contains("borg extract $BYP \"$BORG_REPO::$BORG_ARCHIVE\"\n"), "keel/2 → extract as-is, no strip");
         assert!(!s.contains("--strip-components"), "no strip for unknown archive shape");
         assert!(s.contains("keel/2") || s.contains("archive shape unknown"), "the script says the shape is unknown");
     }

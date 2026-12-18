@@ -15,6 +15,25 @@ use crate::engine;
 use crate::plan::Plan;
 use crate::profile::Profile;
 
+/// Normalize a borg repo path: strip trailing slashes.
+///
+/// Kyo field-test 2026-12-18: a profile written as `repo: /mnt/backup/borg-test/`
+/// (trailing slash) baked into RESTORE.sh a `BORG_REPO` whose basename
+/// derivation `${BORG_REPO##*/}` came out EMPTY — the mount-search then
+/// matched `[ -d "$m/" ]` on the FIRST mount (`/`) and "found" `//`, so the
+/// pre-wipe check passed and `borg extract` died with `Invalid location
+/// format: "//::archive"` — after the disk was already wiped. Every consumer
+/// of a repo path (capture manifest, script generator, native restore) runs
+/// it through this. Never returns empty: `/` stays `/`.
+pub fn clean_repo(s: &str) -> String {
+    let t = s.trim().trim_end_matches('/');
+    if t.is_empty() {
+        s.trim().to_string()
+    } else {
+        t.to_string()
+    }
+}
+
 /// One method result for a source (btrfs stream or borg archive).
 #[derive(Debug, Clone, Serialize)]
 pub struct MethodEntry {
@@ -224,6 +243,20 @@ mod tests {
             subvol: None,
             methods,
         }
+    }
+
+    #[test]
+    fn clean_repo_strips_trailing_slashes_but_never_empties() {
+        // Kyo field-test 2026-12-18: a trailing-slash repo path broke the
+        // RESTORE.sh basename derivation (`${BORG_REPO##*/}` → empty) and the
+        // mount-search false-positived on `/`.
+        assert_eq!(clean_repo("/mnt/backup/borg-test/"), "/mnt/backup/borg-test");
+        assert_eq!(clean_repo("/mnt/backup/borg-test//"), "/mnt/backup/borg-test");
+        assert_eq!(clean_repo("/mnt/backup/borg-test"), "/mnt/backup/borg-test");
+        assert_eq!(clean_repo("  /mnt/backup/borg-test/  "), "/mnt/backup/borg-test");
+        // a bare root can never be emptied into something worse than itself
+        assert_eq!(clean_repo("/"), "/");
+        assert_eq!(clean_repo(""), "");
     }
 
     #[test]

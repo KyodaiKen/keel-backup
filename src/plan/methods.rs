@@ -485,7 +485,7 @@ pub(crate) fn run_methods(
                             raw_bytes: stats.as_ref().map(|s| s.original_size),
                             size_bytes: stats.as_ref().map(|s| s.deduplicated_size),
                             archive: Some(m.artifact.clone()),
-                            repo: Some(bc.repo.display().to_string()),
+                            repo: Some(crate::manifest::clean_repo(&bc.repo.display().to_string())),
                             extra: base_extra.clone(),
                         });
                         emit(
@@ -522,7 +522,7 @@ pub(crate) fn run_methods(
                             raw_bytes: None,
                             size_bytes: None,
                             archive: Some(m.artifact.clone()),
-                            repo: Some(bc.repo.display().to_string()),
+                            repo: Some(crate::manifest::clean_repo(&bc.repo.display().to_string())),
                             extra: base_extra.clone(),
                         });
                         emit(ev, &RunEvent::SourceFail { idx: it.idx, err: format!("{e:#}") });

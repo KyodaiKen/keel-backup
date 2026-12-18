@@ -123,8 +123,18 @@ pub(crate) fn load_day(day_dir: &Path) -> Result<NativeDay> {
     let manifest_path = day_dir.join("manifest.yaml");
     let text = std::fs::read_to_string(&manifest_path)
         .with_context(|| format!("reading {}", manifest_path.display()))?;
-    let m: MManifest = serde_yaml::from_str(&text)
+    let mut m: MManifest = serde_yaml::from_str(&text)
         .context("parsing manifest.yaml (not a keel day dir?)")?;
+    // clean_repo: old manifests may carry a trailing-slash repo path (the
+    // 2026-12-18 field-test bug) — normalize so borg never sees `repo/`.
+    for s in &mut m.entries {
+        for meth in &mut s.methods {
+            if let Some(r) = &meth.repo {
+                let c = crate::manifest::clean_repo(r);
+                meth.repo = Some(c);
+            }
+        }
+    }
     let sources = m.entries.iter().map(|s| load_source(day_dir, s)).collect();
     Ok(NativeDay {
         day_dir: day_dir.to_path_buf(),
