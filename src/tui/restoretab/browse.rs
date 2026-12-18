@@ -20,11 +20,12 @@ use std::path::{Path, PathBuf};
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Paragraph};
+use ratatui::widgets::Block;
 use ratatui::Frame;
 
 use crate::borg;
 use crate::engine::{human, ts_utc};
+use crate::tui::modals::overlay;
 use crate::tui::state::State;
 
 /// One entry of the current directory inside the mounted archive.
@@ -298,14 +299,16 @@ pub(crate) fn render_browse(f: &mut Frame, st: &State, area: Rect) {
     lines.push(Line::from(Span::raw("")));
     lines.extend(footer);
 
-    f.render_widget(
-        Paragraph::new(lines).block(
-            Block::default()
-                .borders(ratatui::widgets::Borders::ALL)
-                .title(format!(" browse {} ", b.source))
-                .border_style(Style::default().fg(Color::Yellow)),
-        ).wrap(ratatui::widgets::Wrap { trim: false }),
+    overlay(
+        f,
         parea,
+        Block::default()
+            .borders(ratatui::widgets::Borders::ALL)
+            .title(format!(" browse {} ", b.source))
+            .border_style(Style::default().fg(Color::Yellow)),
+        lines,
+        true,
+        (0, 0),
     );
 }
 

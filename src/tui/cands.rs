@@ -6,11 +6,12 @@
 use crossterm::event::KeyCode;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Paragraph};
+use ratatui::widgets::Block;
 use ratatui::Frame;
 
 use crate::plan;
 use crate::profile;
+use crate::tui::modals::overlay;
 use crate::tui::render::hint_lines_white;
 use crate::tui::state::{CandEdit, CandKind, CandPrompt, FieldEditor, State};
 
@@ -549,13 +550,15 @@ pub(crate) fn render_cand_builder(f: &mut Frame, fe: &FieldEditor, area: ratatui
     } else {
         lines.extend(footer);
     }
-    f.render_widget(
-        Paragraph::new(lines).block(
-            Block::default()
-                .borders(ratatui::widgets::Borders::ALL)
-                .title(" candidate builder ")
-                .border_style(Style::default().fg(Color::Cyan)),
-        ),
+    overlay(
+        f,
         parea,
+        Block::default()
+            .borders(ratatui::widgets::Borders::ALL)
+            .title(" candidate builder ")
+            .border_style(Style::default().fg(Color::Cyan)),
+        lines,
+        false,
+        (0, 0),
     );
 }

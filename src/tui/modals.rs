@@ -3,7 +3,7 @@
 
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Paragraph};
+use ratatui::widgets::{Block, Clear, Paragraph};
 use ratatui::Frame;
 use crate::detect;
 use crate::engine::human;
@@ -14,6 +14,29 @@ use crate::tui::profiles::cand_desc;
 use crate::tui::render::{hint_lines, hint_lines_white};
 use crate::tui::srcfields::{source_kind, source_label, src_def, src_field_value, src_fields};
 use crate::tui::state::{FieldEditor, NamePurpose, State};
+
+/// Draw a centered overlay: ERASE the area first, then the content on top.
+///
+/// ratatui merges widgets into the existing buffer and `Paragraph` only
+/// patches styles (`Cell::set_style` with the default style is a no-op) —
+/// the symbols underneath stay. Without the `Clear` first, the main UI
+/// shows through the modal (Kyo 2026-12-18: squished windows made modals
+/// unreadable). `Clear` resets symbol AND style of every cell in the area.
+pub(crate) fn overlay(
+    f: &mut Frame,
+    parea: ratatui::layout::Rect,
+    block: Block,
+    lines: Vec<Line>,
+    wrap: bool,
+    scroll: (u16, u16),
+) {
+    f.render_widget(Clear, parea);
+    let mut p = Paragraph::new(lines).block(block);
+    if wrap {
+        p = p.wrap(ratatui::widgets::Wrap { trim: false });
+    }
+    f.render_widget(p.scroll(scroll), parea);
+}
 
 /// The destination picker overlay (#5b): every physical disk with its
 /// partitions indented, fs UUID/label, mount point, removable/dm flags —
@@ -109,16 +132,16 @@ pub(crate) fn render_picker(f: &mut Frame, st: &State, area: ratatui::layout::Re
         .scroll
         .min(n.saturating_sub(1))
         .min(inner_h.saturating_sub(1));
-    f.render_widget(
-        Paragraph::new(lines)
-            .block(
-                Block::default()
-                    .borders(ratatui::widgets::Borders::ALL)
-                    .title(" destination picker ")
-                    .border_style(Style::default().fg(Color::Yellow)),
-            )
-            .scroll((offset as u16, 0)),
+    overlay(
+        f,
         parea,
+        Block::default()
+            .borders(ratatui::widgets::Borders::ALL)
+            .title(" destination picker ")
+            .border_style(Style::default().fg(Color::Yellow)),
+        lines,
+        false,
+        (offset as u16, 0),
     );
 }
 
@@ -183,16 +206,16 @@ pub(crate) fn render_switcher(f: &mut Frame, st: &State, area: ratatui::layout::
         .scroll
         .min(n.saturating_sub(1))
         .min(inner_h.saturating_sub(1));
-    f.render_widget(
-        Paragraph::new(lines)
-            .block(
-                Block::default()
-                    .borders(ratatui::widgets::Borders::ALL)
-                    .title(" profile switcher ")
-                    .border_style(Style::default().fg(Color::Yellow)),
-            )
-            .scroll((offset as u16, 0)),
+    overlay(
+        f,
         parea,
+        Block::default()
+            .borders(ratatui::widgets::Borders::ALL)
+            .title(" profile switcher ")
+            .border_style(Style::default().fg(Color::Yellow)),
+        lines,
+        false,
+        (offset as u16, 0),
     );
 }
 
@@ -262,14 +285,16 @@ pub(crate) fn render_name_prompt(f: &mut Frame, st: &State, area: ratatui::layou
     lines.extend(name_rule);
     lines.extend(purpose);
 
-    f.render_widget(
-        Paragraph::new(lines).block(
-            Block::default()
-                .borders(ratatui::widgets::Borders::ALL)
-                .title(format!(" {} ", np.title))
-                .border_style(Style::default().fg(Color::Yellow)),
-        ),
+    overlay(
+        f,
         parea,
+        Block::default()
+            .borders(ratatui::widgets::Borders::ALL)
+            .title(format!(" {} ", np.title))
+            .border_style(Style::default().fg(Color::Yellow)),
+        lines,
+        false,
+        (0, 0),
     );
 }
 
@@ -342,14 +367,16 @@ pub(crate) fn render_field_editor(f: &mut Frame, st: &State, area: ratatui::layo
         lines.push(Line::from(spans));
         lines.push(Line::from(Span::raw("")));
         lines.extend(hint_l);
-        f.render_widget(
-            Paragraph::new(lines).block(
-                Block::default()
-                    .borders(ratatui::widgets::Borders::ALL)
-                    .title(" edit value ")
-                    .border_style(Style::default().fg(Color::Cyan)),
-            ),
+        overlay(
+            f,
             parea,
+            Block::default()
+                .borders(ratatui::widgets::Borders::ALL)
+                .title(" edit value ")
+                .border_style(Style::default().fg(Color::Cyan)),
+            lines,
+            false,
+            (0, 0),
         );
         return;
     }
@@ -519,16 +546,16 @@ pub(crate) fn render_field_editor(f: &mut Frame, st: &State, area: ratatui::layo
         .scroll
         .min(n.saturating_sub(1))
         .min(inner_h.saturating_sub(1));
-    f.render_widget(
-        Paragraph::new(lines)
-            .block(
-                Block::default()
-                    .borders(ratatui::widgets::Borders::ALL)
-                    .title(title)
-                    .border_style(Style::default().fg(Color::Cyan)),
-            )
-            .scroll((offset as u16, 0)),
+    overlay(
+        f,
         parea,
+        Block::default()
+            .borders(ratatui::widgets::Borders::ALL)
+            .title(title)
+            .border_style(Style::default().fg(Color::Cyan)),
+        lines,
+        false,
+        (offset as u16, 0),
     );
 }
 
@@ -594,14 +621,16 @@ pub(crate) fn render_list_picker(f: &mut Frame, fe: &FieldEditor, area: ratatui:
     }
     lines.push(Line::from(Span::raw("")));
     lines.extend(hint_l);
-    f.render_widget(
-        Paragraph::new(lines).block(
-            Block::default()
-                .borders(ratatui::widgets::Borders::ALL)
-                .title(format!(" pick {label} "))
-                .border_style(Style::default().fg(Color::Cyan)),
-        ),
+    overlay(
+        f,
         parea,
+        Block::default()
+            .borders(ratatui::widgets::Borders::ALL)
+            .title(format!(" pick {label} "))
+            .border_style(Style::default().fg(Color::Cyan)),
+        lines,
+        false,
+        (0, 0),
     );
 }
 
@@ -719,14 +748,16 @@ pub(crate) fn render_excl_builder(f: &mut Frame, fe: &FieldEditor, area: ratatui
     } else {
         lines.extend(footer);
     }
-    f.render_widget(
-        Paragraph::new(lines).block(
-            Block::default()
-                .borders(ratatui::widgets::Borders::ALL)
-                .title(" excludes ")
-                .border_style(Style::default().fg(Color::Cyan)),
-        ),
+    overlay(
+        f,
         parea,
+        Block::default()
+            .borders(ratatui::widgets::Borders::ALL)
+            .title(" excludes ")
+            .border_style(Style::default().fg(Color::Cyan)),
+        lines,
+        false,
+        (0, 0),
     );
 }
 
@@ -737,5 +768,52 @@ pub(crate) fn cand_kind(c: &DestinationCandidate) -> &'static str {
         DestinationCandidate::Path { .. } => "path",
         DestinationCandidate::Device { .. } => "device",
         DestinationCandidate::Label { .. } => "label",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    /// The overlay must ERASE what's underneath (Kyo 2026-12-18: modals
+    /// were transparent — the main UI bled through). Fill the screen with
+    /// a marker, draw an overlay on top, assert: no marker inside the box,
+    /// the content drawn, outside untouched.
+    #[test]
+    fn overlay_erases_whats_underneath() {
+        let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let area = ratatui::layout::Rect::new(0, 0, 80, 24);
+        term.draw(|f| {
+            let fill: Vec<Line> = (0..area.height)
+                .map(|_| Line::from(Span::raw("X".repeat(area.width as usize))))
+                .collect();
+            f.render_widget(Paragraph::new(fill), area);
+            let parea = ratatui::layout::Rect::new(10, 5, 40, 10);
+            overlay(
+                f,
+                parea,
+                Block::default()
+                    .borders(ratatui::widgets::Borders::ALL)
+                    .title(" t "),
+                vec![Line::from(Span::raw("MODAL"))],
+                false,
+                (0, 0),
+            );
+        })
+        .unwrap();
+        let buf = term.backend().buffer();
+        // Interior (inside the border): no marker left.
+        for y in 6..14 {
+            for x in 11..49 {
+                assert_ne!(buf[(x, y)].symbol(), "X", "bleed-through at ({x},{y})");
+            }
+        }
+        // The content is drawn at the inner top-left.
+        assert_eq!(buf[(11, 6)].symbol(), "M");
+        // Outside the overlay: untouched.
+        assert_eq!(buf[(0, 0)].symbol(), "X");
+        assert_eq!(buf[(79, 23)].symbol(), "X");
     }
 }

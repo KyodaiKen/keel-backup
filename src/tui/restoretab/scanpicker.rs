@@ -12,10 +12,11 @@ use std::path::Path;
 
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Paragraph};
+use ratatui::widgets::Block;
 use ratatui::Frame;
 
 use crate::restore::scan::{scan_backups, FoundDay};
+use crate::tui::modals::overlay;
 use crate::tui::state::State;
 
 use super::restore_load_day;
@@ -189,14 +190,16 @@ pub(crate) fn render_scan_picker(f: &mut Frame, st: &State, area: ratatui::layou
         .cloned()
         .collect();
 
-    f.render_widget(
-        Paragraph::new(visible).block(
-            Block::default()
-                .borders(ratatui::widgets::Borders::ALL)
-                .title(" day scan ")
-                .border_style(Style::default().fg(Color::Yellow)),
-        ).wrap(ratatui::widgets::Wrap { trim: false }),
+    overlay(
+        f,
         parea,
+        Block::default()
+            .borders(ratatui::widgets::Borders::ALL)
+            .title(" day scan ")
+            .border_style(Style::default().fg(Color::Yellow)),
+        visible,
+        true,
+        (0, 0),
     );
 }
 

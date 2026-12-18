@@ -35,6 +35,7 @@ use ratatui::widgets::{Block, Paragraph};
 use ratatui::Frame;
 use crate::engine::human;
 use crate::restore::native::{dryrun::{NativeOpts, SelectionFile, SelectedSource}, exec, load_day, NativeDay};
+use crate::tui::modals::overlay;
 use crate::tui::state::State;
 
 /// One visible line of the restore tab; `RestoreDay.sel` indexes this list.
@@ -644,14 +645,16 @@ pub(crate) fn render_restore_prompt(f: &mut Frame, st: &State, area: ratatui::la
 
     lines.extend(hint_l);
 
-    f.render_widget(
-        Paragraph::new(lines).block(
-            Block::default()
-                .borders(ratatui::widgets::Borders::ALL)
-                .title(format!(" {} ", p.title))
-                .border_style(Style::default().fg(Color::Yellow)),
-        ).wrap(ratatui::widgets::Wrap { trim: false }),
+    overlay(
+        f,
         parea,
+        Block::default()
+            .borders(ratatui::widgets::Borders::ALL)
+            .title(format!(" {} ", p.title))
+            .border_style(Style::default().fg(Color::Yellow)),
+        lines,
+        true,
+        (0, 0),
     );
 }
 
@@ -918,14 +921,16 @@ pub(crate) fn render_restore_confirm(f: &mut Frame, st: &State, area: ratatui::l
         width: w,
         height: h,
     };
-    f.render_widget(
-        Paragraph::new(lines).block(
-            Block::default()
-                .borders(ratatui::widgets::Borders::ALL)
-                .title(" confirm restore ")
-                .border_style(Style::default().fg(Color::Yellow)),
-        ).wrap(ratatui::widgets::Wrap { trim: false }),
+    overlay(
+        f,
         parea,
+        Block::default()
+            .borders(ratatui::widgets::Borders::ALL)
+            .title(" confirm restore ")
+            .border_style(Style::default().fg(Color::Yellow)),
+        lines,
+        true,
+        (0, 0),
     );
 }
 
