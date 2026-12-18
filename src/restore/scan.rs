@@ -224,7 +224,7 @@ mod tests {
         std::fs::create_dir_all(&at_cap).unwrap();
         std::fs::write(at_cap.join("manifest.yaml"), "host: cap\ncompleted_utc: x\ncomplete: true\nentries: []\n").unwrap();
         // one deeper: NOT found
-        let mut past = at_cap.join("deeper");
+        let past = at_cap.join("deeper");
         std::fs::create_dir_all(&past).unwrap();
         std::fs::write(past.join("manifest.yaml"), "host: past\ncompleted_utc: x\ncomplete: true\nentries: []\n").unwrap();
         let out = scan_backups(&root).unwrap();

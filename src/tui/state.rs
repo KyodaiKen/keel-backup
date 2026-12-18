@@ -11,6 +11,7 @@ use crate::plan::{self, Plan};
 use crate::profile;
 use crate::tui::fields::FieldId;
 use crate::tui::restoretab::{RestoreConfirm, RestoreDay, RestorePrompt};
+use crate::tui::restoretab::scanpicker::RestoreScanPicker;
 use crate::tui::srcfields::SrcFieldId;
 
 // #05 (Kyo, 2026-12-15): the read-only profile-YAML tab is gone — the
@@ -316,6 +317,10 @@ pub(crate) struct State {
     pub(crate) restore: Option<RestoreDay>,
     pub(crate) restore_prompt: Option<RestorePrompt>,
     pub(crate) last_restore_day: Option<PathBuf>,
+    // P9 — the day-scan picker: the day-dir prompt got a path that is not
+    // a day dir itself, so keel scanned it for day dirs (the ISO front
+    // door: type the backup SSD's mount, pick a day).
+    pub(crate) restore_scan: Option<RestoreScanPicker>,
     // P8 8e.2 — restore EXECUTION: the confirm overlay (Enter on the
     // restore tab; carries what `prepare` would skip so the user consents
     // with full knowledge), the running restore child's pid (for the
@@ -384,6 +389,7 @@ impl State {
             restore: None,
             restore_prompt: None,
             last_restore_day: None,
+            restore_scan: None,
             restore_confirm: None,
             restore_running: false,
             restore_pid: None,

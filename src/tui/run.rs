@@ -27,6 +27,9 @@ use crate::tui::restoretab::browse::{
     browse_back, browse_down, browse_enter, browse_refresh, browse_up, restore_begin_browse,
     restore_browse_close,
 };
+use crate::tui::restoretab::scanpicker::{
+    scan_close, scan_down, scan_enter, scan_rescan, scan_up,
+};
 use crate::tui::srcdrill::{apply_src_field_edit, apply_src_list_edit, back_from_source, begin_src_edit, drill_into_source};
 use crate::tui::srcfields::src_fields;
 use crate::tui::srcpickers::list_toggle;
@@ -662,6 +665,22 @@ pub(crate) fn run_loop(
                         p.cursor += 1;
                     }
                 }
+                _ => {}
+            }
+            continue;
+        }
+
+        // P9: the day-scan picker swallows its own keys — ↑↓ move ·
+        // Enter loads · r rescans · Esc/q closes (house pattern: the
+        // overlay owns its key block). Sits above the browse/confirm
+        // layers: it only ever opens from the day-dir prompt.
+        if st.restore_scan.is_some() {
+            match ev.code {
+                KeyCode::Up => scan_up(&mut st),
+                KeyCode::Down => scan_down(&mut st),
+                KeyCode::Enter | KeyCode::Char('\r') | KeyCode::Char('\n') => scan_enter(&mut st),
+                KeyCode::Char('r') | KeyCode::Char('R') => scan_rescan(&mut st),
+                KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('Q') => scan_close(&mut st),
                 _ => {}
             }
             continue;

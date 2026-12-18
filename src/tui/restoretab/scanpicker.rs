@@ -1,0 +1,333 @@
+//! P9: the day-scan picker — when the day-dir prompt gets a path that is
+//! NOT a day dir itself, keel scans it for day dirs (`restore::scan`) and
+//! offers them here instead of dead-ending on the manifest error. The ISO
+//! front door: type the backup SSD's mount, pick a day from the results.
+//!
+//! House pattern: a centered, content-sized overlay that owns its key
+//! block (run.rs) — ↑↓ move · Enter loads · `r` rescans · Esc/q closes.
+//! Loading goes through the SAME path as the prompt (`restore_load_day`),
+//! so a picked day lands with the full selection state.
+
+use std::path::Path;
+
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Paragraph};
+use ratatui::Frame;
+
+use crate::restore::scan::{scan_backups, FoundDay};
+use crate::tui::state::State;
+
+use super::restore_load_day;
+
+/// The open day-scan picker: what was scanned, what was found (newest
+/// first — `scan_backups` sorts), and the cursor.
+#[derive(Debug, Clone)]
+pub(crate) struct RestoreScanPicker {
+    pub(crate) root: std::path::PathBuf,
+    pub(crate) days: Vec<FoundDay>,
+    pub(crate) sel: usize,
+}
+
+/// Scan `root` and open the picker — the day-dir prompt's Enter on a path
+/// that carries no `manifest.yaml` itself. Zero results (or a failed
+/// scan) keeps the prompt open with the reason in the message; results
+/// close the prompt and open the picker.
+pub(crate) fn scan_and_offer(st: &mut State, root: &Path) {
+    match scan_backups(root) {
+        Ok(days) if !days.is_empty() => {
+            let n = days.len();
+            st.restore_scan = Some(RestoreScanPicker {
+                root: root.to_path_buf(),
+                days,
+                sel: 0,
+            });
+            st.restore_prompt = None;
+            st.msg = format!("scan found {n} day dir(s) — Enter loads · r rescans · Esc cancels");
+        }
+        Ok(_) => {
+            st.msg = format!(
+                "no keel day dirs under {} — type a day dir (the folder with manifest.yaml), or a root that holds days",
+                root.display()
+            );
+        }
+        Err(e) => {
+            st.msg = format!("day scan failed: {e:#}");
+        }
+    }
+}
+
+/// ↑ on the open picker.
+pub(crate) fn scan_up(st: &mut State) {
+    if let Some(p) = st.restore_scan.as_mut() {
+        p.sel = p.sel.saturating_sub(1);
+    }
+}
+
+/// ↓ on the open picker (clamped to the last day).
+pub(crate) fn scan_down(st: &mut State) {
+    if let Some(p) = st.restore_scan.as_mut() {
+        if p.sel + 1 < p.days.len() {
+            p.sel += 1;
+        }
+    }
+}
+
+/// Enter on the open picker: load the selected day through the prompt's
+/// own path. Success closes the picker; a failure (damaged manifest on
+/// the picked day) keeps it open with the error in the message.
+pub(crate) fn scan_enter(st: &mut State) {
+    let Some(day_dir) = st
+        .restore_scan
+        .as_ref()
+        .and_then(|p| p.days.get(p.sel))
+        .map(|d| d.day_dir.clone())
+    else {
+        return;
+    };
+    let dir = day_dir.to_string_lossy().into_owned();
+    if restore_load_day(st, &dir) {
+        st.restore_scan = None;
+    }
+}
+
+/// `r` on the open picker: re-scan the root (the SSD may have gained a
+/// day since the prompt submit). The cursor clamps to the new result.
+pub(crate) fn scan_rescan(st: &mut State) {
+    let Some(root) = st.restore_scan.as_ref().map(|p| p.root.clone()) else {
+        return;
+    };
+    match scan_backups(&root) {
+        Ok(days) if days.is_empty() => {
+            st.restore_scan = None;
+            st.msg = format!("rescan: no keel day dirs under {} anymore", root.display());
+        }
+        Ok(days) => {
+            if let Some(p) = st.restore_scan.as_mut() {
+                p.days = days;
+                p.sel = p.sel.min(p.days.len() - 1);
+            }
+            st.msg = "rescanned — day list refreshed".into();
+        }
+        Err(e) => st.msg = format!("rescan failed: {e:#}"),
+    }
+}
+
+/// Esc/q on the open picker: close it (the prompt does NOT reopen — the
+/// loaded day, if any, stays; `d` reopens the prompt).
+pub(crate) fn scan_close(st: &mut State) {
+    st.restore_scan = None;
+    st.msg = "day scan closed — press d to search again".into();
+}
+
+// ---- rendering ---------------------------------------------------------------
+
+/// The open day-scan picker — centered, content-sized box (house pattern:
+/// NOT a full-area box; `Block::style` restyles cells, it does not erase
+/// what is underneath). Each day gets two lines: the metadata line and a
+/// dim full path (nothing gets cut off — Kyo, 2026-12-17). A list taller
+/// than the window scrolls around the cursor.
+pub(crate) fn render_scan_picker(f: &mut Frame, st: &State, area: ratatui::layout::Rect) {
+    let Some(p) = st.restore_scan.as_ref() else { return; };
+    let w = area.width.saturating_sub(4).clamp(60, 110);
+    let hint = "↑↓ move · Enter loads the day · r rescans · Esc/q closes";
+    let hint_l = crate::tui::render::hint_lines_white(hint, w);
+
+    let mut lines: Vec<Line> = Vec::new();
+    lines.push(Line::styled(
+        format!(" {} day dir(s) under {} ", p.days.len(), p.root.display()),
+        Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+    ));
+    let dim = Style::default().fg(Color::DarkGray);
+    let sel_style = Style::default().bg(Color::Blue).fg(Color::White);
+    for (i, d) in p.days.iter().enumerate() {
+        let sel = i == p.sel;
+        let mut base = if sel { sel_style } else { Style::default() };
+        let state = match d.complete {
+            Some(true) => "complete".to_string(),
+            Some(false) => "INCOMPLETE".to_string(),
+            None => "manifest unreadable".to_string(),
+        };
+        let sources = match d.source_count {
+            Some(n) => format!("{n} source(s)"),
+            None => "? sources".to_string(),
+        };
+        let meta = format!(
+            " {:>2}. {} · {} · {} · {}",
+            i + 1,
+            d.completed_utc.as_deref().unwrap_or("?"),
+            d.host.as_deref().unwrap_or("?"),
+            state,
+            sources
+        );
+        lines.push(Line::styled(meta, base));
+        base = if sel { sel_style } else { dim };
+        lines.push(Line::styled(format!("     {}", d.day_dir.display()), base));
+    }
+    lines.push(Line::from(Span::raw("")));
+    lines.extend(hint_l);
+
+    // Window around the cursor when the list is taller than the box.
+    let h = (lines.len() as u16).min(area.height.saturating_sub(2)).max(7);
+    let parea = ratatui::layout::Rect {
+        x: area.x + area.width.saturating_sub(w) / 2,
+        y: area.y + area.height.saturating_sub(h) / 2,
+        width: w,
+        height: h,
+    };
+    // +2 lines: border + title row. Scroll so the selected day stays
+    // visible (the selection sits at 2 + sel*2 within the content).
+    let content_h = h.saturating_sub(2) as usize;
+    let sel_line = 2 + p.sel.saturating_mul(2); // header line + blank + 2/day
+    let start = sel_line
+        .saturating_sub(content_h.saturating_sub(2))
+        .min(lines.len().saturating_sub(content_h));
+    let visible: Vec<Line> = lines
+        .iter()
+        .skip(start)
+        .take(content_h)
+        .cloned()
+        .collect();
+
+    f.render_widget(
+        Paragraph::new(visible).block(
+            Block::default()
+                .borders(ratatui::widgets::Borders::ALL)
+                .title(" day scan ")
+                .border_style(Style::default().fg(Color::Yellow)),
+        ).wrap(ratatui::widgets::Wrap { trim: false }),
+        parea,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture(tag: &str) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!("keel-scanpick-{}-{}", std::process::id(), tag));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    fn day(root: &Path, rel: &str, host: &str, completed: &str) -> std::path::PathBuf {
+        let d = root.join(rel);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(
+            d.join("manifest.yaml"),
+            format!(
+                "host: {host}\ncompleted_utc: {completed}\ncomplete: true\nentries:\n- name: root\n  source: /\n  category: os\n  kind: tree\n  methods: []\n"
+            ),
+        )
+        .unwrap();
+        d
+    }
+
+    #[test]
+    fn scan_and_offer_opens_the_picker() {
+        let root = fixture("open");
+        day(&root, "backups/2026-12-01/box", "box", "2026-12-01T10:00:00Z");
+        day(&root, "backups/2026-12-02/box", "box", "2026-12-02T10:00:00Z");
+        let mut st = State::new(None);
+        st.restore_prompt = Some(super::super::RestorePrompt {
+            title: "t".into(),
+            chars: vec![],
+            cursor: 0,
+            purpose: super::super::RestorePurpose::DayDir,
+        });
+        scan_and_offer(&mut st, &root);
+        let p = st.restore_scan.as_ref().expect("picker open");
+        assert_eq!(p.days.len(), 2);
+        assert_eq!(p.sel, 0);
+        assert!(st.restore_prompt.is_none(), "prompt closes when the picker opens");
+        assert!(st.msg.contains("2 day dir(s)"), "{}", st.msg);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn scan_and_offer_no_days_keeps_prompt_and_messages() {
+        let root = fixture("empty");
+        std::fs::create_dir_all(root.join("some/other/stuff")).unwrap();
+        let mut st = State::new(None);
+        st.restore_prompt = Some(super::super::RestorePrompt {
+            title: "t".into(),
+            chars: vec![],
+            cursor: 0,
+            purpose: super::super::RestorePurpose::DayDir,
+        });
+        scan_and_offer(&mut st, &root);
+        assert!(st.restore_scan.is_none());
+        assert!(st.restore_prompt.is_some(), "prompt stays open");
+        assert!(st.msg.contains("no keel day dirs"), "{}", st.msg);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn cursor_moves_clamp_and_enter_loads() {
+        let root = fixture("enter");
+        let older = day(&root, "backups/2026-12-01/box", "box", "2026-12-01T10:00:00Z");
+        day(&root, "backups/2026-12-02/box", "box", "2026-12-02T10:00:00Z");
+        let mut st = State::new(None);
+        scan_and_offer(&mut st, &root);
+        scan_down(&mut st);
+        assert_eq!(st.restore_scan.as_ref().unwrap().sel, 1);
+        scan_down(&mut st);
+        assert_eq!(st.restore_scan.as_ref().unwrap().sel, 1, "clamped at the end");
+        scan_up(&mut st);
+        scan_up(&mut st);
+        assert_eq!(st.restore_scan.as_ref().unwrap().sel, 0, "clamped at the start");
+        // Enter on the NEWEST (sel 0) loads that day and closes the picker.
+        scan_enter(&mut st);
+        assert!(st.restore_scan.is_none());
+        let rd = st.restore.as_ref().expect("day loaded");
+        assert_eq!(rd.day.day_dir, root.join("backups/2026-12-02/box"));
+        assert_eq!(rd.day.host, "box");
+        assert!(older.is_dir());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn enter_on_a_broken_day_keeps_the_picker_open() {
+        let root = fixture("broken");
+        let d = day(&root, "backups/2026-12-02/box", "box", "2026-12-02T10:00:00Z");
+        std::fs::write(d.join("manifest.yaml"), "host: [not yaml").unwrap();
+        let mut st = State::new(None);
+        scan_and_offer(&mut st, &root);
+        assert_eq!(st.restore_scan.as_ref().unwrap().days.len(), 1, "broken manifest still lists");
+        scan_enter(&mut st);
+        assert!(st.restore_scan.is_some(), "picker stays open on a failed load");
+        assert!(st.restore.is_none());
+        assert!(st.msg.contains("not a keel day dir") || st.msg.contains("parsing"), "{}", st.msg);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn rescan_refreshes_and_clamps() {
+        let root = fixture("rescan");
+        day(&root, "backups/2026-12-02/box", "box", "2026-12-02T10:00:00Z");
+        let mut st = State::new(None);
+        scan_and_offer(&mut st, &root);
+        scan_down(&mut st); // no-op (one day)
+        // a new day lands on the SSD
+        day(&root, "backups/2026-12-03/box", "box", "2026-12-03T10:00:00Z");
+        scan_rescan(&mut st);
+        let p = st.restore_scan.as_ref().unwrap();
+        assert_eq!(p.days.len(), 2);
+        assert_eq!(p.days[0].completed_utc.as_deref(), Some("2026-12-03T10:00:00Z"));
+        assert_eq!(p.sel, 0, "sel clamps into the new list");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn close_clears_the_picker() {
+        let root = fixture("close");
+        day(&root, "backups/2026-12-02/box", "box", "2026-12-02T10:00:00Z");
+        let mut st = State::new(None);
+        scan_and_offer(&mut st, &root);
+        scan_close(&mut st);
+        assert!(st.restore_scan.is_none());
+        assert!(st.msg.contains("press d"), "{}", st.msg);
+        std::fs::remove_dir_all(&root).ok();
+    }
+}

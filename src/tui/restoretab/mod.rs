@@ -24,6 +24,7 @@
 //! can open before any day exists. Tests: `tests.rs`.
 
 pub(crate) mod browse;
+pub(crate) mod scanpicker;
 
 use std::path::{Path, PathBuf};
 use anyhow::Context;
@@ -174,9 +175,9 @@ pub(crate) fn open_restore_day_prompt(st: &mut State) {
         .map(|rd| !rd.day.day_dir.as_os_str().is_empty())
         .unwrap_or(false)
     {
-        "restore — day dir (Enter loads, Esc keeps the current day)".to_string()
+        "restore — day dir or backup root (Enter loads / scans, Esc keeps)".to_string()
     } else {
-        "restore — day dir (the folder with manifest.yaml)".to_string()
+        "restore — day dir, or a backup root to scan for days".to_string()
     };
     let chars: Vec<char> = prefill.chars().collect();
     let cursor = chars.len();
@@ -184,19 +185,30 @@ pub(crate) fn open_restore_day_prompt(st: &mut State) {
     st.msg = "type the day dir and press Enter".into();
 }
 
-/// Load a day dir into the state (prompt submit). A bad path / unreadable
-/// manifest sets the message and KEEPS the prompt open — the buffer
-/// survives, no retyping; a previously loaded day stays untouched.
-pub(crate) fn restore_load_day(st: &mut State, dir: &str) {
+/// Load a day dir into the state (prompt submit). Returns whether a day
+/// loaded. A bad path / unreadable manifest sets the message and KEEPS the
+/// prompt open — the buffer survives, no retyping; a previously loaded day
+/// stays untouched.
+///
+/// P9: a path that is a directory but NOT a day dir (no `manifest.yaml`)
+/// is treated as a backup ROOT and scanned for day dirs — the scan picker
+/// opens with the results (the ISO front door: type the SSD's mount,
+/// pick a day). Zero results keep the prompt open with the reason.
+pub(crate) fn restore_load_day(st: &mut State, dir: &str) -> bool {
     let dir = expand_tilde(dir.trim());
     if dir.is_empty() {
         st.msg = "no day dir typed — the prompt stays open".into();
-        return;
+        return false;
     }
     let p = Path::new(&dir);
     if !p.is_dir() {
         st.msg = format!("not a directory: {dir}");
-        return;
+        return false;
+    }
+    if !p.join("manifest.yaml").is_file() {
+        // Not a day dir — scan it as a backup root (P9 day scan).
+        scanpicker::scan_and_offer(st, p);
+        return false;
     }
     match load_day(p) {
         Ok(day) => {
@@ -208,10 +220,12 @@ pub(crate) fn restore_load_day(st: &mut State, dir: &str) {
             st.msg = format!(
                 "day loaded: {n} source(s), {restorable} restorable — space include · m method · t target"
             );
+            true
         }
         Err(e) => {
-            // load_day's context chain names the missing manifest — keep it.
+            // load_day's context chain names the parse failure — keep it.
             st.msg = format!("{e:#}");
+            false
         }
     }
 }
@@ -246,7 +260,9 @@ pub(crate) fn restore_prompt_submit(st: &mut State) {
         return;
     };
     match purpose {
-        RestorePurpose::DayDir => restore_load_day(st, &input),
+        RestorePurpose::DayDir => {
+            restore_load_day(st, &input);
+        }
         RestorePurpose::Target(idx) => {
             let Some(rd) = st.restore.as_mut() else { return; };
             let trimmed = input.trim().to_string();
@@ -580,7 +596,7 @@ pub(crate) fn render_restore_prompt(f: &mut Frame, st: &State, area: ratatui::la
     // The hint wraps (Kyo 2026-12-17: nothing gets cut off) and the box
     // sizes itself to it.
     let hint = match p.purpose {
-        RestorePurpose::DayDir => "the folder holding manifest.yaml — ~ expands to $HOME",
+        RestorePurpose::DayDir => "a day dir (holds manifest.yaml) — or a backup root, which gets scanned for day dirs; ~ expands to $HOME",
         RestorePurpose::Target(_) => {
             "empty input resets to the captured path — ~ expands to $HOME"
         }
@@ -597,7 +613,7 @@ pub(crate) fn render_restore_prompt(f: &mut Frame, st: &State, area: ratatui::la
     };
 
     let verb = match p.purpose {
-        RestorePurpose::DayDir => "Enter loads the day · Esc keeps the current day",
+        RestorePurpose::DayDir => "Enter loads the day (or scans a root) · Esc keeps the current day",
         RestorePurpose::Target(_) => "Enter sets the override · empty resets · Esc keeps",
     };
     let mut lines: Vec<Line> = Vec::new();

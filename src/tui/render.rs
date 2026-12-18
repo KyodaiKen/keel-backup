@@ -104,6 +104,12 @@ pub(crate) fn render(f: &mut Frame, st: &mut State) {
         crate::tui::restoretab::render_restore_prompt(f, st, chunks[1]);
     }
 
+    // P9: the day-scan picker (backup-root scan results) — sits with the
+    // prompt layer; only one of the two is ever open.
+    if st.restore_scan.is_some() {
+        crate::tui::restoretab::scanpicker::render_scan_picker(f, st, chunks[1]);
+    }
+
     // P8 8e.2: the restore confirm overlay (what will run / what gets
     // skipped for lack of root / y·s·n keys) — on top of the prompt.
     if st.restore_confirm.is_some() {
