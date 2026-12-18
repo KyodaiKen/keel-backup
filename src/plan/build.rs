@@ -15,6 +15,25 @@ use super::types::{Method, MethodKind, Plan, PlanItem};
 /// Parse a source's `methods:` name list into method kinds.
 /// Valid names are the four packagers — every source kind (trees included)
 /// can use any of them: the capture runs once, each method packages it.
+/// Default methods for a tree source (no `methods:` in the profile).
+/// Kyo 2026-12-19: btrfs subvolumes default to **squashfs when the machine
+/// has mksquashfs installed** — the packagers honour cache excludes while
+/// btrfs-send silently ignores them (the P10b warning class). Fall back to
+/// btrfs-send when the binary is missing (the fresh-CachyOS case); a missing
+/// binary then fails the method at RUN time in isolation (push_bin_fail).
+/// Non-btrfs trees keep the whole-tree tar default.
+fn default_tree_methods(fs: &str, mksquashfs_on_path: bool) -> &'static [MethodKind] {
+    if fs == "btrfs" {
+        if mksquashfs_on_path {
+            &[MethodKind::Squashfs]
+        } else {
+            &[MethodKind::Btrfs]
+        }
+    } else {
+        &[MethodKind::Tar]
+    }
+}
+
 fn parse_methods(i: usize, methods: Option<&Vec<String>>, default: &[MethodKind]) -> Result<Vec<MethodKind>> {
     match methods {
         None => Ok(default.to_vec()),
@@ -246,13 +265,12 @@ pub fn build_plan(profile_path: &Path, profile: &Profile) -> Result<Plan> {
                 let fs = crate::detect::fs_type(path).unwrap_or_default();
 
                 // Resolve this source's methods: any subset of the four
-                // packagers. Defaults: subvolumes get the fast stream, other
-                // trees a whole-tree archive.
-                let kind_list = parse_methods(i, methods.as_ref(), if fs == "btrfs" {
-                    &[MethodKind::Btrfs]
-                } else {
-                    &[MethodKind::Tar]
-                })?;
+                // packagers. Defaults see `default_tree_methods`.
+                let kind_list = parse_methods(
+                    i,
+                    methods.as_ref(),
+                    default_tree_methods(&fs, which("mksquashfs").is_some()),
+                )?;
 
                 if kind_list.contains(&MethodKind::Plain) {
                     bail!(
@@ -546,6 +564,16 @@ mod tests {
         assert!(plan.skipped[0].methods.is_empty(), "skipped items carry no methods");
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Default-method selection (Kyo 2026-12-19 ②): btrfs → squashfs when
+    /// mksquashfs is installed, btrfs-send fallback otherwise; other fs → tar.
+    #[test]
+    fn default_tree_methods_kyo_decision() {
+        assert_eq!(default_tree_methods("btrfs", true), &[MethodKind::Squashfs]);
+        assert_eq!(default_tree_methods("btrfs", false), &[MethodKind::Btrfs]);
+        assert_eq!(default_tree_methods("ext4", true), &[MethodKind::Tar]);
+        assert_eq!(default_tree_methods("vfat", false), &[MethodKind::Tar]);
     }
 
     /// P10b: the three ignore-cases (btrfs / borg-only patterns / bare
