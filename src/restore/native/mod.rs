@@ -19,6 +19,7 @@ pub(crate) mod exec;
 pub(crate) mod provision;
 pub(crate) mod provision_boot;
 pub(crate) mod provision_content;
+pub(crate) mod provision_nvram;
 
 /// Engine preference for the default method pick: the generator's order
 /// (btrfs-send > squashfs > tar, see `gen::collect`) extended with borg

@@ -38,6 +38,7 @@ use std::process::Command;
 use anyhow::{bail, Context, Result};
 
 use super::provision;
+use super::provision_nvram;
 use super::{load_day, NativeDay};
 use crate::restore::model::{MManifest, MSource};
 use crate::restore::native::provision_content::{place_source, Placement};
@@ -316,6 +317,7 @@ pub(crate) fn run_finalize(day_dir: &Path, disk: &Path, yes: bool) -> Result<()>
         println!("  boot:  p{part} → <root>{path}");
     }
     println!("  then:  chroot — initramfs rebuild, boot config, SELinux relabel");
+    println!("  then:  EFI NVRAM replay (when the day carries one)");
     println!("===============================================================");
     if !yes {
         if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
@@ -493,13 +495,17 @@ pub(crate) fn run_finalize(day_dir: &Path, disk: &Path, yes: bool) -> Result<()>
         println!("  SELinux: /.autorelabel queued from OUTSIDE the chroot (provisioning failed)");
     }
 
+    // --- Stage (f): EFI NVRAM replay (best effort) -------------------------
+    // Runs on the LIVE firmware, not the chroot — after the disk work.
+    provision_nvram::run_nvram_replay(day_dir, disk, &spec, yes)?;
+
     println!();
     if chroot_ok {
         println!("post-provisioning complete — {disk:?} carries the restored system.");
     } else {
         println!("post-provisioning finished WITH WARNINGS — the chroot rebuild did NOT complete; the system may not boot until initramfs/boot config are fixed by hand.");
     }
-    println!("next bare-metal stages: (f) NVRAM replay, (g) TUI flow.");
+    println!("next bare-metal stage: (g) TUI flow.");
     Ok(())
 }
 
