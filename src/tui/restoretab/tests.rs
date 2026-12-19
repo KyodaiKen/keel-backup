@@ -88,7 +88,9 @@ const FILES: &[&str] = &[
 ];
 
 fn loaded(s: &mut State, day: &Path) {
-    restore_load_day(s, &day.to_string_lossy());
+    // Installed-env probe: the devenv container root is an OVERLAY, which
+    // the live detection classifies as live — tests must not inherit that.
+    restore_load_day_with_probe(s, &day.to_string_lossy(), || None);
 }
 
 /// Move the cursor down until it sits on source `idx`'s row.
@@ -299,7 +301,7 @@ fn non_day_dir_rejected() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let mut s = st();
-    restore_load_day(&mut s, &dir.to_string_lossy());
+    restore_load_day_with_probe(&mut s, &dir.to_string_lossy(), || None);
     assert!(s.restore.is_none(), "no day loaded on rejection");
     assert!(s.msg.contains("manifest.yaml"), "{}", s.msg);
     std::fs::remove_dir_all(&dir).ok();
@@ -604,4 +606,65 @@ entries:
     std::fs::remove_dir_all(&day).ok();
     std::fs::remove_dir_all(&ok_target).ok();
     std::fs::remove_dir_all(&repo).ok();
+}
+/// The live-env force (field report 2026-12-19: the E-toggle message said
+/// "FORCED" but nothing ever auto-forced). The force fires at day load
+/// when the env probe says live; E stays the override both ways.
+#[test]
+fn force_baremetal_live_and_overrides() {
+    let day = synth("forcetest", MANIFEST, FILES);
+
+    // Live env, fresh state → force APPLIES at day load.
+    let mut s = st();
+    s.restore_baremetal_disk = Some(PathBuf::from("/dev/sda"));
+    let reason = force_baremetal_if_live(&mut s, || Some("root fs is squashfs".into()));
+    assert_eq!(reason.as_deref(), Some("root fs is squashfs"));
+    assert!(s.restore_baremetal);
+    assert!(
+        s.restore_baremetal_disk.is_none(),
+        "force resets the picked disk (flow restarts at the picker)"
+    );
+
+    // Installed env → no force.
+    let mut s = st();
+    assert!(force_baremetal_if_live(&mut s, || None).is_none());
+    assert!(!s.restore_baremetal);
+
+    // Live env but bare-metal already ON (E pressed earlier) → force is a
+    // no-op and reports None (the day-loaded message keeps the normal
+    // wording instead of claiming a fresh force).
+    let mut s = st();
+    s.restore_baremetal = true;
+    assert!(force_baremetal_if_live(&mut s, || Some("root fs is overlay".into())).is_none());
+    assert!(s.restore_baremetal);
+    std::fs::remove_dir_all(&day).ok();
+}
+
+/// End-to-end through the day-load path: with a LIVE probe the loaded day
+/// starts in bare-metal mode and the message names the reason; with the
+/// installed-env probe nothing is forced (the public `restore_load_day`
+/// wires the real probe — this exercises the same inner fn the prompt,
+/// browse and scan-picker all funnel through).
+#[test]
+fn restore_load_day_live_probe_forces_and_installed_does_not() {
+    let day = synth("forcee2e", MANIFEST, FILES);
+
+    // Live probe → forced at load, reason in the message.
+    let mut s = st();
+    let ok = restore_load_day_with_probe(&mut s, &day.to_string_lossy(), || {
+        Some("root fs is squashfs".into())
+    });
+    assert!(ok);
+    assert!(s.restore_baremetal, "live env must force bare-metal at day load");
+    assert!(s.msg.contains("LIVE ENVIRONMENT"), "{}", s.msg);
+    assert!(s.msg.contains("root fs is squashfs"), "{}", s.msg);
+
+    // Installed probe → normal mode, normal message.
+    let mut s = st();
+    let ok = restore_load_day_with_probe(&mut s, &day.to_string_lossy(), || None);
+    assert!(ok);
+    assert!(!s.restore_baremetal);
+    assert!(s.msg.contains("day loaded"), "{}", s.msg);
+    assert!(!s.msg.contains("LIVE ENVIRONMENT"), "{}", s.msg);
+    std::fs::remove_dir_all(&day).ok();
 }

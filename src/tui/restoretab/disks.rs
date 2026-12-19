@@ -117,24 +117,43 @@ pub(crate) fn fetch_disks() -> anyhow::Result<Vec<DiskInfo>> {
 /// Filesystem types that mean "this TUI runs from a live/rescue medium" —
 /// in a live env bare-metal mode is FORCED (the running system's disks
 /// ARE the restore targets; a normal restore into the live root is
-/// meaningless).
+/// meaningless). erofs/cramfs: newer/older live-media roots — none of
+/// these ever appear as `/` on an installed system, so the list is safe.
 pub(crate) fn root_fstype_live(fstype: &str) -> bool {
-    matches!(fstype, "squashfs" | "iso9660" | "overlay")
+    matches!(fstype, "squashfs" | "iso9660" | "overlay" | "erofs" | "cramfs")
 }
 
-/// Live-env check via `/proc/self/mounts` (the `/` row's fstype).
-/// Unreadable → false (assume installed; the toggle stays a choice).
-pub(crate) fn live_env() -> bool {
-    let Ok(mounts) = std::fs::read_to_string("/proc/self/mounts") else {
-        return false;
-    };
+/// Pure: parse /proc/self/mounts text → the live reason from the `/` row
+/// ("root fs is overlay" …). None = the root row is missing or not live.
+pub(crate) fn live_reason_from_mounts(mounts: &str) -> Option<String> {
     for line in mounts.lines() {
         let f: Vec<&str> = line.split_whitespace().collect();
-        if f.len() >= 3 && f[1] == "/" {
-            return root_fstype_live(f[2]);
+        if f.len() >= 3 && f[1] == "/" && root_fstype_live(f[2]) {
+            return Some(format!("root fs is {}", f[2]));
         }
     }
-    false
+    None
+}
+
+/// Why this environment is live (None = installed). Fallback after the
+/// fstype check: distro live-media markers for roots the fstype can't
+/// classify (field report 2026-12-19: a live env slipped through) —
+/// /run/archiso (archiso/CachyOS) and /run/initramfs/live (dracut-family
+/// Fedora live) exist only inside a live session, never on installed
+/// systems.
+pub(crate) fn live_env_reason() -> Option<String> {
+    if let Ok(mounts) = std::fs::read_to_string("/proc/self/mounts") {
+        if let Some(r) = live_reason_from_mounts(&mounts) {
+            return Some(r);
+        }
+    }
+    if std::path::Path::new("/run/archiso").exists() {
+        return Some("/run/archiso marker".into());
+    }
+    if std::path::Path::new("/run/initramfs/live").exists() {
+        return Some("/run/initramfs/live marker".into());
+    }
+    None
 }
 
 // ---- the disk picker ---------------------------------------------------------
@@ -366,9 +385,26 @@ mod tests {
         assert!(root_fstype_live("squashfs"));
         assert!(root_fstype_live("iso9660"));
         assert!(root_fstype_live("overlay"));
+        assert!(root_fstype_live("erofs"), "newer live media use erofs roots");
+        assert!(root_fstype_live("cramfs"));
         assert!(!root_fstype_live("ext4"));
         assert!(!root_fstype_live("btrfs"));
         assert!(!root_fstype_live("xfs"));
+    }
+
+    #[test]
+    fn live_reason_from_mounts_parses_root_row() {
+        // Fedora live: overlay root
+        let m = "overlay / overlay rw,relatime,lowerdir=/x 0 0\nsysfs /sys sysfs rw 0 0\n";
+        assert_eq!(live_reason_from_mounts(m).as_deref(), Some("root fs is overlay"));
+        // archiso-style: iso9660 root
+        let m2 = "/dev/loop0 / iso9660 ro 0 0\n";
+        assert_eq!(live_reason_from_mounts(m2).as_deref(), Some("root fs is iso9660"));
+        // installed: btrfs root → None (the markers are the caller's fallback)
+        let m3 = "/dev/nvme0n1p2 / btrfs rw,relatime 0 0\n";
+        assert_eq!(live_reason_from_mounts(m3), None);
+        // no `/` row at all → None
+        assert_eq!(live_reason_from_mounts("tmpfs /tmp tmpfs rw 0 0\n"), None);
     }
 
     #[test]

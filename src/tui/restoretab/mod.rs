@@ -201,6 +201,19 @@ pub(crate) fn open_restore_day_prompt(st: &mut State) {
 /// opens with the results (the ISO front door: type the SSD's mount,
 /// pick a day). Zero results keep the prompt open with the reason.
 pub(crate) fn restore_load_day(st: &mut State, dir: &str) -> bool {
+    restore_load_day_with_probe(st, dir, &disks::live_env_reason)
+}
+
+/// Inner day load with an INJECTED live-env probe (production passes the
+/// real `disks::live_env_reason`; tests pass an installed-env probe —
+/// the devenv container root is an overlay, which the live detection
+/// classifies as live and would otherwise force bare-metal on every test
+/// day load).
+fn restore_load_day_with_probe(
+    st: &mut State,
+    dir: &str,
+    live_probe: impl Fn() -> Option<String>,
+) -> bool {
     let dir = expand_tilde(dir.trim());
     if dir.is_empty() {
         st.msg = "no day dir typed — the prompt stays open".into();
@@ -223,9 +236,24 @@ pub(crate) fn restore_load_day(st: &mut State, dir: &str) -> bool {
             st.last_restore_day = Some(p.to_path_buf());
             st.restore = Some(RestoreDay::new(day));
             st.restore_prompt = None;
-            st.msg = format!(
-                "day loaded: {n} source(s), {restorable} restorable — space include · m method · t target"
-            );
+            // Live env → bare-metal is FORCED at day load (the running
+            // system's disks ARE the targets; a normal restore into the
+            // live root is meaningless). E remains the override both ways —
+            // the reason string is shown so field reports stay diagnosable.
+            let reason = force_baremetal_if_live(st, live_probe);
+            st.msg = if let Some(reason) = reason {
+                format!(
+                    "day loaded: {n} source(s), {restorable} restorable — LIVE ENVIRONMENT ({reason}) → bare-metal mode FORCED; press Enter to pick the target disk · E = normal mode (bars need normal mode)"
+                )
+            } else if let Some(_r) = reason.as_ref() {
+                format!(
+                    "day loaded: {n} source(s), {restorable} restorable — live environment ({_r}) but bare-metal mode already OFF (E override) — space include · m method · t target"
+                )
+            } else {
+                format!(
+                    "day loaded: {n} source(s), {restorable} restorable — space include · m method · t target"
+                )
+            };
             true
         }
         Err(e) => {
@@ -303,13 +331,35 @@ pub(crate) fn restore_prompt_submit(st: &mut State) {
     }
 }
 
+/// Force bare-metal mode ON when the environment is live/rescue
+/// (`probe` = live_env_reason: root fs squashfs/iso9660/overlay/erofs/
+/// cramfs, or a live-media marker like /run/archiso). Returns the reason
+/// when the force APPLIED (None = not live, or already on — e.g. E was
+/// pressed earlier; the caller shows it in the day-loaded message).
+/// The picked disk is reset so the flow restarts at the picker. The E
+/// toggle stays the override both ways (live env → normal mode for the
+/// hermetic test walks; installed env → bare-metal opt-in).
+fn force_baremetal_if_live(
+    st: &mut State,
+    probe: impl Fn() -> Option<String>,
+) -> Option<String> {
+    let reason = probe()?;
+    if st.restore_baremetal {
+        return None;
+    }
+    st.restore_baremetal = true;
+    st.restore_baremetal_disk = None;
+    Some(reason)
+}
+
 /// `E`: toggle bare-metal mode (stage g). Bare-metal restores a WHOLE
 /// disk — provision (GPT + filesystems + subvols) → content → boot —
 /// via `keel restore --native --baremetal <DISK>`. In a live/rescue
-/// environment (root fs squashfs/iso9660/overlay) the mode is FORCED on:
-/// the running system's disks ARE the targets and a normal restore into
-/// the live root is meaningless. Toggling clears the picked disk (the
-/// flow restarts at the picker).
+/// environment the mode was already FORCED at day load (see
+/// [`force_baremetal_if_live`]); this toggle remains the override both
+/// ways (live → E turns it OFF for hermetic/CLI-style walks; installed →
+/// E opts in). Toggling clears the picked disk (the flow restarts at the
+/// picker).
 pub(crate) fn restore_toggle_baremetal(st: &mut State) {
     if st.restore_running {
         st.msg = "restore already running — Ctrl+C (or q) twice to interrupt".into();
@@ -323,9 +373,10 @@ pub(crate) fn restore_toggle_baremetal(st: &mut State) {
     }
     st.restore_baremetal = true;
     st.restore_baremetal_disk = None;
-    if disks::live_env() {
-        st.msg =
-            "live environment detected (root fs is squashfs/iso9660/overlay) — bare-metal mode FORCED: press Enter to pick the target disk".into();
+    if let Some(reason) = disks::live_env_reason() {
+        st.msg = format!(
+            "bare-metal mode ON — live environment ({reason}); press Enter to pick the target disk"
+        );
     } else {
         st.msg = "bare-metal mode ON — press Enter to pick the target disk (it will be WIPED)".into();
     }
