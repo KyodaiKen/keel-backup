@@ -27,6 +27,12 @@ pub(crate) struct RestoreArgs<'a> {
     /// Stage (e): post-provisioning — mount the restored root + boot/ESP,
     /// chroot-rebuild initramfs/boot config, queue the SELinux relabel.
     pub(crate) finalize: Option<&'a std::path::Path>,
+    /// Stage (g): the WHOLE bare-metal pipeline in one invocation —
+    /// provision (a–c) → content (d) → finalize (e+f) at <DISK>, with the
+    /// --selection checkboxes applied to the content stage. This is the
+    /// TUI/ISO front-door command; the three step flags stay for manual
+    /// step-by-step work.
+    pub(crate) baremetal: Option<&'a std::path::Path>,
     pub(crate) yes: bool,
 }
 
@@ -75,6 +81,7 @@ pub(crate) fn cmd_restore(a: &RestoreArgs) -> Result<()> {
             ("--disk", a.disk.is_some()),
             ("--content", a.content.is_some()),
             ("--finalize", a.finalize.is_some()),
+            ("--baremetal", a.baremetal.is_some()),
             ("--yes", a.yes),
         ] {
             if given {
@@ -93,11 +100,25 @@ pub(crate) fn cmd_restore(a: &RestoreArgs) -> Result<()> {
         ("--disk", a.disk.is_some()),
         ("--content", a.content.is_some()),
         ("--finalize", a.finalize.is_some()),
+        ("--baremetal", a.baremetal.is_some()),
         ("--yes", a.yes),
     ] {
         if given && !a.native {
             bail!("{flag} needs --native (script mode just writes RESTORE.sh)");
         }
+    }
+    // --baremetal is the whole-pipeline mode: the step flags and the
+    // content-mode narrowing flags are its parts/alternatives — never
+    // combined (--selection IS allowed: the TUI's checkbox handoff).
+    if a.baremetal.is_some()
+        && (a.disk.is_some()
+            || a.content.is_some()
+            || a.finalize.is_some()
+            || a.target_dir.is_some()
+            || a.source.is_some()
+            || a.method.is_some())
+    {
+        bail!("--baremetal runs the whole pipeline (provision → content → finalize) — it cannot be combined with --disk/--content/--finalize/--target-dir/--source/--method (--selection is fine)");
     }
     // --disk = bare-metal provisioning mode (stages a+b+c): it recreates
     // the layout and stops — content re-targeting is --content (stage d),
@@ -107,9 +128,10 @@ pub(crate) fn cmd_restore(a: &RestoreArgs) -> Result<()> {
     {
         bail!("--disk (provisioning mode) recreates the layout only — run `--native --content <disk>` afterwards for the content (stage d)");
     }
-    // The bare-metal flow runs in order — --disk (a–c), then --content
-    // (d), then --finalize (e) — never together (the confirm prompts
-    // differ and each step assumes the previous one landed).
+    // The step flags run in order — --disk (a–c), then --content (d),
+    // then --finalize (e) — never together (the confirm prompts differ
+    // and each step assumes the previous one landed). --baremetal IS the
+    // combination, run internally in that order.
     if a.disk.is_some() && a.content.is_some() {
         bail!("--disk and --content are separate steps — run --disk first, then --content <disk>");
     }
@@ -210,6 +232,110 @@ fn load_profile_secrets(profile_ref: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+/// Pure: the TUI's checkbox handoff must match the day ON DISK — every
+/// selected name exists, and every selected method is RESTORABLE on that
+/// source (ok + payload present). Called BEFORE the wipe in the
+/// --baremetal pipeline: a stale selection fails fast instead of
+/// destroying a disk and then erroring (the one-shot selection file is
+/// only deleted AFTER a successful parse — a validation failure here
+/// happens before any destructive step, so nothing is touched).
+pub(crate) fn validate_selection(day: &restore::native::NativeDay, sel: &[restore::native::dryrun::SelectedSource]) -> Result<()> {
+    for s in sel {
+        let src = day
+            .sources
+            .iter()
+            .find(|x| x.name == s.name)
+            .with_context(|| {
+                let names: Vec<&str> = day.sources.iter().map(|x| x.name.as_str()).collect();
+                format!("selection names source '{}' — this day has: {}", s.name, names.join(", "))
+            })?;
+        let options: Vec<&str> = src.methods.iter().map(|m| m.engine.as_str()).collect();
+        let m = src
+            .methods
+            .iter()
+            .find(|m| m.engine == s.method)
+            .with_context(|| {
+                format!("source '{}' has no method '{}' (options: {})", s.name, s.method, options.join(", "))
+            })?;
+        if !m.restorable() {
+            bail!(
+                "source '{}' method '{}' is not restorable ({} — failed at backup time or payload pruned)",
+                s.name, s.method, m.error.as_deref().unwrap_or("payload missing")
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Stage (g): provision (a–c) → content (d) → finalize (e+f) in ONE
+/// invocation — the TUI's bare-metal flow and the ISO front door. One
+/// confirm covers the whole pipeline (`--yes` skips — the TUI confirmed
+/// already); each step's own confirm is bypassed with `yes: true`.
+///
+/// Order matters and is locked: the wipe/layout MUST land before the
+/// content, and the content before the chroot. A failure stops the
+/// pipeline at the failing step (Q③ unmounts everything on any exit);
+/// the remaining steps are the user's call to re-run (each step is
+/// re-runnable).
+fn cmd_restore_baremetal(day: &std::path::Path, disk: &std::path::Path, a: &RestoreArgs) -> Result<()> {
+    let nd = restore::native::load_day(day)?;
+    let _spec = restore::native::provision::load(day)?.context(
+        "this day carries no gpt capture — cannot bare-metal restore (re-run the backup with a gpt source)",
+    )?;
+    // Selection: the one-shot JSON handoff (same read-then-delete shape
+    // as the content path). Validated BEFORE the wipe — a stale
+    // selection must never destroy a disk.
+    let selection = match a.selection {
+        Some(p) => {
+            let raw = std::fs::read_to_string(p)
+                .with_context(|| format!("reading --selection {}", p.display()))?;
+            let sf: restore::native::dryrun::SelectionFile = serde_json::from_str(&raw)
+                .with_context(|| format!("parsing --selection {}", p.display()))?;
+            let _ = std::fs::remove_file(p);
+            Some(sf.sources)
+        }
+        None => None,
+    };
+    if let Some(sel) = &selection {
+        validate_selection(&nd, sel)?;
+    }
+
+    // One confirm for the whole pipeline (interactive only; --yes and
+    // piped invocations follow their established shapes).
+    if !a.yes {
+        if !std::io::stdin().is_terminal() {
+            bail!("--baremetal needs a terminal to confirm — re-interactive, or pass --yes");
+        }
+        println!();
+        println!("===============================================================");
+        println!("  BARE-METAL RESTORE — provision → content → finalize");
+        println!("  day:  {} — host {}", day.display(), nd.host);
+        println!("  disk: {disk:?} — ALL DATA ON IT WILL BE ERASED");
+        match &selection {
+            Some(sel) => {
+                println!("  restore: {} selected source(s)", sel.len());
+                for s in sel {
+                    println!("           - {} [{}]", s.name, s.method);
+                }
+            }
+            None => println!("  restore: ALL sources that place on this disk"),
+        }
+        println!("===============================================================");
+        print!("Erase {disk:?} and restore? [y/N] ");
+        std::io::stdout().flush().ok();
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line)?;
+        if !matches!(line.trim(), "y" | "Y" | "yes") {
+            bail!("confirmation not given — nothing was touched");
+        }
+    }
+
+    restore::native::provision::run_provision(day, disk, true)?;
+    restore::native::provision_content::run_content(day, disk, true, selection)?;
+    restore::native::provision_boot::run_finalize(day, disk, true)?;
+    Ok(())
+}
+
 /// Native restore (P8): load the day, render the per-source plan, then
 /// execute it. `--yes` runs straight away; interactively the same
 /// `Proceed? [y/N]` confirm `keel run` uses gates the run; piped/CI
@@ -232,6 +358,13 @@ fn cmd_restore_native(a: &RestoreArgs) -> Result<()> {
         Some(d) => resolve_day_dir(d)?,
         None => resolve_day_dir(&std::env::current_dir().context("no --day given and no cwd")?)?,
     };
+    // Stage (g): the WHOLE bare-metal pipeline in one invocation — the
+    // TUI/ISO front door. Provision (a–c) → content (d) → finalize (e+f).
+    // The selection is validated against the day BEFORE anything
+    // destructive runs.
+    if let Some(disk) = a.baremetal {
+        return cmd_restore_baremetal(&day, disk, a);
+    }
     // Bare-metal provisioning mode (stages a+b+c, Kyo's locked design
     // 2026-12-18): --disk wipes the target, recreates the captured GPT
     // layout + filesystems + btrfs subvolume layout, then stops. Content
@@ -246,7 +379,7 @@ fn cmd_restore_native(a: &RestoreArgs) -> Result<()> {
     // partitions of the provisioned disk and run the engine pipeline into
     // them (btrfs-send placeholders cleared, default subvol re-pointed).
     if let Some(disk) = a.content {
-        return restore::native::provision_content::run_content(&day, disk, a.yes);
+        return restore::native::provision_content::run_content(&day, disk, a.yes, None);
     }
     // Bare-metal post-provisioning (stage e): mount the restored root +
     // boot/ESP partitions, chroot-rebuild initramfs/boot config, queue the
@@ -301,5 +434,87 @@ fn cmd_restore_native(a: &RestoreArgs) -> Result<()> {
         prepared.run()
     } else {
         restore::native::exec::execute(&d, &opts)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::restore::native::{NativeMethod, NativeSource};
+    use crate::restore::native::dryrun::SelectedSource;
+
+    fn nsrc(name: &str, engines: &[(&str, bool, bool)]) -> NativeSource {
+        NativeSource {
+            name: name.into(),
+            captured: "/x".into(),
+            category: "os".into(),
+            kind: "tree".into(),
+            subvol: None,
+            methods: engines
+                .iter()
+                .map(|(e, ok, present)| NativeMethod {
+                    engine: (*e).into(),
+                    ok: *ok,
+                    payload: None,
+                    payload_present: *present,
+                    repo: None,
+                    archive: None,
+                    snapshot: None,
+                    error: if *ok { None } else { Some("failed at backup time".into()) },
+                    raw_bytes: None,
+                })
+                .collect(),
+            bare_metal: false,
+            esp: false,
+        }
+    }
+
+    fn day(sources: Vec<NativeSource>) -> restore::native::NativeDay {
+        restore::native::NativeDay {
+            day_dir: std::path::PathBuf::from("/day"),
+            host: "testbox".into(),
+            completed_utc: "2026-12-19T00:00:00Z".into(),
+            complete: true,
+            sources,
+        }
+    }
+
+    fn sel(name: &str, method: &str) -> SelectedSource {
+        SelectedSource { name: name.into(), method: method.into(), target: None }
+    }
+
+    #[test]
+    fn validate_selection_accepts_restorable_picks() {
+        let d = day(vec![
+            nsrc("rootfs", &[("btrfs-send", true, true), ("tar", true, true)]),
+            nsrc("home", &[("squashfs", true, true)]),
+        ]);
+        let sel = vec![sel("rootfs", "tar"), sel("home", "squashfs")];
+        assert!(validate_selection(&d, &sel).is_ok());
+    }
+
+    #[test]
+    fn validate_selection_rejects_unknown_name() {
+        let d = day(vec![nsrc("rootfs", &[("tar", true, true)])]);
+        let e = validate_selection(&d, &[sel("nosuch", "tar")]).unwrap_err();
+        assert!(format!("{e:#}").contains("nosuch"), "{e:#}");
+    }
+
+    #[test]
+    fn validate_selection_rejects_unknown_method() {
+        let d = day(vec![nsrc("rootfs", &[("tar", true, true)])]);
+        let e = validate_selection(&d, &[sel("rootfs", "borg")]).unwrap_err();
+        let t = format!("{e:#}");
+        assert!(t.contains("borg") && t.contains("tar"), "{t}");
+    }
+
+    #[test]
+    fn validate_selection_rejects_unrestorable_method() {
+        let d = day(vec![nsrc("rootfs", &[("tar", true, false)])]); // payload pruned
+        let e = validate_selection(&d, &[sel("rootfs", "tar")]).unwrap_err();
+        assert!(format!("{e:#}").contains("not restorable"), "{e:#}");
+        let d2 = day(vec![nsrc("rootfs", &[("borg", false, false)])]); // failed capture
+        let e2 = validate_selection(&d2, &[sel("rootfs", "borg")]).unwrap_err();
+        assert!(format!("{e2:#}").contains("not restorable"), "{e2:#}");
     }
 }

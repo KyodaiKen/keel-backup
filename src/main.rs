@@ -157,6 +157,12 @@ enum Cmd {
         /// queue the SELinux relabel. Run AFTER --content.
         #[arg(long, value_name = "DISK")]
         finalize: Option<std::path::PathBuf>,
+        /// Native: the WHOLE bare-metal pipeline at <DISK> — provision
+        /// (stages a–c) → content (d) → finalize (e+f), in one invocation.
+        /// The TUI/ISO front-door command; --selection applies the
+        /// per-source checkboxes to the content stage.
+        #[arg(long, value_name = "DISK")]
+        baremetal: Option<std::path::PathBuf>,
         /// Native: skip the confirmation prompt and execute immediately
         #[arg(short = 'y', long)]
         yes: bool,
@@ -173,7 +179,7 @@ fn main() -> Result<()> {
         Some(Cmd::Run { dry_run, yes, json_events }) => {
             cmd_run(cli.profile.as_deref(), dry_run, yes, json_events)
         }
-        Some(Cmd::Restore { scan, day, out, emit_script, native, target_dir, source, method, selection, disk, content, finalize, yes }) => {
+        Some(Cmd::Restore { scan, day, out, emit_script, native, target_dir, source, method, selection, disk, content, finalize, baremetal, yes }) => {
             restore::cli::cmd_restore(&restore::cli::RestoreArgs {
                 profile: cli.profile.as_deref(),
                 scan: scan.as_deref(),
@@ -188,6 +194,7 @@ fn main() -> Result<()> {
                 disk: disk.as_deref(),
                 content: content.as_deref(),
                 finalize: finalize.as_deref(),
+                baremetal: baremetal.as_deref(),
                 yes,
             })
         }

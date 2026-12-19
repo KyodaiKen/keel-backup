@@ -338,12 +338,25 @@ fn redefault_root_subvol(top: &Path, root_sv: &str) {
 /// root source's partition + subvol name, then re-point. No-op for every
 /// other shape (tar/squashfs root restores need no default-subvol move —
 /// the top already IS the default).
-fn redefault_after(day: &NativeDay, part_of: &BTreeMap<String, u32>, mounts: &BTreeMap<u32, PathBuf>) {
+fn redefault_after(
+    day: &NativeDay,
+    part_of: &BTreeMap<String, u32>,
+    mounts: &BTreeMap<u32, PathBuf>,
+    selection: Option<&[super::dryrun::SelectedSource]>,
+) {
     // Root source: captured `/` (the only path whose trimmed form is
     // empty — comparing against "/" after trimming never matches).
     let Some(root) = day.sources.iter().find(|s| s.captured.trim_end_matches('/').is_empty()) else {
         return;
     };
+    // Stage g: a selection without the root means nothing was received
+    // into `@` — re-pointing is impossible AND the "not found" WARN
+    // below would be a false alarm. Skip silently.
+    if let Some(sel) = selection {
+        if !sel.iter().any(|s| s.name == root.name) {
+            return;
+        }
+    }
     let Some(m) = root.preferred_method() else { return };
     if m.engine != "btrfs-send" {
         return;
@@ -359,7 +372,19 @@ fn redefault_after(day: &NativeDay, part_of: &BTreeMap<String, u32>, mounts: &BT
 /// subvolume layout (idempotent), mounts every captured partition, clears
 /// the btrfs-send placeholders, and runs the engine pipeline with every
 /// target re-pointed at the fresh mounts.
-pub(crate) fn run_content(day_dir: &Path, disk: &Path, yes: bool) -> Result<()> {
+///
+/// `selection` (stage g, the TUI's checkbox handoff): when given, ONLY
+/// these sources run (name-filtered + method-overridden by the executor's
+/// selection machinery); `None` restores everything that places. The
+/// targets are ALWAYS the re-pointed mount paths — a selection entry's
+/// `target` would name a LIVE-system path, so bare-metal callers send
+/// `target: None` (the TUI does).
+pub(crate) fn run_content(
+    day_dir: &Path,
+    disk: &Path,
+    yes: bool,
+    selection: Option<Vec<super::dryrun::SelectedSource>>,
+) -> Result<()> {
     if !crate::mounts::is_root() {
         bail!("content re-targeting needs root — re-run with sudo");
     }
@@ -473,15 +498,19 @@ pub(crate) fn run_content(day_dir: &Path, disk: &Path, yes: bool) -> Result<()> 
         delete_placeholder_subvol(&top.join(sv), sv)?;
     }
 
-    // The engine pipeline on the re-pointed day.
+    // The engine pipeline on the re-pointed day. The selection (stage g)
+    // name-filters + method-overrides INSIDE prepare/build_steps — the
+    // retargeted day stays complete.
     let retargeted = retarget_day(&day, &part_of, &mounts)?;
-    let opts = super::dryrun::NativeOpts { target_dir: None, source: None, method: None, selection: None };
+    let opts = super::dryrun::NativeOpts { target_dir: None, source: None, method: None, selection };
     let prepared = super::exec::prepare(&retargeted, &opts)?;
     prepared.announce();
     prepared.run()?;
 
-    // Default-subvol fixup (btrfs-send root restores only).
-    redefault_after(&day, &part_of, &mounts);
+    // Default-subvol fixup (btrfs-send root restores only) — skipped
+    // silently when the selection left the root out (the received `@`
+    // would not exist; the WARN below is for a REAL receive failure).
+    redefault_after(&day, &part_of, &mounts, opts.selection.as_deref());
 
     println!();
     println!(
