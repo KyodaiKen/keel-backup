@@ -20,8 +20,9 @@ use crate::tui::plantab::{plan_down, plan_toggle, plan_up};
 use crate::tui::render::render;
 use crate::tui::restoretab::{
     open_restore_day_prompt, restore_begin_confirm, restore_begin_target_edit, restore_confirm_key,
-    restore_cycle_method, restore_down, restore_prompt_submit, restore_reload_day, restore_spawn_inputs,
-    restore_toggle, restore_toggle_baremetal, restore_up, write_selection_file, ConfirmKeyResult,
+    restore_cycle_method, restore_down, restore_prompt_submit, restore_reload_day,
+    restore_spawn_inputs, restore_toggle, restore_toggle_baremetal, restore_up,
+    write_selection_file, ConfirmKeyResult,
 };
 use crate::tui::restoretab::browse::{
     browse_back, browse_down, browse_enter, browse_refresh, browse_up, restore_begin_browse,
@@ -31,7 +32,7 @@ use crate::tui::restoretab::disks::{
     disk_close, disk_down, disk_enter, disk_up, open_disk_picker,
 };
 use crate::tui::restoretab::scanpicker::{
-    scan_close, scan_down, scan_enter, scan_rescan, scan_up,
+    restore_find_backups, scan_close, scan_down, scan_enter, scan_rescan, scan_up,
 };
 use crate::tui::srcdrill::{apply_src_field_edit, apply_src_list_edit, back_from_source, begin_src_edit, drill_into_source};
 use crate::tui::srcfields::src_fields;
@@ -72,10 +73,22 @@ pub fn run_app(profile_ref: Option<String>) -> Result<()> {
         let _ = term.show_cursor();
         execute!(term.backend_mut(), LeaveAlternateScreen)?;
         disable_raw_mode()?;
-        let action = result?;
+        let action = match result {
+            Ok(a) => a,
+            Err(e) => {
+                // Q③: the TUI's normal-exit teardown for the e1 discovery
+                // auto-mounts (held guards). Signal/SIGKILL leaks fall to
+                // the next restore run's startup sweep.
+                crate::restore::discover::teardown_held();
+                return Err(e);
+            }
+        };
 
         match action {
-            LoopAction::Quit => return Ok(()),
+            LoopAction::Quit => {
+                crate::restore::discover::teardown_held();
+                return Ok(());
+            }
             LoopAction::Elevate => {
                 // #11: the terminal is free — `sudo -v` gets a clean password
                 // prompt (no raw mode, no alt screen). On success, re-enter
@@ -819,6 +832,14 @@ pub(crate) fn run_loop(
                 // E is the mode key (forced on in a live env).
                 KeyCode::Char('E') => {
                     restore_toggle_baremetal(&mut st);
+                    true
+                }
+                // e1 (Kyo, 2026-12-19): FIND the backup roots — mounted
+                // probe + root-only auto-mount of unmounted backup-device
+                // partitions — then the day-scan picker with every day
+                // found. No path knowledge required (the ISO front door).
+                KeyCode::Char('f') | KeyCode::Char('F') => {
+                    restore_find_backups(&mut st);
                     true
                 }
                 // Some terminals/SSH stacks report Enter as CR/LF — accept all.

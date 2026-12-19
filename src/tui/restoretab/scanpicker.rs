@@ -22,10 +22,14 @@ use crate::tui::state::State;
 use super::restore_load_day;
 
 /// The open day-scan picker: what was scanned, what was found (newest
-/// first — `scan_backups` sorts), and the cursor.
+/// first — `scan_backups` sorts), and the cursor. `roots` carries every
+/// scanned backup root (a single root for the prompt path, ALL discovered
+/// roots for the `f`-key discovery — e1); `from_discover` makes `r`
+/// re-run the FULL discovery (including the auto-mount phase).
 #[derive(Debug, Clone)]
 pub(crate) struct RestoreScanPicker {
-    pub(crate) root: std::path::PathBuf,
+    pub(crate) roots: Vec<std::path::PathBuf>,
+    pub(crate) from_discover: bool,
     pub(crate) days: Vec<FoundDay>,
     pub(crate) sel: usize,
 }
@@ -39,7 +43,8 @@ pub(crate) fn scan_and_offer(st: &mut State, root: &Path) {
         Ok(days) if !days.is_empty() => {
             let n = days.len();
             st.restore_scan = Some(RestoreScanPicker {
-                root: root.to_path_buf(),
+                roots: vec![root.to_path_buf()],
+                from_discover: false,
                 days,
                 sel: 0,
             });
@@ -92,26 +97,101 @@ pub(crate) fn scan_enter(st: &mut State) {
     }
 }
 
-/// `r` on the open picker: re-scan the root (the SSD may have gained a
-/// day since the prompt submit). The cursor clamps to the new result.
+/// `r` on the open picker: re-scan (the SSD may have gained a day since
+/// the scan). A discovery picker re-runs the FULL discovery (mounted
+/// probe + auto-mount phase — fresh guards are held for the session);
+/// a single-root picker re-scans that root. The cursor clamps to the new
+/// result.
 pub(crate) fn scan_rescan(st: &mut State) {
-    let Some(root) = st.restore_scan.as_ref().map(|p| p.root.clone()) else {
-        return;
-    };
-    match scan_backups(&root) {
-        Ok(days) if days.is_empty() => {
-            st.restore_scan = None;
-            st.msg = format!("rescan: no keel day dirs under {} anymore", root.display());
+    let Some(p) = st.restore_scan.as_ref() else { return };
+    if p.from_discover {
+        match crate::restore::discover::discover() {
+            Ok((roots, guards, _notes)) => {
+                crate::restore::discover::hold_guards(guards);
+                offer_days(st, roots);
+            }
+            Err(e) => st.msg = format!("rescan failed: {e:#}"),
         }
-        Ok(days) => {
-            if let Some(p) = st.restore_scan.as_mut() {
+        return;
+    }
+    let roots = p.roots.clone();
+    let mut days: Vec<FoundDay> = Vec::new();
+    let mut failed: Option<anyhow::Error> = None;
+    for root in &roots {
+        match scan_backups(root) {
+            Ok(mut d) => days.append(&mut d),
+            Err(e) => failed = Some(e),
+        }
+    }
+    match failed {
+        Some(e) => st.msg = format!("rescan failed: {e:#}"),
+        None => {
+            days.sort_by(|a, b| {
+                let ka = a.completed_utc.as_deref().unwrap_or("");
+                let kb = b.completed_utc.as_deref().unwrap_or("");
+                kb.cmp(ka).then_with(|| a.day_dir.cmp(&b.day_dir))
+            });
+            if days.is_empty() {
+                st.restore_scan = None;
+                st.msg = "rescan: no keel day dirs under the root(s) anymore".into();
+            } else if let Some(p) = st.restore_scan.as_mut() {
                 p.days = days;
                 p.sel = p.sel.min(p.days.len() - 1);
+                st.msg = "rescanned — day list refreshed".into();
             }
-            st.msg = "rescanned — day list refreshed".into();
         }
-        Err(e) => st.msg = format!("rescan failed: {e:#}"),
     }
+}
+
+/// e1 (Kyo, 2026-12-19): `f` on the restore tab — FIND the backup roots
+/// (mounted probe + root-only auto-mount of unmounted backup-device
+/// partitions) and open the picker with every day dir found. The
+/// auto-mount guards are held for the TUI's lifetime (normal quit tears
+/// them down; signal/SIGKILL leaks fall to the next run's startup
+/// sweep — Q③ posture). Zero days: message, no picker.
+pub(crate) fn restore_find_backups(st: &mut State) {
+    if st.restore_running {
+        st.msg = "restore already running — Ctrl+C (or q) twice to interrupt".into();
+        return;
+    }
+    st.msg = "searching for backup roots (mounted probe + auto-mount)…".into();
+    match crate::restore::discover::discover() {
+        Ok((roots, guards, _notes)) => {
+            crate::restore::discover::hold_guards(guards);
+            offer_days(st, roots);
+        }
+        Err(e) => st.msg = format!("backup discovery failed: {e:#}"),
+    }
+}
+
+/// Flatten the discovered roots' days into the picker (newest first —
+/// `discover_in` sorts per root AND by newest day; the flatten re-sorts
+/// globally so interleaved roots interleave correctly). Zero days keeps
+/// the prompt/message path (no empty picker).
+fn offer_days(st: &mut State, roots: Vec<crate::restore::discover::DiscoveredRoot>) {
+    let root_paths: Vec<std::path::PathBuf> = roots.iter().map(|r| r.root.clone()).collect();
+    let mut days: Vec<FoundDay> = Vec::new();
+    for r in &roots {
+        days.extend(r.days.iter().cloned());
+    }
+    days.sort_by(|a, b| {
+        let ka = a.completed_utc.as_deref().unwrap_or("");
+        let kb = b.completed_utc.as_deref().unwrap_or("");
+        kb.cmp(ka).then_with(|| a.day_dir.cmp(&b.day_dir))
+    });
+    if days.is_empty() {
+        st.msg = "no keel day dirs found on any backup root — mount the backup drive, or type its root in the day prompt (d)".into();
+        return;
+    }
+    let n = days.len();
+    st.restore_scan = Some(RestoreScanPicker {
+        roots: root_paths,
+        from_discover: true,
+        days,
+        sel: 0,
+    });
+    st.restore_prompt = None;
+    st.msg = format!("discovery found {n} day dir(s) — Enter loads · r rescans · Esc cancels");
 }
 
 /// Esc/q on the open picker: close it (the prompt does NOT reopen — the
@@ -136,7 +216,15 @@ pub(crate) fn render_scan_picker(f: &mut Frame, st: &State, area: ratatui::layou
 
     let mut lines: Vec<Line> = Vec::new();
     lines.push(Line::styled(
-        format!(" {} day dir(s) under {} ", p.days.len(), p.root.display()),
+        format!(
+            " {} day dir(s) under {} ",
+            p.days.len(),
+            if p.roots.len() == 1 {
+                p.roots[0].display().to_string()
+            } else {
+                format!("{} root(s)", p.roots.len())
+            }
+        ),
         Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
     ));
     let dim = Style::default().fg(Color::DarkGray);
@@ -332,5 +420,45 @@ mod tests {
         assert!(st.restore_scan.is_none());
         assert!(st.msg.contains("press d"), "{}", st.msg);
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// e1: the discovery picker flattens multiple roots, sorts globally
+    /// newest-first, and marks itself from_discover (so `r` re-runs the
+    /// full discovery instead of re-scanning one root).
+    #[test]
+    fn offer_days_flattens_multi_root_and_sorts() {
+        use crate::restore::discover::DiscoveredRoot;
+        let a = fixture("discA");
+        let b = fixture("discB");
+        let mk = |root: &Path, rel: &str, completed: &str| crate::restore::scan::FoundDay {
+            day_dir: root.join(rel),
+            host: Some("box".into()),
+            completed_utc: Some(completed.into()),
+            complete: Some(true),
+            source_count: Some(1),
+        };
+        let roots = vec![
+            DiscoveredRoot { root: a.clone(), days: vec![mk(&a, "backups/2026-12-17/box", "2026-12-17T10:00:00Z")], auto_mounted: false },
+            DiscoveredRoot { root: b.clone(), days: vec![mk(&b, "backups/2026-12-18/box", "2026-12-18T10:00:00Z")], auto_mounted: true },
+        ];
+        let mut st = State::new(None);
+        offer_days(&mut st, roots);
+        let p = st.restore_scan.as_ref().expect("picker open");
+        assert_eq!(p.days.len(), 2);
+        assert_eq!(p.days[0].completed_utc.as_deref(), Some("2026-12-18T10:00:00Z"), "global newest-first across roots");
+        assert_eq!(p.roots.len(), 2);
+        assert!(p.from_discover);
+        assert!(st.msg.contains("discovery found 2"), "{}", st.msg);
+        std::fs::remove_dir_all(&a).ok();
+        std::fs::remove_dir_all(&b).ok();
+    }
+
+    /// e1: zero discovered days → no picker, actionable message.
+    #[test]
+    fn offer_days_zero_keeps_no_picker() {
+        let mut st = State::new(None);
+        offer_days(&mut st, vec![]);
+        assert!(st.restore_scan.is_none());
+        assert!(st.msg.contains("no keel day dirs"), "{}", st.msg);
     }
 }

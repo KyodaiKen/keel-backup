@@ -100,6 +100,13 @@ enum Cmd {
         /// flag may be combined with it.
         #[arg(long, value_name = "ROOT")]
         scan: Option<std::path::PathBuf>,
+        /// e1: FIND the backup roots automatically — scan the mounted
+        /// filesystems for day dirs AND (as root) auto-mount unmounted
+        /// backup-device partitions read-only, then list every day dir
+        /// found, newest first. Lists and exits (the auto-mounts are torn
+        /// down on exit — Q③); no other restore flag may ride along.
+        #[arg(long)]
+        discover: bool,
         /// Day dir (…/YYYY-MM-DD) — or its manifest.yaml — or any dir inside it
         #[arg(long)]
         day: Option<std::path::PathBuf>,
@@ -186,10 +193,11 @@ fn main() -> Result<()> {
         Some(Cmd::Run { dry_run, yes, json_events }) => {
             cmd_run(cli.profile.as_deref(), dry_run, yes, json_events)
         }
-        Some(Cmd::Restore { scan, day, out, emit_script, native, target_dir, source, method, selection, disk, content, finalize, baremetal, yes, json_events }) => {
+        Some(Cmd::Restore { scan, discover, day, out, emit_script, native, target_dir, source, method, selection, disk, content, finalize, baremetal, yes, json_events }) => {
             restore::cli::cmd_restore(&restore::cli::RestoreArgs {
                 profile: cli.profile.as_deref(),
                 scan: scan.as_deref(),
+                discover,
                 day: day.as_deref(),
                 out: out.as_deref(),
                 emit_script,

@@ -661,7 +661,7 @@ pub(crate) fn render_restore(f: &mut Frame, st: &State, area: ratatui::layout::R
 
     // Key hint pinned to the bottom line of the tab area.
     let hint = format!(
-        " {restorable} restorable · d day · E bare-metal{} · ↑↓ move · space include · m method · t target · r reload · Enter start ",
+        " {restorable} restorable · d day · f find roots · E bare-metal{} · ↑↓ move · space include · m method · t target · r reload · Enter start ",
         if st.restore_baremetal { " (ON)" } else { "" },
     );
     let hint_area = ratatui::layout::Rect {

@@ -136,6 +136,11 @@ impl MountGuard {
         track(mountpoint.clone(), created_dir);
         Self { mountpoint, created_dir }
     }
+
+    /// The mount point this guard tears down.
+    pub fn mountpoint(&self) -> &Path {
+        &self.mountpoint
+    }
 }
 
 impl Drop for MountGuard {

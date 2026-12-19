@@ -17,6 +17,7 @@
 mod artifacts;
 mod aux;
 pub(crate) mod cli;
+pub(crate) mod discover;
 mod gen;
 mod helpers;
 mod model;

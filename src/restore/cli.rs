@@ -12,6 +12,11 @@ use crate::{mounts, profile, restore, runlog};
 pub(crate) struct RestoreArgs<'a> {
     pub(crate) profile: Option<&'a str>,
     pub(crate) scan: Option<&'a std::path::Path>,
+    /// e1: find the backup roots automatically (mounted probe + root-only
+    /// auto-mount of unmounted backup-device partitions), list the days,
+    /// exit. The auto-mount guards are held for the invocation and torn
+    /// down on ANY exit (Q③).
+    pub(crate) discover: bool,
     pub(crate) day: Option<&'a std::path::Path>,
     pub(crate) out: Option<&'a std::path::Path>,
     pub(crate) emit_script: bool,
@@ -76,6 +81,9 @@ pub(crate) fn cmd_restore(a: &RestoreArgs) -> Result<()> {
     if let Some(root) = a.scan {
         return cmd_restore_scan(root);
     }
+    if a.discover {
+        return cmd_restore_discover();
+    }
     if a.native {
         return cmd_restore_native(a);
     }
@@ -102,9 +110,15 @@ pub(crate) fn cmd_restore(a: &RestoreArgs) -> Result<()> {
 /// Pure flag validation (no IO) — extracted so the unit tests can pin the
 /// flag combinations without touching the filesystem.
 fn validate_restore_flags(a: &RestoreArgs) -> Result<()> {
-    if a.scan.is_some() {
-        // --scan lists day dirs and exits — it is not a restore mode, so
-        // no other restore flag may ride along (never silently ignored).
+    if a.scan.is_some() && a.discover {
+        // Both list-and-exit modes — name the conflict explicitly.
+        bail!("--scan and --discover cannot be combined — both only list day dirs");
+    }
+    if a.scan.is_some() || a.discover {
+        // --scan/--discover list day dirs and exit — they are not restore
+        // modes, so no other restore flag may ride along (never silently
+        // ignored).
+        let mode = if a.scan.is_some() { "--scan" } else { "--discover" };
         for (flag, given) in [
             ("--day", a.day.is_some()),
             ("--native", a.native),
@@ -122,7 +136,7 @@ fn validate_restore_flags(a: &RestoreArgs) -> Result<()> {
             ("--json-events", a.json_events),
         ] {
             if given {
-                bail!("{flag} cannot be combined with --scan — --scan only lists day dirs");
+                bail!("{flag} cannot be combined with {mode} — {mode} only lists day dirs");
             }
         }
         return Ok(());
@@ -228,6 +242,59 @@ fn cmd_restore_scan(root: &std::path::Path) -> Result<()> {
         );
     }
     println!("\nrestore one with: keel restore --day <path> [--native]");
+    Ok(())
+}
+
+/// e1 day-scan discovery: find the backup roots automatically (mounted
+/// probe + root-only auto-mount of unmounted backup-device partitions),
+/// list every day dir found, newest first. The auto-mount guards are held
+/// for the invocation and dropped on ANY exit — Q③: keel mounted it,
+/// keel unmounts it (the listing is informational; for an interactive
+/// session use the TUI, which keeps the mounts for its whole life).
+fn cmd_restore_discover() -> Result<()> {
+    let (roots, _guards, notes) = restore::discover::discover()?;
+    for n in &notes {
+        println!("note: {n}");
+    }
+    if roots.is_empty() {
+        println!(
+            "no keel day dirs found on any backup root (searching for manifest.yaml, max depth {})",
+            restore::scan::MAX_DEPTH
+        );
+        println!("hint: mount the backup drive, or point --scan at its root");
+        return Ok(());
+    }
+    let total: usize = roots.iter().map(|r| r.days.len()).sum();
+    println!("found {total} day dir(s) on {} root(s), newest first:\n", roots.len());
+    for r in &roots {
+        let am = if r.auto_mounted { "  (auto-mounted read-only by keel)" } else { "" };
+        println!("backup root : {}{am}", r.root.display());
+        for (i, d) in r.days.iter().enumerate() {
+            let completed = d.completed_utc.as_deref().unwrap_or("?");
+            let host = d.host.as_deref().unwrap_or("?");
+            let state = match d.complete {
+                Some(true) => "complete",
+                Some(false) => "INCOMPLETE",
+                None => "manifest unreadable",
+            };
+            let sources = match d.source_count {
+                Some(n) => format!("{n} source(s)"),
+                None => "? sources".to_string(),
+            };
+            println!(
+                "  {:>2}. {}  {}  {}  {}  {}",
+                i + 1,
+                completed,
+                host,
+                state,
+                sources,
+                d.day_dir.display()
+            );
+        }
+        println!();
+    }
+    println!("restore one with: keel restore --day <path> [--native]");
+    println!("(auto-mounted roots are unmounted when this command exits — the TUI keeps them for the session)");
     Ok(())
 }
 
@@ -591,6 +658,7 @@ mod tests {
         RestoreArgs {
             profile: None,
             scan: None,
+            discover: false,
             day: None,
             out: None,
             emit_script: false,
@@ -652,6 +720,54 @@ mod tests {
         a.json_events = true;
         let e = validate_restore_flags(&a).unwrap_err();
         assert!(format!("{e:#}").contains("--scan"), "{e:#}");
+    }
+
+    // e1 (2026-12-19): --discover is a list-and-exit mode like --scan —
+    // every other restore flag must bail, and --scan+--discover bail too.
+    #[test]
+    fn discover_rejects_every_other_flag() {
+        for set in [
+            "scan", "day", "native", "emit_script", "out", "target_dir", "source",
+            "method", "selection", "disk", "content", "finalize", "baremetal",
+        ] {
+            let mut a = ra();
+            a.discover = true;
+            match set {
+                "scan" => a.scan = Some(std::path::Path::new("/tmp")),
+                "day" => a.day = Some(std::path::Path::new("/tmp/day")),
+                "native" => a.native = true,
+                "emit_script" => a.emit_script = true,
+                "out" => a.out = Some(std::path::Path::new("/tmp/o")),
+                "target_dir" => a.target_dir = Some(std::path::Path::new("/tmp/t")),
+                "source" => a.source = Some("1"),
+                "method" => a.method = Some("tar"),
+                "selection" => a.selection = Some(std::path::Path::new("/tmp/s")),
+                "disk" => a.disk = Some(std::path::Path::new("/dev/null")),
+                "content" => a.content = Some(std::path::Path::new("/dev/null")),
+                "finalize" => a.finalize = Some(std::path::Path::new("/dev/null")),
+                "baremetal" => a.baremetal = Some(std::path::Path::new("/dev/null")),
+                _ => unreachable!(),
+            }
+            let e = validate_restore_flags(&a).unwrap_err();
+            let t = format!("{e:#}");
+            assert!(t.contains("--discover"), "--discover + --{set} must name the mode: {t}");
+        }
+        // --yes / --json-events ride along the same rule
+        let mut a = ra();
+        a.discover = true;
+        a.yes = true;
+        assert!(validate_restore_flags(&a).is_err(), "--discover + --yes must bail");
+        let mut a = ra();
+        a.discover = true;
+        a.json_events = true;
+        assert!(validate_restore_flags(&a).is_err(), "--discover + --json-events must bail");
+    }
+
+    #[test]
+    fn discover_alone_passes() {
+        let mut a = ra();
+        a.discover = true;
+        assert!(validate_restore_flags(&a).is_ok());
     }
 
     #[test]
