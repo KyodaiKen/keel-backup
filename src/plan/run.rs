@@ -353,12 +353,23 @@ pub fn run(plan: &Plan, profile: &Profile, ev: &EventArc, dry_run: bool) -> Resu
     // ---- borg retention (whole shared repo, once per run) ----------------
     if state.any_borg_ok {
         if let Some(bc) = &profile.methods.borg {
+            // Kyo bug 2026-12-19: announce the phase BEFORE it runs — the
+            // synchronous prune used to leave the TUI at 100% with nothing
+            // on screen for its whole duration (67 s on the lab-pc repo).
+            emit(ev, &RunEvent::Note(format!(
+                "borg prune started — retention scan of {} (keep daily {}/{}/{} + keep-within 1d); can take a minute on big repos…",
+                bc.repo.display(),
+                bc.keep_daily,
+                bc.keep_weekly,
+                bc.keep_monthly
+            )));
             match crate::borg::prune(
                 &bc.repo,
                 bc.keep_daily,
                 bc.keep_weekly,
                 bc.keep_monthly,
                 &state.borg_pass,
+                Some(ev),
             ) {
                 Ok(true) => emit(
                     ev,

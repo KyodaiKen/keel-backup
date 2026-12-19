@@ -27,13 +27,18 @@
 //!   field-test bug #11 sent the whole file as one passphrase. Keel never
 //!   parses values out of it; that file belongs in the profile's `env_file`.
 
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 
 use crate::detect::hostname;
 use crate::engine;
+use crate::plan::{emit, EventArc, RunEvent};
 
 /// `repo/config` exists → borg considers the repo initialized.
 pub fn repo_exists(repo: &Path) -> bool {
@@ -467,12 +472,129 @@ pub fn prune(
     keep_weekly: u32,
     keep_monthly: u32,
     passphrase: &str,
+    ev: Option<&EventArc>,
 ) -> Result<bool> {
     let Some(args) = prune_args(repo, keep_daily, keep_weekly, keep_monthly) else {
         return Ok(false); // pruning disabled — repo kept in full
     };
-    run_borg(&args, passphrase, "prune")?;
+    run_borg_prune(&args, passphrase, ev)?;
     Ok(true)
+}
+
+/// `borg prune` with live visibility (Kyo bug 2026-12-19: the synchronous
+/// `cmd.output()` left the TUI pinned at 100% with ZERO messages for the
+/// whole prune — 67 s on the 44 GB lab-pc repo). Three visibility layers:
+/// a start Note from the caller, a 20 s elapsed-heartbeat while it runs
+/// (borg offers no byte-level progress on the prune side — it is a
+/// metadata/retention scan), and borg's own stderr streamed as Notes plus
+/// the `--stats` summary at the end. Both pipes drain CONCURRENTLY
+/// (pipe-after-wait deadlock rule); the stderr thread never stops draining
+/// (a spam cap would fill the pipe and wedge borg).
+fn run_borg_prune(args: &[String], passphrase: &str, ev: Option<&EventArc>) -> Result<()> {
+    let mut full: Vec<String> = args.to_vec();
+    full.insert(1, "--stats".into()); // after "prune", before the keep options
+    crate::runlog::note(&format!("spawn: borg {}", full.join(" ")));
+
+    let mut cmd = Command::new("borg");
+    cmd.args(&full);
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    for (k, v) in borg_env(passphrase) {
+        cmd.env(k, v);
+    }
+    let mut child = cmd
+        .spawn()
+        .with_context(|| "failed to spawn `borg prune`")?;
+
+    // 20 s heartbeat while the scan runs (only with an event sink).
+    let stop = Arc::new(AtomicBool::new(false));
+    let heartbeat = ev.map(|ev| {
+        let stop = stop.clone();
+        let ev = ev.clone();
+        std::thread::spawn(move || {
+            let start = Instant::now();
+            while !stop.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_secs(20));
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                emit(
+                    &ev,
+                    &RunEvent::Note(format!(
+                        "borg prune still running… {}s elapsed (retention scan — borg has no byte progress on this side)",
+                        start.elapsed().as_secs()
+                    )),
+                );
+            }
+        })
+    });
+
+    // stderr drains on its own thread (concurrent-drain rule); each line
+    // becomes a Note (borg writes operational messages + errors there).
+    let err_pipe = child.stderr.take();
+    let ev2 = ev.cloned();
+    let err_thread = std::thread::spawn(move || {
+        let mut out: Vec<String> = Vec::new();
+        let Some(pipe) = err_pipe else { return out };
+        let mut r = BufReader::new(pipe);
+        let mut emitted = 0usize;
+        for line in r.by_ref().lines() {
+            let Ok(l) = line else { break };
+            if l.trim().is_empty() {
+                continue;
+            }
+            if emitted < 40 {
+                if let Some(ev) = &ev2 {
+                    emit(ev, &RunEvent::Note(format!("borg prune: {l}"))); 
+                }
+                emitted += 1;
+            }
+            if out.len() < 200 {
+                out.push(l);
+            }
+        }
+        out
+    });
+
+    // stdout on this thread: the --stats retention summary.
+    let mut stdout_text = String::new();
+    if let Some(mut o) = child.stdout.take() {
+        let _ = o.read_to_string(&mut stdout_text);
+    }
+    let status = child.wait().context("waiting for borg prune")?;
+    stop.store(true, Ordering::Relaxed);
+    if let Some(h) = heartbeat {
+        let _ = h.join();
+    }
+    let err_lines = err_thread.join().unwrap_or_default();
+
+    if !status.success() {
+        let tail: Vec<String> = err_lines.iter().rev().take(3).cloned().collect();
+        let tail: Vec<String> = tail.into_iter().rev().collect();
+        let tail = if tail.is_empty() {
+            "(no stderr)".to_string()
+        } else {
+            tail.join(" · ")
+        };
+        bail!(
+            "`borg prune` failed ({}): {}",
+            status.code().map(|c| c.to_string()).unwrap_or_default(),
+            tail
+        );
+    }
+    // borg's own retention summary as one bounded Note.
+    if !stdout_text.trim().is_empty() {
+        if let Some(ev) = ev {
+            let summary: String = stdout_text.trim().chars().take(800).collect();
+            emit(
+                ev,
+                &RunEvent::Note(format!(
+                    "borg prune stats: {}",
+                    summary.replace('\n', " · ")
+                )),
+            );
+        }
+    }
+    Ok(())
 }
 
 /// The `borg prune` argv, or `None` when pruning is disabled (all keeps 0).
