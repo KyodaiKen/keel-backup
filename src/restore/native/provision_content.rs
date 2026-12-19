@@ -27,10 +27,23 @@
 //!     then carries the live root; the default subvol is re-pointed at the
 //!     received `@` afterwards — OIDs shift, so it is re-resolved from
 //!     `btrfs subvolume list`, never trusted from stage (c));
-//!   - captured `/x` with manifest `subvol:` → target = `<top>/<subvol>`
-//!     (the stage-(c) layout dir);
+//!   - btrfs-send subvol source → target = the FS-top mount too: the
+//!     receive lands there under a generated name and `run_btrfs` renames
+//!     it ONTO `<top>/<subvol>` (the RESTORE.sh `keel_recv_rename` idiom).
+//!     Receiving INTO `<top>/<subvol>` would nest the subvol one level too
+//!     deep — `probe_target` recreates the deleted placeholder as a plain
+//!     directory, so the received subvol would land inside it;
+//!   - packaged (squashfs/tar/borg) subvol source → target =
+//!     `<top>/<subvol>` (the stage-(c) layout dir; extract INTO it);
 //!   - captured `/boot/efi` (ESP) → the vfat partition mount, no xattrs
 //!     (the step's `esp` flag).
+//!
+//! Off-disk sources (keel/2 without a role match; nested subvolumes the
+//! capture could not give an fs identity) are MANUAL items — RESTORE.sh
+//! parity: warn loudly, drop them from the pipeline, restore everything
+//! that does place. They must leave the day entirely: their captured paths
+//! are LIVE-system paths and `exec::prepare` probes (creates!) every step
+//! target.
 //!
 //! The btrfs-send collision (stage (c) pre-creates every captured
 //! subvolume; `run_btrfs` renames the received subvolume ONTO the target
@@ -62,8 +75,9 @@ pub(crate) enum Placement {
     /// ARE target numbers).
     Part(u32),
     /// No captured partition carries this source (keel/2 day without a
-    /// role match, or a path outside every partition). `--content` refuses
-    /// these: the stage only fills a provisioned disk.
+    /// role match, a nested subvol without fs identity, or a path outside
+    /// every partition). `--content` skips these as MANUAL items (the
+    /// RESTORE.sh generator does the same) and restores the rest.
     OffDisk(String),
 }
 
@@ -92,9 +106,8 @@ pub(crate) fn place_source(src: &crate::restore::model::MSource, info: &Partitio
 }
 
 /// Pure target resolution for one source: the captured path rewritten into
-/// its provisioned-mount target. `mounts` maps partition number → FS-top
-/// mount point; `part_of` maps source name → partition number (both built
-/// by `build_retarget` below).
+/// its provisioned-mount target, WITHOUT the engine split (see
+/// [`retarget_for`] for the full decision).
 ///
 /// Root (`/`) lands at the FS top; a subvol source lands in its stage-(c)
 /// layout dir `<top>/<subvol>`; everything else lands at the partition
@@ -124,6 +137,40 @@ pub(crate) fn retarget_path(
 /// path) resolves the provisioned targets without touching exec's
 /// internals. Sources without a placement keep their captured path — the
 /// caller has already refused off-disk sources before getting here.
+/// Per-source retarget decision (pure): where a PLACED source's captured
+/// path lands on the provisioned disk.
+///
+/// btrfs-send sources land at the partition's FS-TOP mount: the receive
+/// creates the subvol there under a generated name and `run_btrfs` renames
+/// it ONTO the manifest subvol — the RESTORE.sh `keel_recv_rename` idiom
+/// (field-proven). The stage-(c) placeholder is deleted before the step for
+/// exactly this; receiving INTO `<top>/<subvol>` instead would nest the
+/// subvol one level too deep (`probe_target` recreates the deleted dir as
+/// a plain directory, so the received subvol lands inside it —
+/// `<top>/<sv>/<sv>`, wrong for fstab's `subvol=`).
+///
+/// Everything else: [`retarget_path`] — subvol sources extract into their
+/// `<top>/<subvol>` layout dir; root/ESP land at the partition mount.
+fn retarget_for(
+    src: &NativeSource,
+    part: u32,
+    mounts: &BTreeMap<u32, PathBuf>,
+) -> Result<PathBuf> {
+    let btrfs_send = src
+        .preferred_method()
+        .map(|m| m.engine == "btrfs-send")
+        .unwrap_or(false);
+    if btrfs_send {
+        return mounts
+            .get(&part)
+            .with_context(|| {
+                format!("source '{}' lands on partition p{part}, which is not mounted", src.name)
+            })
+            .cloned();
+    }
+    retarget_path(src, part, mounts)
+}
+
 fn retarget_day(
     day: &NativeDay,
     part_of: &BTreeMap<String, u32>,
@@ -135,7 +182,7 @@ fn retarget_day(
             continue;
         }
         let Some(part) = part_of.get(&src.name).copied() else { continue };
-        src.captured = retarget_path(src, part, mounts)?.display().to_string();
+        src.captured = retarget_for(src, part, mounts)?.display().to_string();
     }
     Ok(out)
 }
@@ -262,9 +309,11 @@ pub(crate) fn run_content(day_dir: &Path, disk: &Path, yes: bool) -> Result<()> 
     let manifest: MManifest = serde_yaml::from_str(&mtext).context("parsing manifest.yaml")?;
 
     // Placement table: source name → partition number. Off-disk sources
-    // (keel/2 without a role match) abort the whole run — placing SOME
-    // sources on a provisioned disk and others nowhere is never what the
-    // user means.
+    // (keel/2 without a role match; nested subvolumes the capture could
+    // not give an fs identity) are MANUAL items — RESTORE.sh parity: warn
+    // loudly, skip them, restore everything that DOES place. They are
+    // dropped from the pipeline day below (their captured paths point at
+    // the LIVE system — prepare probes/creates every step target).
     let mut part_of: BTreeMap<String, u32> = BTreeMap::new();
     let mut off_disk: Vec<String> = Vec::new();
     for s in &manifest.entries {
@@ -277,13 +326,6 @@ pub(crate) fn run_content(day_dir: &Path, disk: &Path, yes: bool) -> Result<()> 
             }
             Placement::OffDisk(src) => off_disk.push(format!("{} ({})", s.name, src)),
         }
-    }
-    if !off_disk.is_empty() {
-        bail!(
-            "these sources have no captured partition placement (keel/2 day?) — \
-             --content only fills a provisioned disk: {}",
-            off_disk.join(", ")
-        );
     }
 
     // Plan + confirm: the disk is provisioned already, but writing a whole
@@ -298,6 +340,15 @@ pub(crate) fn run_content(day_dir: &Path, disk: &Path, yes: bool) -> Result<()> 
         if let Some(part) = part_of.get(&s.name) {
             let sv = s.subvol.as_deref().filter(|x| !x.is_empty()).map(|x| format!("/{x}")).unwrap_or_default();
             println!("  {} → p{}{sv}", s.name, part);
+        }
+    }
+    if !off_disk.is_empty() {
+        println!();
+        for s in &off_disk {
+            println!(
+                "  MANUAL: {s} — no captured partition placement (keel/2 day, or a \
+                 nested subvol without fs identity) — place the stream manually"
+            );
         }
     }
     println!();
@@ -337,7 +388,10 @@ pub(crate) fn run_content(day_dir: &Path, disk: &Path, yes: bool) -> Result<()> 
     println!("mounted {} partition(s) for content placement", mounts.len());
 
     // btrfs-send collision: clear the placeholders the layout stage made.
-    let day = load_day(day_dir)?;
+    let mut day = load_day(day_dir)?;
+    // MANUAL (off-disk) sources leave the pipeline day — their captured
+    // paths are LIVE-system paths (see the placement comment above).
+    day.sources.retain(|s| s.bare_metal || part_of.contains_key(&s.name));
     for s in &manifest.entries {
         let Some(part) = part_of.get(&s.name).copied() else { continue };
         let src = day.sources.iter().find(|x| x.name == s.name);
@@ -614,6 +668,56 @@ mod tests {
     fn retarget_unmounted_partition_errors() {
         let s = nsrc("x", "/srv", None);
         assert!(retarget_path(&s, 9, &mounts()).is_err());
+    }
+
+    /// nsrc + one restorable method (the engine split needs preferred_method).
+    fn nsrc_m(name: &str, captured: &str, subvol: Option<&str>, engine: &str) -> NativeSource {
+        let mut s = nsrc(name, captured, subvol);
+        s.methods.push(NativeMethod {
+            engine: engine.into(),
+            ok: true,
+            payload: Some(PathBuf::from("/day/payload.zst")),
+            payload_present: true,
+            repo: None,
+            archive: None,
+            snapshot: None,
+            error: None,
+            raw_bytes: None,
+        });
+        s
+    }
+
+    #[test]
+    fn retarget_for_btrfs_send_subvol_lands_at_fs_top() {
+        // E.0c field finding 2026-12-19: the receive target MUST be the FS
+        // top (receive + rename onto the subvol — keel_recv_rename parity).
+        // <top>/<sv> would nest the subvol one level too deep, because
+        // probe_target recreates the deleted placeholder as a plain dir.
+        let s = nsrc_m("home", "/home", Some("@home"), "btrfs-send");
+        let t = retarget_for(&s, 2, &mounts()).unwrap();
+        assert_eq!(t, PathBuf::from("/mnt/keel-c.bbb"));
+    }
+
+    #[test]
+    fn retarget_for_btrfs_send_root_still_at_fs_top() {
+        let s = nsrc_m("rootfs", "/", Some("@"), "btrfs-send");
+        let t = retarget_for(&s, 2, &mounts()).unwrap();
+        assert_eq!(t, PathBuf::from("/mnt/keel-c.bbb"));
+    }
+
+    #[test]
+    fn retarget_for_packaged_subvol_lands_in_layout_dir() {
+        // squashfs/tar/borg extract INTO the stage-(c) placeholder.
+        let s = nsrc_m("home", "/home", Some("@home"), "squashfs");
+        let t = retarget_for(&s, 2, &mounts()).unwrap();
+        assert_eq!(t, PathBuf::from("/mnt/keel-c.bbb/@home"));
+    }
+
+    #[test]
+    fn retarget_for_btrfs_send_without_subvol_lands_at_fs_top() {
+        let s = nsrc_m("var_lib_portables", "/var/lib/portables", None, "btrfs-send");
+        let t = retarget_for(&s, 2, &mounts()).unwrap();
+        assert_eq!(t, PathBuf::from("/mnt/keel-c.bbb"));
     }
 
     #[test]
