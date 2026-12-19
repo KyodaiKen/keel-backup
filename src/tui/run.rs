@@ -911,10 +911,13 @@ pub(crate) fn run_loop(
                 let _ = crate::engine::cleanup::delete_all_tracked();
                 return Ok(LoopAction::Quit);
             }
-            // Unsaved-profile guard: reachable whenever the user stamped a
-            // destination (or otherwise edited) without pressing `s`. Never
-            // lose a change silently.
-            if !st.running && st.profile_dirty && !st.quit_confirm {
+            // Unsaved-profile guard (Kyo 2026-12-19): reachable whenever the
+            // user made a real EDIT (destination stamp, source toggle,
+            // settings editor…) without pressing `s` — never lose a change
+            // silently. Seeding alone does NOT nag: a restore-only user
+            // quits with `q` immediately (the seeded profile regenerates
+            // from detection via `o`/`keel suggest` — nothing is lost).
+            if !st.running && st.profile_dirty && st.profile_edited && !st.quit_confirm {
                 st.quit_confirm = true;
                 st.msg = "unsaved profile changes — press s to save, or q again to discard and quit".into();
                 continue;

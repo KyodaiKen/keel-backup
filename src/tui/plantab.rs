@@ -218,6 +218,7 @@ pub(crate) fn toggle_active_source(st: &mut State, idx: usize) {
             st.plan = Some(p);
             st.plan_err = None;
             st.profile_dirty = true;
+            st.profile_edited = true;
             st.touched.insert("sources");
             // The method rows under `idx` just appeared/disappeared — keep
             // the cursor inside the (possibly shorter) row list.
@@ -345,6 +346,7 @@ pub(crate) fn toggle_method_at(st: &mut State, idx: usize, name: &str) {
             st.plan = Some(p);
             st.plan_err = None;
             st.profile_dirty = true;
+            st.profile_edited = true;
             st.touched.insert("sources");
             st.msg =
                 format!("{verb} '{name}' on '{label}'{borg_note} — [s] saves, [r] reloads discards");

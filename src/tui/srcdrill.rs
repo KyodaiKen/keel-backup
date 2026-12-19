@@ -25,6 +25,7 @@ pub(crate) fn commit_src_edit(st: &mut State, label: &str, shown: &str) {
         Err(e) => st.plan_err = Some(format!("{e:#}")),
     }
     st.profile_dirty = true;
+    st.profile_edited = true;
     st.touched.insert("sources");
     st.msg = format!("source {label} = {shown} — [s] saves it, [r] reloads discards");
     if let Some(fe) = st.field_editor.as_mut() {

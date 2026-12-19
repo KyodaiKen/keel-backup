@@ -92,6 +92,7 @@ pub(crate) fn apply_field_edit(st: &mut State) {
         Err(e) => st.plan_err = Some(format!("{e:#}")),
     }
     st.profile_dirty = true;
+    st.profile_edited = true;
     st.touched.insert(node);
     if id == FieldId::Name {
         // An explicitly typed name outranks the file-name sync (Kyo,
@@ -162,6 +163,10 @@ sources:
         assert_eq!(st.profile.as_ref().unwrap().1.engines.zstd_level, 9);
         assert!(st.touched.contains("engines"), "an engines edit must mark engines");
         assert!(st.profile_dirty, "an applied edit marks the profile dirty");
+        assert!(
+            st.profile_edited,
+            "an applied edit also counts as a USER edit (the quit guard nags)"
+        );
         assert!(st.field_editor.as_ref().unwrap().editing.is_none(), "a successful apply closes the input");
 
         // An invalid value is refused: the message explains the range, the

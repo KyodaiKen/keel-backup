@@ -58,6 +58,7 @@ pub(crate) fn picker_stamp(st: &mut State) {
     };
     prof.destination.candidates = vec![cand.clone()];
     st.profile_dirty = true;
+    st.profile_edited = true;
     st.touched.insert("destination");
     match plan::build_plan(pp, prof) {
         Ok(p) => st.plan = Some(p),
@@ -541,6 +542,40 @@ sources:
         assert!(st.msg.contains("save (s) or discard"), "got: {}", st.msg);
         assert!(!other.exists(), "a refused create must not write");
 
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Kyo 2026-12-19 (bug `4f8ff0ef:2`): the quit guard must NOT nag about
+    /// a SEEDED profile — a restore-only user presses `q` and keel exits
+    /// immediately. Contract: seed → dirty but NOT user-edited; reload
+    /// clears both. (The edit side is covered by the apply_field_edit test
+    /// in field_editor.rs; save clears both in profile_save.rs.)
+    #[test]
+    fn seeded_profile_is_dirty_but_not_user_edited() {
+        let dir =
+            std::env::temp_dir().join(format!("keel-tui-seedflag-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("profile.yaml");
+
+        // Clean start, no profile loaded (a missing ref loads nothing).
+        let mut st = State::new(Some(dir.join("missing.yaml").display().to_string()));
+        assert!(st.profile.is_none(), "must start with no profile");
+        seed_suggested_into(&mut st, target.clone());
+
+        assert!(st.profile.is_some(), "seed must load a profile");
+        assert!(st.profile_dirty, "seeded profile is not on disk — dirty");
+        assert!(
+            !st.profile_edited,
+            "seeding alone must NOT count as a user edit (the quit guard stays silent)"
+        );
+
+        // `r` reloads discard the seed — both flags clear.
+        st.reload();
+        assert!(
+            !st.profile_dirty && !st.profile_edited,
+            "reload clears dirty AND edited"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 }

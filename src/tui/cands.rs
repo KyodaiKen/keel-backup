@@ -69,6 +69,7 @@ pub(crate) fn apply_cand_builder(st: &mut State) {
         Err(e) => st.plan_err = Some(format!("{e:#}")),
     }
     st.profile_dirty = true;
+    st.profile_edited = true;
     st.touched.insert("destination");
     let shown = cand_summary(&items);
     st.msg = format!("candidates = {shown} — [s] saves it, [r] reloads discards");

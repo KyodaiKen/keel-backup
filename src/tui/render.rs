@@ -144,7 +144,10 @@ pub(crate) fn render(f: &mut Frame, st: &mut State) {
     } else {
         ""
     };
-    let dirty = if st.profile_dirty { " · UNSAVED " } else { "" };
+    // Kyo 2026-12-19: the badge follows the quit guard — UNSAVED means
+    // unsaved USER EDITS. A seeded-but-untouched profile (regenerates from
+    // detection) shows nothing: nothing to save, nothing to nag about.
+    let dirty = if st.profile_dirty && st.profile_edited { " · UNSAVED " } else { "" };
     let status = format!(
         " keel {}  ·  profile: {profile_s}{run_s}{dirty}  ·  keys: 1-4 tabs · o seed · n new · d destination · p profiles · e settings · s save · i info · r reload · q quit ",
         env!("CARGO_PKG_VERSION")

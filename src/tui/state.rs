@@ -288,6 +288,15 @@ pub(crate) struct State {
     // file name (Kyo, 2026-12-14). Reset by reload() and by seeding.
     pub(crate) name_set_in_editor: bool,
     pub(crate) profile_dirty: bool,
+    // Kyo 2026-12-19: the quit guard warns on UNCOMMITTED USER EDITS, not
+    // on the seeding itself. Seeding a profile (the `o`/`n` flows) marks the
+    // profile dirty (not on disk yet) — but a restore-only user who never
+    // touched anything must be able to quit with `q` immediately (the save
+    // nag blocked the quit command). `profile_edited` is set by every edit
+    // operation (candidates, settings editor, source toggles/methods,
+    // destination stamp) and cleared by seed/save/reload — the quit guard
+    // fires on `profile_dirty && profile_edited` only.
+    pub(crate) profile_edited: bool,
     // Targeted-save tracking (#18 Inc 4a): the top-level YAML nodes edited
     // in memory this session. `s` replaces exactly these nodes in the file
     // as written — every other byte (comments, key order, untouched nodes)
@@ -393,6 +402,7 @@ impl State {
             needs_name: false,
             name_set_in_editor: false,
             profile_dirty: false,
+            profile_edited: false,
             touched: BTreeSet::new(),
             seeded: None,
             active_ref: profile_ref,
@@ -424,6 +434,7 @@ impl State {
             self.msg = "reload discarded unsaved profile changes".into();
         }
         self.profile_dirty = false;
+        self.profile_edited = false;
         self.touched.clear();
         self.profile = None;
         self.plan = None;
