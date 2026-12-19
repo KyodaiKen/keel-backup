@@ -21,12 +21,17 @@
 //!
 //! Target placement per source (mirrors the RESTORE.sh generator's
 //! `IntoRoot`/`IntoRootPackaged` blocks):
-//!   - captured `/`: target = the partition's FS-top mount. btrfs-send
-//!     receives into the top and renames to the captured subvol; tar /
-//!     squashfs / borg extract the root contents into the top (the top
-//!     then carries the live root; the default subvol is re-pointed at the
+//!   - captured `/`: btrfs-send receives into the FS top and renames to
+//!     the captured subvol (the default subvol is re-pointed at the
 //!     received `@` afterwards — OIDs shift, so it is re-resolved from
-//!     `btrfs subvolume list`, never trusted from stage (c));
+//!     `btrfs subvolume list`, never trusted from stage (c)). A NAMED
+//!     root subvol with a PACKAGED engine (tar/squashfs/borg) unpacks
+//!     INTO `<top>/<sv>` — RESTORE.sh-generator parity, field round 4
+//!     (2026-12-17): a flat top-level packaged root leaves the stage-(c)
+//!     default subvol `@` EMPTY and the first boot drops into an
+//!     emergency shell (`subvol=@` resolves to nothing). A root WITHOUT
+//!     a subvol (non-btrfs, or a top-level btrfs root) lands at the
+//!     partition's FS top;
 //!   - btrfs-send subvol source → target = the FS-top mount too: the
 //!     receive lands there under a generated name and `run_btrfs` renames
 //!     it ONTO `<top>/<subvol>` (the RESTORE.sh `keel_recv_rename` idiom).
@@ -109,9 +114,13 @@ pub(crate) fn place_source(src: &crate::restore::model::MSource, info: &Partitio
 /// its provisioned-mount target, WITHOUT the engine split (see
 /// [`retarget_for`] for the full decision).
 ///
-/// Root (`/`) lands at the FS top; a subvol source lands in its stage-(c)
-/// layout dir `<top>/<subvol>`; everything else lands at the partition
-/// mount. Pure — no commands, no mounts; the placement tests run on these.
+/// A source WITH a captured subvolume lands in its stage-(c) layout dir
+/// `<top>/<subvol>` — including a NAMED root subvol under a PACKAGED
+/// engine (the archive unpacks INTO the placeholder; generator parity,
+/// field round 4: a flat top-level root + default `@` = emergency shell
+/// on first boot). Everything else (root without a subvol, ESP, plain
+/// trees) lands at the partition mount. Pure — no commands, no mounts;
+/// the placement tests run on these.
 pub(crate) fn retarget_path(
     src: &NativeSource,
     part: u32,
@@ -121,11 +130,6 @@ pub(crate) fn retarget_path(
         .get(&part)
         .with_context(|| format!("source '{}' lands on partition p{part}, which is not mounted", src.name))?
         .clone();
-    // Root source: captured `/` (trim to `` — the only path whose trimmed
-    // form is empty). Comparing against "/" after trimming never matches.
-    if src.captured.trim_end_matches('/').is_empty() {
-        return Ok(top);
-    }
     if let Some(sv) = src.subvol.as_deref().filter(|s| !s.is_empty()) {
         return Ok(top.join(sv));
     }
@@ -705,8 +709,21 @@ mod tests {
     }
 
     #[test]
-    fn retarget_root_lands_at_fs_top() {
+    fn retarget_root_named_subvol_lands_in_layout_dir() {
+        // Packaged root engines (tar/squashfs/borg) unpack INTO the
+        // stage-(c) placeholder — generator parity, field round 4
+        // (2026-12-17): flat top-level root + default subvol `@` boots
+        // into an EMPTY @ → emergency shell.
         let s = nsrc("rootfs", "/", Some("@"));
+        let t = retarget_path(&s, 2, &mounts()).unwrap();
+        assert_eq!(t, PathBuf::from("/mnt/keel-c.bbb/@"));
+    }
+
+    #[test]
+    fn retarget_root_without_subvol_lands_at_fs_top() {
+        // Non-btrfs / top-level btrfs root: no subvol → the partition
+        // mount itself.
+        let s = nsrc("rootfs", "/", None);
         let t = retarget_path(&s, 2, &mounts()).unwrap();
         assert_eq!(t, PathBuf::from("/mnt/keel-c.bbb"));
     }
@@ -832,7 +849,11 @@ mod tests {
         let out = retarget_day(&day, &part_of(), &mounts()).unwrap();
         let cap = |n: &str| out.sources.iter().find(|s| s.name == n).unwrap().captured.clone();
         assert_eq!(cap("gpt"), "/dev/nvme0n1"); // bare-metal untouched
-        assert_eq!(cap("rootfs"), "/mnt/keel-c.bbb");
+        // Root WITH a named subvol → the layout dir (packaged engines
+        // unpack INTO the placeholder — generator parity, field round 4;
+        // a btrfs-send root short-circuits to the FS top in retarget_for,
+        // never reaching retarget_path).
+        assert_eq!(cap("rootfs"), "/mnt/keel-c.bbb/@");
         assert_eq!(cap("home"), "/mnt/keel-c.bbb/@home");
         assert_eq!(cap("efi"), "/mnt/keel-c.aaa");
     }

@@ -24,6 +24,9 @@ pub(crate) struct RestoreArgs<'a> {
     /// Stage (d): content re-targeting at a provisioned disk — mount the
     /// captured partitions and run the engine pipeline into them.
     pub(crate) content: Option<&'a std::path::Path>,
+    /// Stage (e): post-provisioning — mount the restored root + boot/ESP,
+    /// chroot-rebuild initramfs/boot config, queue the SELinux relabel.
+    pub(crate) finalize: Option<&'a std::path::Path>,
     pub(crate) yes: bool,
 }
 
@@ -71,6 +74,7 @@ pub(crate) fn cmd_restore(a: &RestoreArgs) -> Result<()> {
             ("--selection", a.selection.is_some()),
             ("--disk", a.disk.is_some()),
             ("--content", a.content.is_some()),
+            ("--finalize", a.finalize.is_some()),
             ("--yes", a.yes),
         ] {
             if given {
@@ -88,6 +92,7 @@ pub(crate) fn cmd_restore(a: &RestoreArgs) -> Result<()> {
         ("--method", a.method.is_some()),
         ("--disk", a.disk.is_some()),
         ("--content", a.content.is_some()),
+        ("--finalize", a.finalize.is_some()),
         ("--yes", a.yes),
     ] {
         if given && !a.native {
@@ -98,14 +103,18 @@ pub(crate) fn cmd_restore(a: &RestoreArgs) -> Result<()> {
     // the layout and stops — content re-targeting is --content (stage d),
     // a separate invocation so the destructive step stays atomic.
     if a.disk.is_some()
-        && (a.target_dir.is_some() || a.source.is_some() || a.method.is_some() || a.selection.is_some() || a.content.is_some())
+        && (a.target_dir.is_some() || a.source.is_some() || a.method.is_some() || a.selection.is_some() || a.content.is_some() || a.finalize.is_some())
     {
         bail!("--disk (provisioning mode) recreates the layout only — run `--native --content <disk>` afterwards for the content (stage d)");
     }
-    // --content and --disk are the two halves of the bare-metal flow, run
-    // one after the other — never together (the confirm prompts differ).
+    // The bare-metal flow runs in order — --disk (a–c), then --content
+    // (d), then --finalize (e) — never together (the confirm prompts
+    // differ and each step assumes the previous one landed).
     if a.disk.is_some() && a.content.is_some() {
         bail!("--disk and --content are separate steps — run --disk first, then --content <disk>");
+    }
+    if a.content.is_some() && a.finalize.is_some() {
+        bail!("--content and --finalize are separate steps — run --content first, then --finalize <disk>");
     }
     if a.out.is_some() && a.native {
         bail!("--out is script-mode only (where to write RESTORE.sh)");
@@ -238,6 +247,12 @@ fn cmd_restore_native(a: &RestoreArgs) -> Result<()> {
     // them (btrfs-send placeholders cleared, default subvol re-pointed).
     if let Some(disk) = a.content {
         return restore::native::provision_content::run_content(&day, disk, a.yes);
+    }
+    // Bare-metal post-provisioning (stage e): mount the restored root +
+    // boot/ESP partitions, chroot-rebuild initramfs/boot config, queue the
+    // SELinux relabel.
+    if let Some(disk) = a.finalize {
+        return restore::native::provision_boot::run_finalize(&day, disk, a.yes);
     }
     // #04 (bedroom-pc field test): the borg step needs BORG_PASSPHRASE —
     // `keel run` loads it from the profile's env_file, restore never did.

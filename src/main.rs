@@ -151,6 +151,12 @@ enum Cmd {
         /// targets re-pointed at the fresh mounts). Run AFTER --disk.
         #[arg(long, value_name = "DISK")]
         content: Option<std::path::PathBuf>,
+        /// Native: bare-metal post-provisioning (stage e) — mount the
+        /// restored root + boot/ESP partitions of <DISK>, rebuild the
+        /// initramfs and boot config inside the restored system (chroot),
+        /// queue the SELinux relabel. Run AFTER --content.
+        #[arg(long, value_name = "DISK")]
+        finalize: Option<std::path::PathBuf>,
         /// Native: skip the confirmation prompt and execute immediately
         #[arg(short = 'y', long)]
         yes: bool,
@@ -167,7 +173,7 @@ fn main() -> Result<()> {
         Some(Cmd::Run { dry_run, yes, json_events }) => {
             cmd_run(cli.profile.as_deref(), dry_run, yes, json_events)
         }
-        Some(Cmd::Restore { scan, day, out, emit_script, native, target_dir, source, method, selection, disk, content, yes }) => {
+        Some(Cmd::Restore { scan, day, out, emit_script, native, target_dir, source, method, selection, disk, content, finalize, yes }) => {
             restore::cli::cmd_restore(&restore::cli::RestoreArgs {
                 profile: cli.profile.as_deref(),
                 scan: scan.as_deref(),
@@ -181,6 +187,7 @@ fn main() -> Result<()> {
                 selection: selection.as_deref(),
                 disk: disk.as_deref(),
                 content: content.as_deref(),
+                finalize: finalize.as_deref(),
                 yes,
             })
         }

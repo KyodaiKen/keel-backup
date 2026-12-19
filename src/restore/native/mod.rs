@@ -17,6 +17,7 @@ use super::model::{MManifest, MMethod, MSource};
 pub(crate) mod dryrun;
 pub(crate) mod exec;
 pub(crate) mod provision;
+pub(crate) mod provision_boot;
 pub(crate) mod provision_content;
 
 /// Engine preference for the default method pick: the generator's order
