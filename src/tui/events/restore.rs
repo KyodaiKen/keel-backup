@@ -142,11 +142,20 @@ pub(crate) fn start_restore(
         };
     }
 
-    // stdout = the JSON RunEvent protocol (increment 2) → the bars; stderr
-    // = the human text stream (announce warnings, diagnostics). EOF ends
-    // each thread (the child closed its output or died).
+    // stdout routing depends on the mode:
+    // - PLAIN restore: the child speaks the JSON RunEvent protocol
+    //   (increment 2) → the bars; stderr = the human text stream.
+    // - BAREMETAL: the child streams plain text on BOTH pipes (it rejects
+    //   --json-events up front — the event wiring is a later increment),
+    //   so stdout must go through the TEXT pump. Routing it through the
+    //   JSON pump turned every provision/content line into a red
+    //   "non-JSON line" spam (Kyo field report 2026-12-19).
     let s2 = shared.clone();
-    let out_join = std::thread::spawn(move || pump_restore_events(s2, stdout));
+    let out_join = if baremetal.is_some() {
+        std::thread::spawn(move || pump_child_output(s2, stdout))
+    } else {
+        std::thread::spawn(move || pump_restore_events(s2, stdout))
+    };
     let s3 = shared.clone();
     let err_join = std::thread::spawn(move || pump_child_output(s3, stderr));
 

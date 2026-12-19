@@ -471,7 +471,12 @@ pub(crate) fn render_log(f: &mut Frame, st: &mut State, area: ratatui::layout::R
     // st.msg renders on the global status line (see render()) — not here,
     // so it stays visible no matter which tab is active.
 
-    let inner_h = (area.height as usize).saturating_sub(4);
+    // Border geometry: Borders::ALL eats exactly 2 rows (top+bottom; the
+    // title rides the top border row), matching inner_w's -2 for the side
+    // borders. The old -4 (Phase-0 leftover) underestimated the view by 2
+    // rows → the follow-bottom scroll kicked in 2 rows early and left 2
+    // phantom blank rows under the last line (Kyo field report 2026-12-19).
+    let inner_h = (area.height as usize).saturating_sub(2);
     // Word wrap is ON (Kyo 2026-12-17): one content line can occupy several
     // display rows, and the scroll offset counts wrapped rows — so the
     // follow-bottom math has to count them too.
@@ -628,6 +633,45 @@ mod tests {
             "the name prompt must be visible ON TOP of the open field editor"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Log-view geometry regression (Kyo field report 2026-12-19): the
+    /// bordered Paragraph's content height is `area.height - 2` (the two
+    /// border rows; the title rides the top border). The old -4
+    /// (Phase-0 leftover) made follow-bottom scroll 2 rows early and left
+    /// 2 phantom blank rows under the last line. Render 20 single-row
+    /// events into a 12-row area: content rows are 1..=10, so with
+    /// follow-bottom armed the LAST event (L19) must sit on buffer row 10
+    /// — the last content row, directly above the bottom border.
+    #[test]
+    fn log_follow_bottom_last_line_sits_on_bottom_content_row() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        use ratatui::text::{Line, Span};
+
+        let mut st = State::new(None);
+        st.log_scroll = usize::MAX; // follow-bottom armed
+        for i in 0..20 {
+            st.events.push(Line::from(Span::raw(format!("L{i:02}"))));
+        }
+        let mut term = Terminal::new(TestBackend::new(60, 12)).unwrap();
+        let area = ratatui::layout::Rect::new(0, 0, 60, 12);
+        term.draw(|f| render_log(f, &mut st, area)).unwrap();
+        let buf = term.backend().buffer();
+        let content = buf.content();
+        let row = |y: u16| -> String {
+            content[y as usize * 60..(y as usize + 1) * 60]
+                .iter()
+                .map(|c| c.symbol())
+                .collect::<String>()
+        };
+        // rows 1..=10 = content (20 events, view shows L10..L19)
+        assert!(row(1).contains("L10"), "first visible event on top content row: {}", row(1));
+        assert!(row(10).contains("L19"), "LAST event must sit on the bottom content row: {}", row(10));
+        // …and nothing bleeds onto the bottom border row (11).
+        assert!(!row(11).contains('L'), "bottom border row must stay clean: {}", row(11));
+        // st.log_bottom feeds the Up-key step: bottom = 20 - 10 = 10.
+        assert_eq!(st.log_bottom, 10);
     }
 
     /// Wrap math for the log tab's follow-bottom (Kyo 2026-12-17): a line
