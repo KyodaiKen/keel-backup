@@ -21,6 +21,9 @@ pub(crate) struct RestoreArgs<'a> {
     pub(crate) method: Option<&'a str>,
     pub(crate) selection: Option<&'a std::path::Path>,
     pub(crate) disk: Option<&'a std::path::Path>,
+    /// Stage (d): content re-targeting at a provisioned disk — mount the
+    /// captured partitions and run the engine pipeline into them.
+    pub(crate) content: Option<&'a std::path::Path>,
     pub(crate) yes: bool,
 }
 
@@ -67,6 +70,7 @@ pub(crate) fn cmd_restore(a: &RestoreArgs) -> Result<()> {
             ("--method", a.method.is_some()),
             ("--selection", a.selection.is_some()),
             ("--disk", a.disk.is_some()),
+            ("--content", a.content.is_some()),
             ("--yes", a.yes),
         ] {
             if given {
@@ -83,18 +87,25 @@ pub(crate) fn cmd_restore(a: &RestoreArgs) -> Result<()> {
         ("--source", a.source.is_some()),
         ("--method", a.method.is_some()),
         ("--disk", a.disk.is_some()),
+        ("--content", a.content.is_some()),
         ("--yes", a.yes),
     ] {
         if given && !a.native {
             bail!("{flag} needs --native (script mode just writes RESTORE.sh)");
         }
     }
-    // --disk = bare-metal provisioning mode (stages a+b): it restores no
-    // content yet, so content flags would be silently ignored — refuse.
+    // --disk = bare-metal provisioning mode (stages a+b+c): it recreates
+    // the layout and stops — content re-targeting is --content (stage d),
+    // a separate invocation so the destructive step stays atomic.
     if a.disk.is_some()
-        && (a.target_dir.is_some() || a.source.is_some() || a.method.is_some() || a.selection.is_some())
+        && (a.target_dir.is_some() || a.source.is_some() || a.method.is_some() || a.selection.is_some() || a.content.is_some())
     {
-        bail!("--disk (provisioning mode) restores no content yet — drop the content flags (they land with the next bare-metal stage)");
+        bail!("--disk (provisioning mode) recreates the layout only — run `--native --content <disk>` afterwards for the content (stage d)");
+    }
+    // --content and --disk are the two halves of the bare-metal flow, run
+    // one after the other — never together (the confirm prompts differ).
+    if a.disk.is_some() && a.content.is_some() {
+        bail!("--disk and --content are separate steps — run --disk first, then --content <disk>");
     }
     if a.out.is_some() && a.native {
         bail!("--out is script-mode only (where to write RESTORE.sh)");
@@ -212,13 +223,21 @@ fn cmd_restore_native(a: &RestoreArgs) -> Result<()> {
         Some(d) => resolve_day_dir(d)?,
         None => resolve_day_dir(&std::env::current_dir().context("no --day given and no cwd")?)?,
     };
-    // Bare-metal provisioning mode (stages a+b, Kyo's locked design
+    // Bare-metal provisioning mode (stages a+b+c, Kyo's locked design
     // 2026-12-18): --disk wipes the target, recreates the captured GPT
-    // layout + filesystems, then stops — content re-targeting at the new
-    // partitions lands in a later stage. The Q③ session above (run lock,
-    // signal handlers, stale-mount sweep) already covers this path.
+    // layout + filesystems + btrfs subvolume layout, then stops. Content
+    // re-targeting is the separate --content step (stage d) — the two stay
+    // separate invocations so the destructive step stays atomic. The Q③
+    // session above (run lock, signal handlers, stale-mount sweep) covers
+    // this path.
     if let Some(disk) = a.disk {
         return restore::native::provision::run_provision(&day, disk, a.yes);
+    }
+    // Bare-metal content re-targeting (stage d): mount the captured
+    // partitions of the provisioned disk and run the engine pipeline into
+    // them (btrfs-send placeholders cleared, default subvol re-pointed).
+    if let Some(disk) = a.content {
+        return restore::native::provision_content::run_content(&day, disk, a.yes);
     }
     // #04 (bedroom-pc field test): the borg step needs BORG_PASSPHRASE —
     // `keel run` loads it from the profile's env_file, restore never did.

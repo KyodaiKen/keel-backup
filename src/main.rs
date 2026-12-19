@@ -139,12 +139,18 @@ enum Cmd {
         selection: Option<std::path::PathBuf>,
         /// Native: bare-metal provisioning mode — wipe <DISK>, recreate the
         /// captured GPT layout (original partition GUIDs), mkfs with the
-        /// captured labels + UUID stamps (stages a+b), then stop. Content
-        /// re-targeting at the new partitions lands in a later stage.
-        /// DESTRUCTIVE — the confirmation asks you to type the disk name
-        /// (--yes skips).
+        /// captured labels + UUID stamps + the btrfs subvolume layout
+        /// (stages a+b+c), then stop. Content re-targeting is the separate
+        /// --content step. DESTRUCTIVE — the confirmation asks you to type
+        /// the disk name (--yes skips).
         #[arg(long, value_name = "DISK")]
         disk: Option<std::path::PathBuf>,
+        /// Native: bare-metal content re-targeting (stage d) — mount the
+        /// captured partitions of the provisioned <DISK> and restore every
+        /// source into them (the engine pipeline of --target-dir, with the
+        /// targets re-pointed at the fresh mounts). Run AFTER --disk.
+        #[arg(long, value_name = "DISK")]
+        content: Option<std::path::PathBuf>,
         /// Native: skip the confirmation prompt and execute immediately
         #[arg(short = 'y', long)]
         yes: bool,
@@ -161,7 +167,7 @@ fn main() -> Result<()> {
         Some(Cmd::Run { dry_run, yes, json_events }) => {
             cmd_run(cli.profile.as_deref(), dry_run, yes, json_events)
         }
-        Some(Cmd::Restore { scan, day, out, emit_script, native, target_dir, source, method, selection, disk, yes }) => {
+        Some(Cmd::Restore { scan, day, out, emit_script, native, target_dir, source, method, selection, disk, content, yes }) => {
             restore::cli::cmd_restore(&restore::cli::RestoreArgs {
                 profile: cli.profile.as_deref(),
                 scan: scan.as_deref(),
@@ -174,6 +180,7 @@ fn main() -> Result<()> {
                 method: method.as_deref(),
                 selection: selection.as_deref(),
                 disk: disk.as_deref(),
+                content: content.as_deref(),
                 yes,
             })
         }

@@ -1,0 +1,674 @@
+//! Bare-metal stage (d) — content re-targeting: fill the provisioned
+//! layout (stages a–c) with the backup day's content.
+//!
+//! `--disk` runs provisioning and stops (stages a+b+c). `--content` then
+//! places every source on the provisioned partitions WITHOUT touching the
+//! disk again:
+//!
+//!   1. re-run the captured subvolume layout (stage (c), idempotent —
+//!      `--content` alone must work on a disk that was provisioned by an
+//!      earlier `--disk` run),
+//!   2. mount every captured partition at a `/mnt/keel-c.*` point — btrfs
+//!      partitions mount with `subvolid=5` (the FS TOP: the subvolume
+//!      layout lives there and `btrfs receive` lands there),
+//!   3. run the SAME engine pipeline as the in-system `--target-dir`
+//!      restore (`exec::prepare` → announce → run), with every source's
+//!      captured path rewritten to its fresh-mount target (the captured
+//!      path IS the default target — `dryrun::target_of` — so the rewrite
+//!      is exactly the re-point, no exec internals touched),
+//!   4. MountGuard teardown on any exit (Q③); the startup sweep is the
+//!      SIGKILL backstop.
+//!
+//! Target placement per source (mirrors the RESTORE.sh generator's
+//! `IntoRoot`/`IntoRootPackaged` blocks):
+//!   - captured `/`: target = the partition's FS-top mount. btrfs-send
+//!     receives into the top and renames to the captured subvol; tar /
+//!     squashfs / borg extract the root contents into the top (the top
+//!     then carries the live root; the default subvol is re-pointed at the
+//!     received `@` afterwards — OIDs shift, so it is re-resolved from
+//!     `btrfs subvolume list`, never trusted from stage (c));
+//!   - captured `/x` with manifest `subvol:` → target = `<top>/<subvol>`
+//!     (the stage-(c) layout dir);
+//!   - captured `/boot/efi` (ESP) → the vfat partition mount, no xattrs
+//!     (the step's `esp` flag).
+//!
+//! The btrfs-send collision (stage (c) pre-creates every captured
+//! subvolume; `run_btrfs` renames the received subvolume ONTO the target
+//! name, which fails against the existing empty dir): the pre-created
+//! placeholder is DELETED before the btrfs-send step runs (option A, Kyo
+//! 2026-12-19) — for the root source that is `<top>/@`, for a subvol
+//! source its own layout dir. The delete is guarded by an explicit
+//! verified-empty readdir check: a populated target aborts the run instead
+//! of being silently destroyed.
+//!
+//! Stages (e) ESP + chroot post, (f) NVRAM replay and (g) the TUI disk
+//! picker land on top of this module.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use anyhow::{bail, Context, Result};
+
+use super::provision;
+use super::{load_day, NativeDay, NativeSource};
+use crate::restore::model::{MManifest, PartitionInfo};
+
+/// Where a source's content lands on the provisioned disk.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Placement {
+    /// A partition of the captured layout (gpt.info.yaml partition number —
+    /// sfdisk recreates the captured numbering, so member-device numbers
+    /// ARE target numbers).
+    Part(u32),
+    /// No captured partition carries this source (keel/2 day without a
+    /// role match, or a path outside every partition). `--content` refuses
+    /// these: the stage only fills a provisioned disk.
+    OffDisk(String),
+}
+
+/// Pure placement decision for one source. keel/3: the fs identity's first
+/// member device's partition number. keel/2 (no `fs:`): the gpt.info
+/// partition-role match — the captured path's first component (`/boot` →
+/// role `boot`, `/` → role `root`) — so a keel/2 day still places when the
+/// captured roles line up.
+pub(crate) fn place_source(src: &crate::restore::model::MSource, info: &PartitionInfo) -> Placement {
+    if let Some(fs) = &src.fs {
+        if let Some(part) = fs
+            .members
+            .iter()
+            .filter_map(|mem| crate::restore::helpers::part_num_from_device(&mem.device))
+            .next()
+        {
+            return Placement::Part(part);
+        }
+    }
+    let head = src.source.trim_matches('/').split('/').next().unwrap_or("");
+    let role = if head.is_empty() { "root" } else { head };
+    if let Some(p) = info.partitions.iter().find(|p| p.role == role) {
+        return Placement::Part(p.num);
+    }
+    Placement::OffDisk(src.source.clone())
+}
+
+/// Pure target resolution for one source: the captured path rewritten into
+/// its provisioned-mount target. `mounts` maps partition number → FS-top
+/// mount point; `part_of` maps source name → partition number (both built
+/// by `build_retarget` below).
+///
+/// Root (`/`) lands at the FS top; a subvol source lands in its stage-(c)
+/// layout dir `<top>/<subvol>`; everything else lands at the partition
+/// mount. Pure — no commands, no mounts; the placement tests run on these.
+pub(crate) fn retarget_path(
+    src: &NativeSource,
+    part: u32,
+    mounts: &BTreeMap<u32, PathBuf>,
+) -> Result<PathBuf> {
+    let top = mounts
+        .get(&part)
+        .with_context(|| format!("source '{}' lands on partition p{part}, which is not mounted", src.name))?
+        .clone();
+    // Root source: captured `/` (trim to `` — the only path whose trimmed
+    // form is empty). Comparing against "/" after trimming never matches.
+    if src.captured.trim_end_matches('/').is_empty() {
+        return Ok(top);
+    }
+    if let Some(sv) = src.subvol.as_deref().filter(|s| !s.is_empty()) {
+        return Ok(top.join(sv));
+    }
+    Ok(top)
+}
+
+/// Rewrite every restorable source's captured path into its fresh-mount
+/// target, so `exec::prepare` (whose `target_of` default IS the captured
+/// path) resolves the provisioned targets without touching exec's
+/// internals. Sources without a placement keep their captured path — the
+/// caller has already refused off-disk sources before getting here.
+fn retarget_day(
+    day: &NativeDay,
+    part_of: &BTreeMap<String, u32>,
+    mounts: &BTreeMap<u32, PathBuf>,
+) -> Result<NativeDay> {
+    let mut out = day.clone();
+    for src in &mut out.sources {
+        if src.bare_metal {
+            continue;
+        }
+        let Some(part) = part_of.get(&src.name).copied() else { continue };
+        src.captured = retarget_path(src, part, mounts)?.display().to_string();
+    }
+    Ok(out)
+}
+
+/// Delete a stage-(c) pre-created subvolume before a btrfs-send step runs:
+/// the receive lands under a generated name and `run_btrfs` renames it ONTO
+/// the manifest subvol name, which fails against the existing empty dir
+/// (the (c)/(d) collision — option A). `btrfs subvolume delete` refuses
+/// non-empty subvolumes, so a populated target aborts the run instead of
+/// being silently destroyed. A missing path (stage (c) never ran, or an
+/// earlier attempt already cleared it) is not an error.
+fn delete_placeholder_subvol(path: &Path, name: &str) -> Result<()> {
+    if !path.exists() {
+        return Ok(());
+    }
+    // Verified-empty guard BEFORE the delete: a stage-(c) placeholder is
+    // always empty, so a populated target means something else lives there
+    // — abort the run instead of destroying it (explicit readdir check;
+    // does not lean on `btrfs subvolume delete` semantics).
+    let mut entries = std::fs::read_dir(path)
+        .with_context(|| format!("reading placeholder subvolume {}", path.display()))?;
+    if entries.next().is_some() {
+        bail!(
+            "placeholder subvolume {} is NOT empty — refusing to delete it (stage (c) creates it empty; something else lives there)",
+            path.display()
+        );
+    }
+    let st = Command::new("btrfs")
+        .args(["subvolume", "delete"])
+        .arg(path)
+        .stderr(std::process::Stdio::piped())
+        .status()
+        .context("spawning `btrfs subvolume delete`")?;
+    if !st.success() {
+        bail!(
+            "`btrfs subvolume delete {}` failed — the placeholder for '{name}' is not empty \
+             (unexpected: stage (c) creates it empty; refusing to destroy anything)",
+            path.display()
+        );
+    }
+    println!("  ✔ cleared placeholder subvolume {} (btrfs-send lands on the name)", path.display());
+    Ok(())
+}
+
+/// Re-point the default subvolume at the received root subvol after the
+/// pipeline: the receive created a NEW subvol (the stage-(c) `@` was
+/// deleted before it), so the default must move to the received one — a
+/// btrfs root without a valid default does NOT boot. Best-effort with loud
+/// WARNs: the content IS on disk; the default-subvol fix is a boot concern
+/// the user can finish by hand (`btrfs subvolume set-default <oid> <top>`).
+fn redefault_root_subvol(top: &Path, root_sv: &str) {
+    let out = Command::new("btrfs")
+        .args(["subvolume", "list"])
+        .arg(top)
+        .stderr(std::process::Stdio::piped())
+        .output();
+    let Ok(out) = out else {
+        eprintln!("  WARN: `btrfs subvolume list` failed on {} — cannot re-point the default subvolume", top.display());
+        return;
+    };
+    if !out.status.success() {
+        eprintln!("  WARN: `btrfs subvolume list` on {} failed — cannot re-point the default subvolume", top.display());
+        return;
+    }
+    let oids = provision::parse_subvol_oids(&String::from_utf8_lossy(&out.stdout));
+    let Some(oid) = oids.get(root_sv) else {
+        eprintln!(
+            "  WARN: received subvol '{root_sv}' not found in `btrfs subvolume list {}` — \
+             the default subvolume still points at the deleted placeholder; \
+             a btrfs root WITHOUT a valid default does NOT boot",
+            top.display()
+        );
+        return;
+    };
+    let st = Command::new("btrfs")
+        .args(["subvolume", "set-default", &oid.to_string()])
+        .arg(top)
+        .stderr(std::process::Stdio::piped())
+        .status();
+    match st {
+        Ok(s) if s.success() => println!("  ✔ default subvolume re-pointed at '{root_sv}' (ID {oid})"),
+        _ => eprintln!(
+            "  WARN: `btrfs subvolume set-default {oid}` on {} failed — \
+             a btrfs root WITHOUT a valid default does NOT boot",
+            top.display()
+        ),
+    }
+}
+
+/// The default-subvol fixup for a btrfs-send root restore: resolve the
+/// root source's partition + subvol name, then re-point. No-op for every
+/// other shape (tar/squashfs root restores need no default-subvol move —
+/// the top already IS the default).
+fn redefault_after(day: &NativeDay, part_of: &BTreeMap<String, u32>, mounts: &BTreeMap<u32, PathBuf>) {
+    // Root source: captured `/` (the only path whose trimmed form is
+    // empty — comparing against "/" after trimming never matches).
+    let Some(root) = day.sources.iter().find(|s| s.captured.trim_end_matches('/').is_empty()) else {
+        return;
+    };
+    let Some(m) = root.preferred_method() else { return };
+    if m.engine != "btrfs-send" {
+        return;
+    }
+    let Some(sv) = root.subvol.as_deref().filter(|s| !s.is_empty()) else { return };
+    let Some(part) = part_of.get(&root.name).copied() else { return };
+    let Some(top) = mounts.get(&part) else { return };
+    redefault_root_subvol(top, sv);
+}
+
+/// Stage (d): fill the provisioned disk with the day's content. The disk
+/// is NOT touched again (no wipe/mkfs — stages a/b are done). Re-runs the
+/// subvolume layout (idempotent), mounts every captured partition, clears
+/// the btrfs-send placeholders, and runs the engine pipeline with every
+/// target re-pointed at the fresh mounts.
+pub(crate) fn run_content(day_dir: &Path, disk: &Path, yes: bool) -> Result<()> {
+    if !crate::mounts::is_root() {
+        bail!("content re-targeting needs root — re-run with sudo");
+    }
+    let spec = provision::load(day_dir)?.context(
+        "this day carries no gpt capture — cannot re-target content at a provisioned disk (re-run the backup with a gpt source)",
+    )?;
+    let mtext = std::fs::read_to_string(day_dir.join("manifest.yaml"))
+        .with_context(|| format!("reading {}", day_dir.join("manifest.yaml").display()))?;
+    let manifest: MManifest = serde_yaml::from_str(&mtext).context("parsing manifest.yaml")?;
+
+    // Placement table: source name → partition number. Off-disk sources
+    // (keel/2 without a role match) abort the whole run — placing SOME
+    // sources on a provisioned disk and others nowhere is never what the
+    // user means.
+    let mut part_of: BTreeMap<String, u32> = BTreeMap::new();
+    let mut off_disk: Vec<String> = Vec::new();
+    for s in &manifest.entries {
+        if s.kind == "gpt" || s.kind == "efi" {
+            continue; // bare-metal: the layout already carries them
+        }
+        match place_source(s, &spec.info) {
+            Placement::Part(n) => {
+                part_of.insert(s.name.clone(), n);
+            }
+            Placement::OffDisk(src) => off_disk.push(format!("{} ({})", s.name, src)),
+        }
+    }
+    if !off_disk.is_empty() {
+        bail!(
+            "these sources have no captured partition placement (keel/2 day?) — \
+             --content only fills a provisioned disk: {}",
+            off_disk.join(", ")
+        );
+    }
+
+    // Plan + confirm: the disk is provisioned already, but writing a whole
+    // system onto it is still a bare-metal operation — same posture as
+    // --disk (--yes skips).
+    println!();
+    println!("===============================================================");
+    println!("  content re-targeting at  {disk:?}");
+    println!("  day: {} — {} source(s), host {}", day_dir.display(), manifest.entries.len(), manifest.host);
+    println!("===============================================================");
+    for s in &manifest.entries {
+        if let Some(part) = part_of.get(&s.name) {
+            let sv = s.subvol.as_deref().filter(|x| !x.is_empty()).map(|x| format!("/{x}")).unwrap_or_default();
+            println!("  {} → p{}{sv}", s.name, part);
+        }
+    }
+    println!();
+    if !yes {
+        if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+            bail!("--content needs a terminal to confirm — re-interactive, or pass --yes");
+        }
+        use std::io::Write as _;
+        print!("Place the content on {disk:?}? [y/N] ");
+        std::io::stdout().flush().ok();
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line)?;
+        if !matches!(line.trim(), "y" | "Y" | "yes") {
+            bail!("confirmation not given — aborted");
+        }
+    }
+
+    // (c) again — idempotent (create fails on an existing subvol → the
+    // layout stage skips? NO: it does not). Guard: only run when the disk
+    // does not carry the layout yet is not knowable cheaply; `btrfs
+    // subvolume create` on an existing name fails, so re-running on an
+    // already-laid-out disk would bail. Stage (c) in the same invocation
+    // as --disk already created them — but --content ALONE (fresh disk)
+    // needs them. Resolution: run the layout stage, tolerating "already
+    // exists" per subvol is stage-(c) territory — instead, detect here:
+    // if every captured subvol already exists on the mounted top, skip.
+    // Simplest robust route: run the layout stage ONLY when the day's
+    // subvols are missing. See `ensure_subvol_layout`.
+    ensure_subvol_layout(disk, &spec)?;
+
+    // Mount every captured partition at fresh /mnt/keel-c.* points. The
+    // guards are tracked by crate::mounts (Q③ teardown on any exit); they
+    // must outlive this function — the mounts are torn down by the
+    // session's cleanup at process end (mounts::cleanup_all via the
+    // enter_restore_session session), not by a local scope.
+    let mounts = mount_partitions(disk, &spec)?;
+    println!("mounted {} partition(s) for content placement", mounts.len());
+
+    // btrfs-send collision: clear the placeholders the layout stage made.
+    let day = load_day(day_dir)?;
+    for s in &manifest.entries {
+        let Some(part) = part_of.get(&s.name).copied() else { continue };
+        let src = day.sources.iter().find(|x| x.name == s.name);
+        let Some(src) = src else { continue };
+        if src.bare_metal {
+            continue;
+        }
+        let Some(m) = src.preferred_method() else { continue };
+        if m.engine != "btrfs-send" {
+            continue;
+        }
+        // The placeholder the receive would collide with: the rename
+        // target is `<top>/<subvol>` — for the root source that is
+        // `<top>/@` (the stage-(c) default subvol), for a subvol source
+        // its own layout dir. Both must go before the receive lands.
+        let Some(sv) = src.subvol.as_deref().filter(|x| !x.is_empty()) else { continue };
+        let Some(top) = mounts.get(&part) else { continue };
+        delete_placeholder_subvol(&top.join(sv), sv)?;
+    }
+
+    // The engine pipeline on the re-pointed day.
+    let retargeted = retarget_day(&day, &part_of, &mounts)?;
+    let opts = super::dryrun::NativeOpts { target_dir: None, source: None, method: None, selection: None };
+    let prepared = super::exec::prepare(&retargeted, &opts)?;
+    prepared.announce();
+    prepared.run()?;
+
+    // Default-subvol fixup (btrfs-send root restores only).
+    redefault_after(&day, &part_of, &mounts);
+
+    println!();
+    println!(
+        "content placed at {disk:?} — next bare-metal stages: (e) ESP + chroot, (f) NVRAM, (g) TUI."
+    );
+    Ok(())
+}
+
+/// Stage (c), made re-runnable for stage (d): create only the subvols the
+/// disk does not carry yet. `--content` alone (fresh disk) needs the full
+/// layout; `--content` after `--disk` (same invocation or an earlier run)
+/// must not bail on "subvolume already exists". Per partition: mount the
+/// top, list the existing subvols, create the missing ones, set-default `@`
+/// when it is among them (and only then — an existing layout may already
+/// have the default pointed at the received root).
+fn ensure_subvol_layout(disk: &Path, spec: &provision::ProvisionSpec) -> Result<()> {
+    if spec.subvols.is_empty() {
+        return Ok(());
+    }
+    let mut by_part: BTreeMap<u32, Vec<&str>> = BTreeMap::new();
+    for s in &spec.subvols {
+        by_part.entry(s.part).or_default().push(&s.name);
+    }
+    for (num, names) in by_part {
+        let dev = provision::resolve_part_disk(disk, num)?;
+        let mnt = fresh_mount_point()?;
+        let m = Command::new("mount")
+            .args(["-o", "subvolid=5"])
+            .arg(&dev)
+            .arg(&mnt)
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .context("failed to spawn mount")?;
+        if !m.status.success() {
+            let _ = std::fs::remove_dir(&mnt);
+            bail!(
+                "mount of {} (subvolid=5) failed: {}",
+                dev.display(),
+                String::from_utf8_lossy(&m.stderr).trim()
+            );
+        }
+        let guard = crate::mounts::MountGuard::new(mnt.clone(), true);
+        let existing: Vec<String> = Command::new("btrfs")
+            .args(["subvolume", "list"])
+            .arg(&mnt)
+            .output()
+            .map(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .filter_map(|l| l.split_whitespace().last().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for name in &names {
+            if existing.iter().any(|e| e == name) {
+                continue;
+            }
+            provision::run_must(
+                &["btrfs", "subvolume", "create", &mnt.join(name).display().to_string()],
+                &format!("btrfs subvolume create {name}"),
+            )?;
+            println!("  ✔ subvol {name} (on {})", dev.display());
+        }
+        drop(guard);
+    }
+    Ok(())
+}
+
+/// A fresh `/mnt/keel-c.XXXXXX` mount point (the stage-(d) convention —
+/// the sweep recognizes every /mnt/keel-* prefix).
+fn fresh_mount_point() -> Result<PathBuf> {
+    let mk = Command::new("mktemp")
+        .args(["-d", "/mnt/keel-c.XXXXXX"])
+        .output()
+        .context("failed to spawn mktemp")?;
+    if !mk.status.success() {
+        bail!("could not create a mount point under /mnt — run as root, or check /mnt exists and is writable");
+    }
+    Ok(PathBuf::from(String::from_utf8_lossy(&mk.stdout).trim().to_string()))
+}
+
+/// Mount every captured partition (swap — empty fstype — carries no
+/// content: skipped). btrfs partitions mount with `subvolid=5` (the FS
+/// top). Returns partition number → mount point. The MountGuards are
+/// tracked globally (crate::mounts) — the session teardown (Q③) drops
+/// them in reverse order at process end.
+fn mount_partitions(
+    disk: &Path,
+    spec: &provision::ProvisionSpec,
+) -> Result<BTreeMap<u32, PathBuf>> {
+    let mut mounts: BTreeMap<u32, PathBuf> = BTreeMap::new();
+    for m in &spec.mkfs {
+        if m.fstype.is_empty() {
+            continue; // swap
+        }
+        let dev = provision::resolve_part_disk(disk, m.num)?;
+        let mnt = fresh_mount_point()?;
+        let mnt_str = mnt.display().to_string();
+        let mut args: Vec<&str> = Vec::new();
+        if m.fstype == "btrfs" {
+            args.push("-o");
+            args.push("subvolid=5");
+        }
+        args.push(mnt_str.as_str());
+        let mres = Command::new("mount")
+            .arg(&dev)
+            .args(&args)
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .context("failed to spawn mount")?;
+        if !mres.status.success() {
+            let _ = std::fs::remove_dir(&mnt);
+            bail!(
+                "mount of {} (p{}) failed: {}",
+                dev.display(),
+                m.num,
+                String::from_utf8_lossy(&mres.stderr).trim()
+            );
+        }
+        // Track for the session teardown. The guard value itself is kept
+        // alive in a leaked box on purpose: the mounts must outlive this
+        // function (the engine pipeline runs against them), and the
+        // session's cleanup_all drops them at process end.
+        let guard = crate::mounts::MountGuard::new(mnt.clone(), true);
+        std::mem::forget(guard);
+        println!("  ✔ p{} ({}) mounted at {}", m.num, m.fstype, mnt.display());
+        mounts.insert(m.num, mnt);
+    }
+    Ok(mounts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::restore::model::{InfoPart, MMethod, MSource, MFsIdentity, MFsMember};
+    use crate::restore::native::NativeMethod;
+
+    fn info() -> PartitionInfo {
+        PartitionInfo {
+            disk: "/dev/nvme0n1".into(),
+            size_bytes: Some(1_000_000_000_000),
+            partitions: vec![
+                InfoPart { num: 1, uuid: Some("71DD-7353".into()), fstype: "vfat".into(), role: "boot".into() },
+                InfoPart { num: 2, uuid: Some("d8ed24d6".into()), fstype: "btrfs".into(), role: "root".into() },
+            ],
+        }
+    }
+
+    fn msrc(name: &str, source: &str, kind: &str, subvol: Option<&str>, members: &[&str]) -> MSource {
+        MSource {
+            name: name.into(),
+            source: source.into(),
+            category: "os".into(),
+            kind: kind.into(),
+            fs: if members.is_empty() {
+                None
+            } else {
+                Some(MFsIdentity {
+                    fstype: "btrfs".into(),
+                    uuid: "d8ed24d6".into(),
+                    label: None,
+                    members: members.iter().map(|m| MFsMember { device: (*m).to_string() }).collect(),
+                    data_raid: None,
+                    meta_raid: None,
+                })
+            },
+            subvol: subvol.map(|s| s.into()),
+            methods: vec![],
+        }
+    }
+
+    fn nsrc(name: &str, captured: &str, subvol: Option<&str>) -> NativeSource {
+        NativeSource {
+            name: name.into(),
+            captured: captured.into(),
+            category: "os".into(),
+            kind: "tree".into(),
+            subvol: subvol.map(|s| s.into()),
+            methods: vec![],
+            bare_metal: false,
+            esp: captured.trim_end_matches('/') == "/boot/efi",
+        }
+    }
+
+    fn mounts() -> BTreeMap<u32, PathBuf> {
+        let mut m = BTreeMap::new();
+        m.insert(1u32, PathBuf::from("/mnt/keel-c.aaa"));
+        m.insert(2u32, PathBuf::from("/mnt/keel-c.bbb"));
+        m
+    }
+
+    fn part_of() -> BTreeMap<String, u32> {
+        let mut p = BTreeMap::new();
+        p.insert("rootfs".to_string(), 2u32);
+        p.insert("home".to_string(), 2u32);
+        p.insert("efi".to_string(), 1u32);
+        p
+    }
+
+    #[test]
+    fn place_source_uses_fs_member_device() {
+        let s = msrc("rootfs", "/", "tree", Some("@"), &["/dev/nvme0n1p2"]);
+        assert_eq!(place_source(&s, &info()), Placement::Part(2));
+        let e = msrc("efi", "/boot/efi", "efi", None, &["/dev/nvme0n1p1"]);
+        assert_eq!(place_source(&e, &info()), Placement::Part(1));
+    }
+
+    #[test]
+    fn place_source_keel2_falls_back_to_role() {
+        // no fs: identity → the captured path's head matches the role
+        let s = msrc("root", "/", "tree", None, &[]);
+        assert_eq!(place_source(&s, &info()), Placement::Part(2)); // role "root"
+        let e = msrc("efi", "/boot/efi", "tree", None, &[]);
+        assert_eq!(place_source(&e, &info()), Placement::Part(1)); // role "boot"
+    }
+
+    #[test]
+    fn place_source_off_disk_when_no_match() {
+        let s = msrc("odd", "/srv/odd", "tree", None, &[]);
+        assert_eq!(place_source(&s, &info()), Placement::OffDisk("/srv/odd".into()));
+    }
+
+    #[test]
+    fn retarget_root_lands_at_fs_top() {
+        let s = nsrc("rootfs", "/", Some("@"));
+        let t = retarget_path(&s, 2, &mounts()).unwrap();
+        assert_eq!(t, PathBuf::from("/mnt/keel-c.bbb"));
+    }
+
+    #[test]
+    fn retarget_subvol_lands_in_layout_dir() {
+        let s = nsrc("home", "/home", Some("@home"));
+        let t = retarget_path(&s, 2, &mounts()).unwrap();
+        assert_eq!(t, PathBuf::from("/mnt/keel-c.bbb/@home"));
+    }
+
+    #[test]
+    fn retarget_esp_lands_at_partition_mount() {
+        let s = nsrc("efi", "/boot/efi", None);
+        let t = retarget_path(&s, 1, &mounts()).unwrap();
+        assert_eq!(t, PathBuf::from("/mnt/keel-c.aaa"));
+    }
+
+    #[test]
+    fn retarget_unmounted_partition_errors() {
+        let s = nsrc("x", "/srv", None);
+        assert!(retarget_path(&s, 9, &mounts()).is_err());
+    }
+
+    #[test]
+    fn retarget_day_rewrites_captured_paths() {
+        let day = NativeDay {
+            day_dir: PathBuf::from("/day"),
+            host: "testbox".into(),
+            completed_utc: "2026-12-18T00:00:00Z".into(),
+            complete: true,
+            sources: vec![
+                NativeSource {
+                    name: "gpt".into(),
+                    captured: "/dev/nvme0n1".into(),
+                    category: "os".into(),
+                    kind: "gpt".into(),
+                    subvol: None,
+                    methods: vec![],
+                    bare_metal: true,
+                    esp: false,
+                },
+                nsrc("rootfs", "/", Some("@")),
+                nsrc("home", "/home", Some("@home")),
+                nsrc("efi", "/boot/efi", None),
+            ],
+        };
+        let out = retarget_day(&day, &part_of(), &mounts()).unwrap();
+        let cap = |n: &str| out.sources.iter().find(|s| s.name == n).unwrap().captured.clone();
+        assert_eq!(cap("gpt"), "/dev/nvme0n1"); // bare-metal untouched
+        assert_eq!(cap("rootfs"), "/mnt/keel-c.bbb");
+        assert_eq!(cap("home"), "/mnt/keel-c.bbb/@home");
+        assert_eq!(cap("efi"), "/mnt/keel-c.aaa");
+    }
+
+    #[test]
+    fn parse_subvol_oids_reused_for_redefault() {
+        // the redefault fixup leans on stage (c)'s parser — pin the shape
+        let oids = provision::parse_subvol_oids("ID 256 gen 45 top level 5 path @\nID 257 gen 46 top level 5 path @home");
+        assert_eq!(oids.get("@"), Some(&256));
+        assert_eq!(oids.get("@home"), Some(&257));
+    }
+
+    // silence unused-import warnings for test-only helpers
+    #[allow(dead_code)]
+    fn _unused() {
+        let _ = MMethod::default();
+        let _ = NativeMethod {
+            engine: String::new(),
+            ok: false,
+            payload: None,
+            payload_present: false,
+            repo: None,
+            archive: None,
+            snapshot: None,
+            error: None,
+            raw_bytes: None,
+        };
+    }
+}

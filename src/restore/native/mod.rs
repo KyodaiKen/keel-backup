@@ -17,6 +17,7 @@ use super::model::{MManifest, MMethod, MSource};
 pub(crate) mod dryrun;
 pub(crate) mod exec;
 pub(crate) mod provision;
+pub(crate) mod provision_content;
 
 /// Engine preference for the default method pick: the generator's order
 /// (btrfs-send > squashfs > tar, see `gen::collect`) extended with borg
@@ -90,6 +91,13 @@ pub(crate) struct NativeSource {
     pub(crate) methods: Vec<NativeMethod>,
     /// Bare-metal item (gpt/efi): RESTORE.sh territory, nothing native.
     pub(crate) bare_metal: bool,
+    /// True for the ESP source (captured `/boot/efi`): vfat cannot hold
+    /// xattrs (the policy's genfscon synthesizes dosfs_t), so its tar
+    /// extract keeps the defaults. Computed at LOAD time from the captured
+    /// path — stage (d) rewrites `captured` into mount paths, so an
+    /// on-the-fly comparison would lose the flag (field bug class:
+    /// --xattrs-include='*' on vfat spams a per-file ENOTSUP warning).
+    pub(crate) esp: bool,
 }
 
 impl NativeSource {
@@ -166,6 +174,7 @@ fn load_source(day_dir: &Path, s: &MSource) -> NativeSource {
         subvol: s.subvol.clone(),
         methods,
         bare_metal,
+        esp: s.source.trim_end_matches('/') == "/boot/efi",
     }
 }
 

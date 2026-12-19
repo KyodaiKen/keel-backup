@@ -351,7 +351,7 @@ fn is_fat_serial(u: &str) -> bool {
 /// The partition device node for partition `num` on `disk`: nvme-style
 /// `<disk>p<N>` first, then sda-style `<disk><N>`. After sfdisk + partprobe
 /// + the settle sleep both candidates are real nodes when they exist.
-fn resolve_part_disk(disk: &Path, num: u32) -> Result<PathBuf> {
+pub(crate) fn resolve_part_disk(disk: &Path, num: u32) -> Result<PathBuf> {
     // Kernel naming: loop + nvme/mmc disks get the `pN` suffix APPENDED to
     // the disk name (/dev/loop0p1, /dev/nvme0n1p1); plain SCSI/SATA/USB
     // disks get a bare N (/dev/sda1). String-concat both — NEVER
@@ -384,7 +384,7 @@ fn wipe_argv(disk: &str) -> Vec<String> {
     vec!["wipefs".into(), "-a".into(), disk.into()]
 }
 
-fn run_must(argv: &[&str], what: &str) -> Result<()> {
+pub(crate) fn run_must(argv: &[&str], what: &str) -> Result<()> {
     let (cmd, args) = argv.split_first().context("empty command")?;
     let st = Command::new(cmd).args(args).status().with_context(|| format!("spawning {what}"))?;
     if !st.success() {
@@ -721,7 +721,6 @@ mod tests {
         assert!(fits(0, None), "unknown captured size never gates");
     }
 
-    #[test]
     #[test]
     fn wipe_argv_carries_the_disk() {
         assert_eq!(wipe_argv("/dev/loop0"), vec!["wipefs", "-a", "/dev/loop0"]);

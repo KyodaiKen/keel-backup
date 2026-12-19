@@ -156,7 +156,7 @@ fn build_steps(day: &NativeDay, opts: &NativeOpts) -> Result<Vec<Step>> {
             archive: m.archive.clone(),
             strip: crate::restore::model::borg_strip_components(&src.kind, m.snapshot.as_deref()),
             raw_total: m.raw_bytes,
-            esp: src.captured.trim_end_matches('/') == "/boot/efi",
+            esp: src.esp,
         });
     }
     Ok(steps)
@@ -229,7 +229,7 @@ fn build_steps_selected(day: &NativeDay, sel: &[dryrun::SelectedSource]) -> Resu
             archive: m.archive.clone(),
             strip: crate::restore::model::borg_strip_components(&src.kind, m.snapshot.as_deref()),
             raw_total: m.raw_bytes,
-            esp: src.captured.trim_end_matches('/') == "/boot/efi",
+            esp: src.esp,
         });
     }
     Ok(steps)
