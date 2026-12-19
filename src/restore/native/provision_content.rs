@@ -195,11 +195,13 @@ fn retarget_for(
     src: &NativeSource,
     part: u32,
     mounts: &BTreeMap<u32, PathBuf>,
+    selection: Option<&[super::dryrun::SelectedSource]>,
 ) -> Result<PathBuf> {
-    let btrfs_send = src
-        .preferred_method()
-        .map(|m| m.engine == "btrfs-send")
-        .unwrap_or(false);
+    // The engine the executor will ACTUALLY run (selection override wins —
+    // see `effective_engine`). MUST match the placeholder-delete loop +
+    // build_steps_selection or the placeholder handling diverges from the
+    // restore (Kyo field report 2026-12-20).
+    let btrfs_send = effective_engine(src, selection).as_deref() == Some("btrfs-send");
     if btrfs_send {
         return mounts
             .get(&part)
@@ -215,6 +217,7 @@ fn retarget_day(
     day: &NativeDay,
     part_of: &BTreeMap<String, u32>,
     mounts: &BTreeMap<u32, PathBuf>,
+    selection: Option<&[super::dryrun::SelectedSource]>,
 ) -> Result<NativeDay> {
     let mut out = day.clone();
     for src in &mut out.sources {
@@ -222,9 +225,41 @@ fn retarget_day(
             continue;
         }
         let Some(part) = part_of.get(&src.name).copied() else { continue };
-        src.captured = retarget_for(src, part, mounts)?.display().to_string();
+        src.captured = retarget_for(src, part, mounts, selection)?.display().to_string();
     }
     Ok(out)
+}
+
+/// The engine the executor will ACTUALLY run for `src`: the SELECTION's
+/// per-source method override when the source is selected with one
+/// (`build_steps_selection` resolves exactly that — "not the preferred
+/// pick"), else the preferred method. The placeholder-delete loop and
+/// `retarget_for` MUST agree with the executor's choice: they used
+/// `preferred_method()` alone, which diverged whenever the selection
+/// overrode a source's method. Kyo field report 2026-12-20: rootfs was
+/// selected as squashfs while its preferred method is btrfs-send — the
+/// delete loop removed the `@` placeholder and retarget sent rootfs to the
+/// FS top, but the squashfs step extracted into the FS top, so `@` never
+/// existed and finalize's `mount -o subvol=@` failed with "'@' is not a
+/// valid subvolume".
+fn effective_engine(
+    src: &NativeSource,
+    selection: Option<&[super::dryrun::SelectedSource]>,
+) -> Option<String> {
+    if let Some(sel) = selection {
+        if let Some(entry) = sel.iter().find(|s| s.name == src.name) {
+            // Honour the selection's method when the source actually has it
+            // restorable (mirrors build_steps_selection's lookup + bail).
+            if src
+                .methods
+                .iter()
+                .any(|m| m.engine == entry.method && m.restorable())
+            {
+                return Some(entry.method.clone());
+            }
+        }
+    }
+    src.preferred_method().map(|m| m.engine.clone())
 }
 
 /// Delete a stage-(c) pre-created subvolume before a btrfs-send step runs:
@@ -656,8 +691,15 @@ pub(crate) fn run_content(
         if src.bare_metal {
             continue;
         }
-        let Some(m) = src.preferred_method() else { continue };
-        if m.engine != "btrfs-send" {
+        // The engine the executor will ACTUALLY run — the selection's method
+        // override wins (matches retarget_for + build_steps_selection; Kyo
+        // field report 2026-12-20). Only a REAL btrfs-send receive collides
+        // with the placeholder, so a source the selection downgraded to
+        // squashfs/tar/borg must NOT have its placeholder deleted.
+        let Some(engine) = effective_engine(src, selection.as_deref()) else {
+            continue;
+        };
+        if engine != "btrfs-send" {
             continue;
         }
         let Some(sv) = src.subvol.as_deref().filter(|x| !x.is_empty()) else { continue };
@@ -676,7 +718,7 @@ pub(crate) fn run_content(
     // is NOT complete anymore — off-disk sources were pruned above, so the
     // selection must carry no entry they name (filtered pre-wipe in
     // cmd_restore_baremetal, and again before the retain).
-    let retargeted = retarget_day(&day, &part_of, &mounts)?;
+    let retargeted = retarget_day(&day, &part_of, &mounts, selection.as_deref())?;
     let opts = super::dryrun::NativeOpts { target_dir: None, source: None, method: None, selection };
     let prepared = super::exec::prepare(&retargeted, &opts)?;
     prepared.announce();
@@ -1076,14 +1118,14 @@ mod tests {
         // <top>/<sv> would nest the subvol one level too deep, because
         // probe_target recreates the deleted placeholder as a plain dir.
         let s = nsrc_m("home", "/home", Some("@home"), "btrfs-send");
-        let t = retarget_for(&s, 2, &mounts()).unwrap();
+        let t = retarget_for(&s, 2, &mounts(), None).unwrap();
         assert_eq!(t, PathBuf::from("/mnt/keel-c.bbb"));
     }
 
     #[test]
     fn retarget_for_btrfs_send_root_still_at_fs_top() {
         let s = nsrc_m("rootfs", "/", Some("@"), "btrfs-send");
-        let t = retarget_for(&s, 2, &mounts()).unwrap();
+        let t = retarget_for(&s, 2, &mounts(), None).unwrap();
         assert_eq!(t, PathBuf::from("/mnt/keel-c.bbb"));
     }
 
@@ -1091,15 +1133,50 @@ mod tests {
     fn retarget_for_packaged_subvol_lands_in_layout_dir() {
         // squashfs/tar/borg extract INTO the stage-(c) placeholder.
         let s = nsrc_m("home", "/home", Some("@home"), "squashfs");
-        let t = retarget_for(&s, 2, &mounts()).unwrap();
+        let t = retarget_for(&s, 2, &mounts(), None).unwrap();
         assert_eq!(t, PathBuf::from("/mnt/keel-c.bbb/@home"));
     }
 
     #[test]
     fn retarget_for_btrfs_send_without_subvol_lands_at_fs_top() {
         let s = nsrc_m("var_lib_portables", "/var/lib/portables", None, "btrfs-send");
-        let t = retarget_for(&s, 2, &mounts()).unwrap();
+        let t = retarget_for(&s, 2, &mounts(), None).unwrap();
         assert_eq!(t, PathBuf::from("/mnt/keel-c.bbb"));
+    }
+
+    #[test]
+    fn retarget_for_selection_override_follows_executor_engine() {
+        // Kyo field report 2026-12-20 (lab-pc): rootfs selected as squashfs
+        // while its preferred method is btrfs-send — retarget MUST follow
+        // the SELECTION (what build_steps_selection runs), not preferred_method.
+        // squashfs-selected root → layout dir (extract into placeholder);
+        // btrfs-send-selected home → FS top (receive + rename).
+        use crate::restore::native::dryrun::SelectedSource;
+        let mut s = nsrc_m("rootfs", "/", Some("@"), "btrfs-send");
+        s.methods.push(NativeMethod {
+            engine: "squashfs".into(),
+            ok: true,
+            payload: Some(PathBuf::from("/day/root.squashfs")),
+            payload_present: true,
+            repo: None,
+            archive: None,
+            snapshot: None,
+            error: None,
+            raw_bytes: None,
+        });
+        // preferred_method() = btrfs-send (ENGINE_ORDER first) — but the
+        // selection says squashfs → retarget must land in the layout dir.
+        let sel = vec![SelectedSource { name: "rootfs".into(), method: "squashfs".into(), target: None }];
+        let t = retarget_for(&s, 2, &mounts(), Some(&sel)).unwrap();
+        assert_eq!(t, PathBuf::from("/mnt/keel-c.bbb/@"), "selection override must win");
+        // No selection → preferred method (btrfs-send) → FS top.
+        let t2 = retarget_for(&s, 2, &mounts(), None).unwrap();
+        assert_eq!(t2, PathBuf::from("/mnt/keel-c.bbb"));
+        // Selection naming a source NOT in the day / unknown method → falls
+        // back to preferred (build_steps_selection bails later on unknown).
+        let sel2 = vec![SelectedSource { name: "other".into(), method: "tar".into(), target: None }];
+        let t3 = retarget_for(&s, 2, &mounts(), Some(&sel2)).unwrap();
+        assert_eq!(t3, PathBuf::from("/mnt/keel-c.bbb"));
     }
 
     // default_subvol_path: pure parse of `btrfs subvolume get-default`
@@ -1150,7 +1227,7 @@ mod tests {
                 nsrc("efi", "/boot/efi", None),
             ],
         };
-        let out = retarget_day(&day, &part_of(), &mounts()).unwrap();
+        let out = retarget_day(&day, &part_of(), &mounts(), None).unwrap();
         let cap = |n: &str| out.sources.iter().find(|s| s.name == n).unwrap().captured.clone();
         assert_eq!(cap("gpt"), "/dev/nvme0n1"); // bare-metal untouched
         // Root WITH a named subvol → the layout dir (packaged engines
