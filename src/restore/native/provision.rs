@@ -30,6 +30,7 @@
 //! picker land on top of this module.
 
 use std::collections::BTreeMap;
+use std::fs;
 use std::io::IsTerminal as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -587,8 +588,21 @@ pub(crate) fn run_subvol_layout(disk: &Path, subvols: &[SubvolSpec]) -> Result<(
             );
         }
         let guard = crate::mounts::MountGuard::new(mnt.clone(), true);
-        for name in &names {
+        // Nested subvol names (`@/var/lib/portables`, c832d3a capture side)
+        // need two things: PARENTS FIRST (a nested subvol is created INSIDE
+        // its parent subvol — @ must exist before @/…; Kyo field report
+        // 2026-12-19: `btrfs subvolume create` failed with ENOENT because
+        // the manifest order put the nested name before @) and the parent
+        // DIRECTORY to exist (a fresh FS top has no @/var/lib yet —
+        // `create_dir_all` is a no-op when the parent is already a subvol).
+        let mut ordered: Vec<&str> = names.clone();
+        ordered.sort_by_key(|n| n.matches('/').count());
+        for name in ordered {
             let target = mnt.join(name);
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent)
+                    .with_context(|| format!("creating the parent directory of subvol {name}"))?;
+            }
             run_must(
                 &["btrfs", "subvolume", "create", &target.display().to_string()],
                 &format!("btrfs subvolume create {name}"),

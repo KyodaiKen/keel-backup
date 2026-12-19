@@ -63,6 +63,7 @@
 //! picker land on top of this module.
 
 use std::collections::BTreeMap;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -691,12 +692,23 @@ fn ensure_subvol_layout(disk: &Path, spec: &provision::ProvisionSpec) -> Result<
                     .collect()
             })
             .unwrap_or_default();
-        for name in &names {
+        // Same nested-subvol handling as stage (c)'s run_subvol_layout:
+        // parents first, parent directory created before the create call
+        // (Kyo field report 2026-12-19: `@/var/lib/portables` died with
+        // ENOENT on a fresh FS top — no parent dir existed).
+        let mut ordered: Vec<&str> = names.clone();
+        ordered.sort_by_key(|n| n.matches('/').count());
+        for name in ordered {
             if existing.iter().any(|e| e == name) {
                 continue;
             }
+            let target = mnt.join(name);
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent)
+                    .with_context(|| format!("creating the parent directory of subvol {name}"))?;
+            }
             provision::run_must(
-                &["btrfs", "subvolume", "create", &mnt.join(name).display().to_string()],
+                &["btrfs", "subvolume", "create", &target.display().to_string()],
                 &format!("btrfs subvolume create {name}"),
             )?;
             println!("  ✔ subvol {name} (on {})", dev.display());

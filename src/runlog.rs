@@ -218,6 +218,14 @@ impl RunLog {
         }
     }
 
+    /// The two log file paths (local first, dest second) — for the
+    /// "where is my log" visibility note (Kyo 2026-12-19: a restore run
+    /// left no log ANYWHERE he could find; the paths now ride the event
+    /// stream into the TUI log panel so they are impossible to miss).
+    pub fn paths(&self) -> (Option<&Path>, Option<&Path>) {
+        (self.local_path.as_deref(), self.dest_path.as_deref())
+    }
+
     /// Non-event detail line (engine argv, prompt decisions, failures).
     pub fn note(&mut self, s: &str) {
         let line = format!("[{}] · {s}", ts());

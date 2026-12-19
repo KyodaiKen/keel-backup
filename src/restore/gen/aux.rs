@@ -34,7 +34,7 @@ pub(crate) fn bash_aux(ctx: &GenCtx) -> String {
                         _ => format!("keel_pv \"{artifact}\" | zstd -dc | tar -x -C \"$AUXMNT/{subvol}\" --numeric-owner --xattrs --xattrs-include='*'"),
                     };
                     aux.push_str(&format!(
-                        "if [ -f \"{art}\" ]; then\n    say \"placing {name} ({src}) as subvolume '{sv}' ({eng} image)\"\n    AUXMNT=/mnt/keel-aux\n    mkdir -p \"$AUXMNT\"\n    mount -o subvolid=5 \"${{DISK}}p{rootnum}\" \"$AUXMNT\"\n    btrfs subvolume create \"$AUXMNT/{sv}\"\n    {unpack}\n    umount \"$AUXMNT\" && rm -rf \"$AUXMNT\"\nelse\n    echo \"  (no {eng} capture for {name} — skipped)\"\nfi\n",
+                        "if [ -f \"{art}\" ]; then\n    say \"placing {name} ({src}) as subvolume '{sv}' ({eng} image)\"\n    AUXMNT=/mnt/keel-aux\n    mkdir -p \"$AUXMNT\"\n    mount -o subvolid=5 \"${{DISK}}p{rootnum}\" \"$AUXMNT\"\n    mkdir -p \"$AUXMNT/{sv}\"\n    btrfs subvolume create \"$AUXMNT/{sv}\"\n    {unpack}\n    umount \"$AUXMNT\" && rm -rf \"$AUXMNT\"\nelse\n    echo \"  (no {eng} capture for {name} — skipped)\"\nfi\n",
                         art = artifact, name = name, src = source, sv = subvol, eng = engine, unpack = unpack, rootnum = ctx.root_num
                     ));
                 }
@@ -63,7 +63,7 @@ pub(crate) fn bash_aux(ctx: &GenCtx) -> String {
                         // (a bare `$mountpt` expands to empty at runtime).
                         let place = match subvol {
                             Some(sv) => format!(
-                                "        btrfs subvolume create \"{mountpt}/{sv}\"\n        {}",
+                                "        mkdir -p \"{mountpt}/{sv}\"\n        btrfs subvolume create \"{mountpt}/{sv}\"\n        {}",
                                 unpack(format!("{mountpt}/{sv}"))
                             ),
                             None => format!("        {}", unpack(mountpt.clone())),
@@ -255,6 +255,7 @@ say "placing {name} ({source}) as subvolume '{subvol}' (borg archive)"
 AUXMNT=/mnt/keel-aux
 mkdir -p "$AUXMNT"
 mount -o subvolid=5 "${DISK}p{rootnum}" "$AUXMNT"
+mkdir -p "$AUXMNT/{subvol}"
 btrfs subvolume create "$AUXMNT/{subvol}"
 keel_borg_place "{repo}" "{archive}" {strip} "$AUXMNT/{subvol}"
 umount "$AUXMNT" && rm -rf "$AUXMNT"
@@ -284,7 +285,7 @@ umount "$AUXMNT" && rm -rf "$AUXMNT"
                     // the tree's contents unpack straight into the FS top.
                     let place = match subvol {
                         Some(sv) => format!(
-                            "    btrfs subvolume create \"{mountpt}/{sv}\"\n    keel_borg_place \"{repo}\" \"{archive}\" {strip} \"{mountpt}/{sv}\"",
+                            "    mkdir -p \"{mountpt}/{sv}\"\n    btrfs subvolume create \"{mountpt}/{sv}\"\n    keel_borg_place \"{repo}\" \"{archive}\" {strip} \"{mountpt}/{sv}\"",
                             mountpt = mountpt, sv = sv, repo = repo, archive = archive,
                             strip = strip.to_string(),
                         ),

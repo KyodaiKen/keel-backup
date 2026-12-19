@@ -99,7 +99,7 @@ mount -o subvolid=5 \"${{DISK}}p{rootnum}\" \"$MROOT\"
             // grub regeneration, no /.autorelabel) and FINISH's umount
             // found "not mounted" while its children sat on the tree.
             let topmnt = format!(
-                "TOPMNT=/mnt/keel-top\nmkdir -p \"$TOPMNT\"\nmount -o subvolid=5 \"${{DISK}}p{rootnum}\" \"$TOPMNT\"\nbtrfs subvolume create \"$TOPMNT/{sv}\"\n",
+                "TOPMNT=/mnt/keel-top\nmkdir -p \"$TOPMNT\"\nmount -o subvolid=5 \"${{DISK}}p{rootnum}\" \"$TOPMNT\"\nmkdir -p \"$TOPMNT/{sv}\"\nbtrfs subvolume create \"$TOPMNT/{sv}\"\n",
                 sv = sv,
                 rootnum = ctx.root_num,
             );
@@ -211,6 +211,7 @@ say \"restoring the operating system onto ${{DISK}}p{rootnum} (btrfs subvolume '
 TOPMNT=/mnt/keel-top
 mkdir -p \"$TOPMNT\"
 mount -o subvolid=5 \"${{DISK}}p{rootnum}\" \"$TOPMNT\"
+mkdir -p \"$TOPMNT/{sv}\"
 btrfs subvolume create \"$TOPMNT/{sv}\"
 {mount_os}
 umount \"$TOPMNT\" && rm -rf \"$TOPMNT\"

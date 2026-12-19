@@ -378,6 +378,7 @@ fn cmd_restore_baremetal(
     disk: &std::path::Path,
     a: &RestoreArgs,
     runlog: &std::sync::Arc<std::sync::Mutex<runlog::RunLog>>,
+    dest_log_err: Option<&str>,
 ) -> Result<()> {
     let nd = restore::native::load_day(day)?;
     let spec = restore::native::provision::load(day)?.context(
@@ -466,6 +467,10 @@ fn cmd_restore_baremetal(
         ));
         let sink = runlog::wrap(sink, runlog.clone());
         crate::plan::emit(&sink, &crate::plan::RunEvent::DayDir(day.display().to_string()));
+        // Log-path visibility (Kyo 2026-12-19): NAME both log files on the
+        // event stream — the TUI renders the note, the wrap writes it into
+        // the logs themselves. No more "where is my log?".
+        note_log_paths(&sink, runlog, dest_log_err);
         Some(sink)
     } else {
         None
@@ -505,6 +510,11 @@ fn cmd_restore_native(a: &RestoreArgs) -> Result<()> {
     // (uncopyable). Same two files as capture: /var/log/keel +
     // <day>/keel-run.log. Best effort — never fails a run.
     let runlog = runlog::begin(a.profile.map(std::path::Path::new), false, a.json_events);
+    // Did the day-dir log open? (Kyo 2026-12-19: "a log is STILL not
+    // created anywhere" — the restore child now NAMES both log files on
+    // the event stream, so their whereabouts are visible in the TUI log
+    // panel instead of a stderr warning that scrolls away.)
+    let mut dest_log_err: Option<String> = None;
     {
         let mode = if a.baremetal.is_some() {
             "baremetal"
@@ -525,10 +535,11 @@ fn cmd_restore_native(a: &RestoreArgs) -> Result<()> {
             // silently). Never fatal: the run proceeds regardless.
             if let Err(e) = l.open_dest(&day) {
                 eprintln!("warning: restore log could not be written to {e} (source mounted read-only?)");
+                dest_log_err = Some(e);
             }
         }
     }
-    let r = cmd_restore_native_inner(a, day, &runlog);
+    let r = cmd_restore_native_inner(a, day, &runlog, dest_log_err.as_deref());
     if let Err(e) = &r {
         if let Ok(mut l) = runlog.lock() {
             l.note(&format!("RUN FAILED: {e:#}"));
@@ -537,10 +548,40 @@ fn cmd_restore_native(a: &RestoreArgs) -> Result<()> {
     r
 }
 
+/// One Note naming both run-log files (Kyo 2026-12-19: "a log is STILL not
+/// created anywhere" — the restore child now says WHERE its logs are, on
+/// the event stream itself, so the TUI log panel carries the answer).
+fn note_log_paths(
+    sink: &crate::plan::EventArc,
+    runlog: &std::sync::Arc<std::sync::Mutex<runlog::RunLog>>,
+    dest_log_err: Option<&str>,
+) {
+    let l = runlog.lock();
+    let Ok(l) = l else { return };
+    let (lp, dp) = l.paths();
+    let lp = lp.map(|p| p.display().to_string()).unwrap_or_else(|| "(none)".into());
+    match dest_log_err {
+        Some(e) => crate::plan::emit(
+            sink,
+            &crate::plan::RunEvent::Note(format!(
+                "⚠ restore day-dir log could NOT be written ({e}) — only the local log exists: {lp}"
+            )),
+        ),
+        None => {
+            let dp = dp.map(|p| p.display().to_string()).unwrap_or_else(|| "(none)".into());
+            crate::plan::emit(
+                sink,
+                &crate::plan::RunEvent::Note(format!("run log: local {lp} · dest {dp}")),
+            );
+        }
+    }
+}
+
 fn cmd_restore_native_inner(
     a: &RestoreArgs,
     day: std::path::PathBuf,
     runlog: &std::sync::Arc<std::sync::Mutex<runlog::RunLog>>,
+    dest_log_err: Option<&str>,
 ) -> Result<()> {
     // Stage (g): the WHOLE bare-metal pipeline in one invocation — the
     // TUI/ISO front door. Provision (a–c) → content (d) → finalize (e+f).
@@ -548,7 +589,7 @@ fn cmd_restore_native_inner(
     // destructive runs. (--json-events is rejected up front by
     // `validate_restore_flags` — the bare-metal stages stream text.)
     if let Some(disk) = a.baremetal {
-        return cmd_restore_baremetal(&day, disk, a, runlog);
+        return cmd_restore_baremetal(&day, disk, a, runlog, dest_log_err);
     }
     // Bare-metal provisioning mode (stages a+b+c, Kyo's locked design
     // 2026-12-18): --disk wipes the target, recreates the captured GPT
@@ -615,9 +656,18 @@ fn cmd_restore_native_inner(
         ));
         let sink = runlog::wrap(sink, runlog.clone());
         crate::plan::emit(&sink, &crate::plan::RunEvent::DayDir(day.display().to_string()));
+        note_log_paths(&sink, runlog, dest_log_err);
         let prepared = restore::native::exec::prepare(&d, &opts)?;
         prepared.announce();
         return prepared.with_sink(sink).run();
+    }
+    // Plain (non-JSON) path: stdout is free text — print the log paths.
+    {
+        let l = runlog.lock();
+        if let Ok(l) = l {
+            let (lp, dp) = l.paths();
+            println!("run log: local {} · dest {}", lp.map(|p| p.display().to_string()).unwrap_or_else(|| "(none)".into()), dp.map(|p| p.display().to_string()).unwrap_or_else(|| "(none)".into()));
+        }
     }
     let text = restore::native::dryrun::render(&d, &opts)?;
     println!("{text}");
