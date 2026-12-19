@@ -508,8 +508,10 @@ fn cmd_restore_native(a: &RestoreArgs) -> Result<()> {
     // called runlog::begin (only the backup entries did), so restore runs
     // left NO log anywhere and the TUI's stream was the only record
     // (uncopyable). Same two files as capture: /var/log/keel +
-    // <day>/keel-run.log. Best effort — never fails a run.
-    let runlog = runlog::begin(a.profile.map(std::path::Path::new), false, a.json_events);
+    // <day>/keel-restore-run.log (per-kind name, Kyo 2026-12-20).
+    // Best effort — never fails a run.
+    let runlog =
+        runlog::begin(a.profile.map(std::path::Path::new), false, a.json_events, "keel-restore-run.log");
     // Did the day-dir log open? (Kyo 2026-12-19: "a log is STILL not
     // created anywhere" — the restore child now NAMES both log files on
     // the event stream, so their whereabouts are visible in the TUI log

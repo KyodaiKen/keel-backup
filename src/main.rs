@@ -310,10 +310,11 @@ fn cmd_run(profile_ref: Option<&str>, dry_run: bool, yes: bool, json_events: boo
     let (pp, prof) = profile::load(profile_ref)?;
 
     // Persistent run log (Kyo, 2026-12-17): /var/log/keel on THIS machine +
-    // <day>/keel-run.log on the destination. The screen sinks get wrapped
-    // below; the global note() seam carries engine detail (borg argv) and
-    // failure lines. Best effort — never fails a run.
-    let runlog = runlog::begin(Some(pp.as_path()), dry_run, json_events);
+    // <day>/keel-backup-run.log on the destination (per-kind name, Kyo
+    // 2026-12-20). The screen sinks get wrapped below; the global note()
+    // seam carries engine detail (borg argv) and failure lines. Best
+    // effort — never fails a run.
+    let runlog = runlog::begin(Some(pp.as_path()), dry_run, json_events, "keel-backup-run.log");
 
     // #02: nothing referenced + no default profile → keel auto-picked the
     // most recently modified named profile. Make that visible (stderr only —

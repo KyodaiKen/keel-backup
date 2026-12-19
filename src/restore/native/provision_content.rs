@@ -52,17 +52,19 @@
 //!
 //! The btrfs-send collision (stage (c) pre-creates every captured
 //! subvolume; `run_btrfs` renames the received subvolume ONTO the target
-//! name, which fails against the existing empty dir): the pre-created
+//! name, which fails against the existing placeholder): the pre-created
 //! placeholder is DELETED before the btrfs-send step runs (option A, Kyo
 //! 2026-12-19) — for the root source that is `<top>/@`, for a subvol
-//! source its own layout dir. The delete is guarded by an explicit
-//! verified-empty readdir check: a populated target aborts the run instead
-//! of being silently destroyed.
+//! source its own layout dir. Deepest-first (nested placeholders before
+//! ancestors). The delete is guarded by `layout_check`: a placeholder must
+//! be pure stage-(c) layout (empty, or holding only the nested-subvol tree
+//! the layout stage created — Kyo field report 2026-12-20); anything else
+//! aborts the run instead of being silently destroyed.
 //!
 //! Stages (e) ESP + chroot post, (f) NVRAM replay and (g) the TUI disk
 //! picker land on top of this module.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -227,11 +229,12 @@ fn retarget_day(
 
 /// Delete a stage-(c) pre-created subvolume before a btrfs-send step runs:
 /// the receive lands under a generated name and `run_btrfs` renames it ONTO
-/// the manifest subvol name, which fails against the existing empty dir
-/// (the (c)/(d) collision — option A). `btrfs subvolume delete` refuses
-/// non-empty subvolumes, so a populated target aborts the run instead of
-/// being silently destroyed. A missing path (stage (c) never ran, or an
-/// earlier attempt already cleared it) is not an error.
+/// the manifest subvol name, which fails against the existing placeholder
+/// (the (c)/(d) collision — option A). The placeholder must be PURE stage-(c)
+/// layout (`layout_check`) — empty, or holding only the nested-subvol tree
+/// the layout stage itself created — so real data still aborts the run
+/// instead of being silently destroyed. A missing path (stage (c) never ran,
+/// or an earlier attempt already cleared it) is not an error.
 ///
 /// E.0c field bug 2026-12-19: stage (c) ALSO sets `@` as the DEFAULT
 /// subvolume, and btrfs refuses to delete the default subvolume of a
@@ -239,22 +242,19 @@ fn retarget_day(
 /// deletion happens. Re-point the default at the FS top (subvolid 5) first;
 /// the root's `redefault_after` re-points it at the received `@` once the
 /// stream lands.
-fn delete_placeholder_subvol(path: &Path, name: &str) -> Result<()> {
+fn delete_placeholder_subvol(path: &Path, name: &str, expected: &BTreeSet<String>) -> Result<()> {
     if !path.exists() {
         return Ok(());
     }
-    // Verified-empty guard BEFORE the delete: a stage-(c) placeholder is
-    // always empty, so a populated target means something else lives there
-    // — abort the run instead of destroying it (explicit readdir check;
-    // does not lean on `btrfs subvolume delete` semantics).
-    let mut entries = std::fs::read_dir(path)
-        .with_context(|| format!("reading placeholder subvolume {}", path.display()))?;
-    if entries.next().is_some() {
-        bail!(
-            "placeholder subvolume {} is NOT empty — refusing to delete it (stage (c) creates it empty; something else lives there)",
-            path.display()
-        );
-    }
+    // Layout-aware guard BEFORE the delete. A stage-(c) placeholder is no
+    // longer necessarily EMPTY: when the manifest carries subvols nested
+    // under it (root `@` above `@/var/lib/portables` & co — Kyo field
+    // report 2026-12-20, the guard bailed on exactly that), the placeholder
+    // legitimately holds the layout's ancestor directories + empty nested
+    // subvols. `layout_check` tolerates precisely that structure and
+    // refuses anything else — files, unexpected dirs, populated subvols —
+    // so real data is still never destroyed.
+    layout_check(path, name, expected)?;
     // Default-subvol guard (E.0c field bug): btrfs will not delete the
     // default subvolume of a mounted fs. `path` is `<top>/<sv>` (the call
     // site joins the FS-top mount with the manifest subvol), so `top` is
@@ -293,6 +293,41 @@ fn delete_placeholder_subvol(path: &Path, name: &str) -> Result<()> {
         );
     }
     println!("  ✔ cleared placeholder subvolume {} (btrfs-send lands on the name)", path.display());
+    Ok(())
+}
+
+/// Walk a placeholder subvolume's tree and verify it is PURE stage-(c)
+/// layout: every entry is either an expected subvol (`expected` holds the
+/// fs-top-relative manifest subvol paths, e.g. `@`, `@/var/lib/portables`)
+/// or an ancestor directory of one. Expected subvols must themselves be
+/// empty (the receive lands on the name — never delete real data); dirs
+/// recurse under the same rule. Anything else (a file, a stray dir, a
+/// populated subvol) is a refusal. Pure + recursive — unit-tested without
+/// btrfs. `base` is the placeholder's own fs-top-relative path.
+fn layout_check(dir: &Path, base: &str, expected: &BTreeSet<String>) -> Result<()> {
+    let entries = std::fs::read_dir(dir)
+        .with_context(|| format!("reading placeholder subvolume {}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.with_context(|| format!("reading placeholder subvolume {}", dir.display()))?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let rel = format!("{base}/{name}");
+        let ft = entry
+            .file_type()
+            .with_context(|| format!("stat {}", entry.path().display()))?;
+        let is_expected_subvol = expected.contains(&rel);
+        let is_layout_dir = ft.is_dir() && expected.iter().any(|p| p.starts_with(&format!("{rel}/")));
+        if is_expected_subvol || is_layout_dir {
+            // Recurse: an expected subvol must be empty (or pure layout
+            // itself), a layout dir must contain nothing unexpected.
+            layout_check(&entry.path(), &rel, expected)?;
+            continue;
+        }
+        bail!(
+            "placeholder subvolume {} is NOT pure stage-(c) layout — it contains '{}'; refusing to delete it (something else lives there)",
+            dir.display(),
+            name
+        );
+    }
     Ok(())
 }
 
@@ -595,6 +630,25 @@ pub(crate) fn run_content(
     // MANUAL (off-disk) sources leave the pipeline day — their captured
     // paths are LIVE-system paths (see the placement comment above).
     day.sources.retain(|s| s.bare_metal || part_of.contains_key(&s.name));
+    // Expected stage-(c) layout per partition: EVERY captured subvol path
+    // (any method — the layout stage creates them all). The placeholder
+    // guard needs the full picture: root `@` legitimately contains the
+    // nested-subvol tree (`@/var/lib/portables` & co — Kyo field report
+    // 2026-12-20, the old "must be empty" guard bailed on exactly that).
+    let mut expected: BTreeMap<u32, BTreeSet<String>> = BTreeMap::new();
+    for s in &day.sources {
+        let Some(part) = part_of.get(&s.name).copied() else { continue };
+        let Some(sv) = s.subvol.as_deref().filter(|x| !x.is_empty()) else { continue };
+        expected.entry(part).or_default().insert(sv.to_string());
+    }
+    // Deletion victims: the btrfs-send sources whose receive would collide
+    // with a placeholder. The rename target is `<top>/<subvol>` — for the
+    // root source that is `<top>/@` (the stage-(c) default subvol), for a
+    // subvol source its own layout dir. Both must go before the receive
+    // lands. DEEPEST FIRST: nested placeholders are deleted before their
+    // ancestors, so every `btrfs subvolume delete` is a plain empty-subvol
+    // delete — no reliance on btrfs's nested-subvol delete semantics.
+    let mut victims: Vec<(PathBuf, String, usize, u32)> = Vec::new();
     for s in &manifest.entries {
         let Some(part) = part_of.get(&s.name).copied() else { continue };
         let src = day.sources.iter().find(|x| x.name == s.name);
@@ -606,13 +660,15 @@ pub(crate) fn run_content(
         if m.engine != "btrfs-send" {
             continue;
         }
-        // The placeholder the receive would collide with: the rename
-        // target is `<top>/<subvol>` — for the root source that is
-        // `<top>/@` (the stage-(c) default subvol), for a subvol source
-        // its own layout dir. Both must go before the receive lands.
         let Some(sv) = src.subvol.as_deref().filter(|x| !x.is_empty()) else { continue };
         let Some(top) = mounts.get(&part) else { continue };
-        delete_placeholder_subvol(&top.join(sv), sv)?;
+        let depth = sv.matches('/').count();
+        victims.push((top.join(sv), sv.to_string(), depth, part));
+    }
+    victims.sort_by_key(|v| std::cmp::Reverse(v.2));
+    for (path, name, _, part) in &victims {
+        let exp = expected.get(part).cloned().unwrap_or_default();
+        delete_placeholder_subvol(path, name, &exp)?;
     }
 
     // The engine pipeline on the re-pointed day. The selection (stage g)
@@ -1178,5 +1234,98 @@ mod tests {
             error: None,
             raw_bytes: None,
         };
+    }
+}
+
+#[cfg(test)]
+mod layout_check_tests {
+    use super::layout_check;
+    use std::collections::BTreeSet;
+    use std::fs;
+    use std::path::Path;
+
+    fn exp(v: &[&str]) -> BTreeSet<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn mk(p: &Path) {
+        fs::create_dir_all(p).unwrap();
+    }
+
+    /// The Kyo 2026-12-20 field case: root `@` placeholder holding the
+    /// stage-(c) nested-subvol layout (`var/lib/portables`, `var/lib/
+    /// machines`, `.snapshots`) — pure layout, must PASS.
+    #[test]
+    fn nested_subvol_layout_passes() {
+        let tmp = std::env::temp_dir().join(format!("keel-layout-ok-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        mk(&tmp.join("var/lib/portables"));
+        mk(&tmp.join("var/lib/machines"));
+        mk(&tmp.join(".snapshots"));
+        let e = exp(&["@", "@/var/lib/portables", "@/var/lib/machines", "@/.snapshots", "@/home"]);
+        let r = layout_check(&tmp, "@", &e);
+        fs::remove_dir_all(&tmp).ok();
+        assert!(r.is_ok(), "pure stage-(c) layout must pass: {r:?}");
+    }
+
+    #[test]
+    fn empty_placeholder_passes() {
+        let tmp = std::env::temp_dir().join(format!("keel-layout-empty-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        mk(&tmp);
+        let e = exp(&["@", "@/var/lib/portables"]);
+        let r = layout_check(&tmp, "@", &e);
+        fs::remove_dir_all(&tmp).ok();
+        assert!(r.is_ok(), "empty placeholder must pass: {r:?}");
+    }
+
+    #[test]
+    fn stray_file_refused() {
+        let tmp = std::env::temp_dir().join(format!("keel-layout-file-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        mk(&tmp);
+        fs::write(tmp.join("secret.txt"), b"x").unwrap();
+        let e = exp(&["@", "@/var/lib/portables"]);
+        let r = layout_check(&tmp, "@", &e);
+        fs::remove_dir_all(&tmp).ok();
+        assert!(r.is_err(), "a file inside the placeholder must refuse");
+        assert!(r.unwrap_err().to_string().contains("secret.txt"));
+    }
+
+    #[test]
+    fn stray_dir_refused() {
+        let tmp = std::env::temp_dir().join(format!("keel-layout-dir-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        mk(&tmp.join("etc"));
+        let e = exp(&["@", "@/var/lib/portables"]);
+        let r = layout_check(&tmp, "@", &e);
+        fs::remove_dir_all(&tmp).ok();
+        assert!(r.is_err(), "a dir that is not an ancestor of any expected subvol must refuse");
+    }
+
+    #[test]
+    fn populated_expected_subvol_refused() {
+        let tmp = std::env::temp_dir().join(format!("keel-layout-pop-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        mk(&tmp.join("var/lib/portables"));
+        fs::write(tmp.join("var/lib/portables/data.img"), b"x").unwrap();
+        let e = exp(&["@", "@/var/lib/portables"]);
+        let r = layout_check(&tmp, "@", &e);
+        fs::remove_dir_all(&tmp).ok();
+        assert!(r.is_err(), "a populated expected subvol holds real data — must refuse");
+    }
+
+    #[test]
+    fn populated_unexpected_subvol_refused() {
+        let tmp = std::env::temp_dir().join(format!("keel-layout-popu-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        // `var/lib/portables` is NOT in expected → it is a stray dir, and
+        // even empty it refuses; with content it must refuse doubly.
+        mk(&tmp.join("var/lib/portables"));
+        fs::write(tmp.join("var/lib/portables/x"), b"x").unwrap();
+        let e = exp(&["@", "@/machines"]);
+        let r = layout_check(&tmp, "@", &e);
+        fs::remove_dir_all(&tmp).ok();
+        assert!(r.is_err(), "unexpected subtree must refuse");
     }
 }

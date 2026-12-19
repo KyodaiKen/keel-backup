@@ -166,7 +166,7 @@ pub(crate) fn spawn_run(shared: Arc<Mutex<State>>) -> Result<()> {
     // write NO log at all (`sudo keel` + Enter → nothing in /var/log/keel).
     // Open the log here and wrap the TUI's event sink so every event is
     // persisted, exactly like the CLI path.
-    let runlog = runlog::begin(Some(pp.as_path()), false, false);
+    let runlog = runlog::begin(Some(pp.as_path()), false, false, "keel-backup-run.log");
     let s2 = shared.clone();
     let ev: EventArc = Arc::new(Mutex::new(move |e: &RunEvent| {
         if let Ok(mut st) = s2.lock() {

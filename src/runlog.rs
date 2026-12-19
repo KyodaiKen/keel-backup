@@ -5,10 +5,12 @@
 //!      run; the 20 newest are kept, older ones pruned). Fallback when
 //!      /var/log is not writable (non-root / read-only): the XDG state dir
 //!      (`$XDG_STATE_HOME/keel/logs`, else `~/.local/state/keel/logs`).
-//!   2. the destination day dir — `<day>/keel-run.log`, 0600 from birth,
-//!      APPEND mode: several runs on the same day share the log, separated
-//!      by a `=== keel run … ===` banner (the day dir is per local day, like
-//!      the manifest it sits next to).
+//!   2. the destination day dir — `<day>/keel-backup-run.log` (capture)
+//!      or `<day>/keel-restore-run.log` (restore), 0644 from birth, APPEND
+//!      mode: several runs on the same day share the log, separated by a
+//!      `=== keel run … ===` banner (the day dir is per local day, like the
+//!      manifest it sits next to). Per-kind names: Kyo 2026-12-20 — one
+//!      shared `keel-run.log` let the two run kinds overwrite each other.
 //!
 //! Content beyond the screen: UTC timestamps on every line, per-source
 //! elapsed times, engine argv (borg), the plan-build/confirm/failure
@@ -41,6 +43,10 @@ pub struct RunLog {
     local_path: Option<PathBuf>,
     dest: Option<File>,
     dest_path: Option<PathBuf>,
+    /// Destination log file name — `keel-backup-run.log` / `keel-restore-run.log`
+    /// (Kyo 2026-12-20: the shared `keel-run.log` name let capture and
+    /// restore runs overwrite each other's log in the same day dir).
+    dest_name: String,
     banner: String,
     start: Instant,
     dry_run: bool,
@@ -71,8 +77,13 @@ pub fn init_global(log: Arc<Mutex<RunLog>>) {
 /// in-process run (`spawn_run`) so EVERY invocation path persists logs — the
 /// TUI's already-root path used to bypass `cmd_run` entirely and log nothing
 /// (Kyo field report, 2026-12-17).
-pub fn begin(profile: Option<&Path>, dry_run: bool, json_events: bool) -> Arc<Mutex<RunLog>> {
-    let log = Arc::new(Mutex::new(RunLog::open(profile, dry_run, json_events)));
+pub fn begin(
+    profile: Option<&Path>,
+    dry_run: bool,
+    json_events: bool,
+    dest_name: &str,
+) -> Arc<Mutex<RunLog>> {
+    let log = Arc::new(Mutex::new(RunLog::open(profile, dry_run, json_events, dest_name)));
     init_global(log.clone());
     log
 }
@@ -94,13 +105,19 @@ impl RunLog {
     /// Open the local log and write the banner. `profile` is the profile
     /// path as loaded (for the banner only). Never fails: on any I/O error
     /// the RunLog degrades to an in-memory no-op (plus a note attempt).
-    pub fn open(profile: Option<&Path>, dry_run: bool, json_events: bool) -> RunLog {
+    pub fn open(
+        profile: Option<&Path>,
+        dry_run: bool,
+        json_events: bool,
+        dest_name: &str,
+    ) -> RunLog {
         let banner = build_banner(profile, dry_run, json_events);
         let mut log = RunLog {
             local: None,
             local_path: None,
             dest: None,
             dest_path: None,
+            dest_name: dest_name.to_string(),
             banner,
             start: Instant::now(),
             dry_run,
@@ -131,10 +148,15 @@ impl RunLog {
         log
     }
 
-    /// Open (once) the destination copy `<day>/keel-run.log`. Triggered by
-    /// the DayDir event; dry runs never touch the destination. 0600 from
-    /// birth — logs quote paths and notes, and backups are private by
-    /// default. Append mode: same-day runs share the file, banner-separated.
+    /// Open (once) the destination copy `<day>/<dest_name>` (per run kind:
+    /// `keel-backup-run.log` / `keel-restore-run.log` — Kyo 2026-12-20,
+    /// one shared name let capture and restore overwrite each other).
+    /// Triggered by the DayDir event; dry runs never touch the
+    /// destination. 0644 from birth — the log carries paths/notes, no
+    /// secrets, and Kyo needs to READ it from the backup SSD after a
+    /// live-env run (root-owned 0600 was unreadable to him: "I STILL see
+    /// no log anywhere"). Append mode: same-day runs share the file,
+    /// banner-separated.
     ///
     /// Kyo 2026-12-19: the failure is RETURNED (never fatal — a missing
     /// dest log never fails a run), but no longer silent: a restore from a
@@ -145,16 +167,23 @@ impl RunLog {
         if self.dest.is_some() {
             return Ok(());
         }
-        let path = day.join("keel-run.log");
+        let path = day.join(&self.dest_name);
         let mut opts = OpenOptions::new();
         opts.create(true).append(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
+            opts.mode(0o644);
         }
         match opts.open(&path) {
             Ok(mut f) => {
+                // mode() only applies at CREATE time — bump files an
+                // older keel left at 0600 so they stay readable.
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o644));
+                }
                 let sep = format!(
                     "\n=== keel run — {} (pid {}) ===\n{}\n",
                     ts(),
@@ -438,6 +467,7 @@ mod tests {
             local_path: None,
             dest: None,
             dest_path: None,
+            dest_name: "keel-backup-run.log".into(),
             banner: "BANNER".into(),
             start: Instant::now(),
             dry_run: false,
@@ -449,12 +479,12 @@ mod tests {
         log.log_event(&RunEvent::SourceDone { idx: 0, raw: 10, written: 5 });
         log.log_event(&RunEvent::Done);
 
-        let dest = day.join("keel-run.log");
+        let dest = day.join("keel-backup-run.log");
         assert!(dest.is_file(), "dest log created on DayDir");
         #[cfg(unix)]
         {
             let mode = fs::metadata(&dest).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o600, "dest log private from birth, got {mode:o}");
+            assert_eq!(mode, 0o644, "dest log readable from birth (Kyo 2026-12-20), got {mode:o}");
         }
         let body = read(&dest);
         assert!(body.contains("=== keel run —"), "run banner separator");
@@ -469,6 +499,7 @@ mod tests {
         drop(log);
         let mut log2 = RunLog {
             local: None, local_path: None, dest: None, dest_path: None,
+            dest_name: "keel-backup-run.log".into(),
             banner: "BANNER2".into(), start: Instant::now(), dry_run: false,
             src_start: HashMap::new(),
         };
@@ -488,11 +519,12 @@ mod tests {
         fs::create_dir_all(&tmp).unwrap();
         let mut log = RunLog {
             local: None, local_path: None, dest: None, dest_path: None,
+            dest_name: "keel-backup-run.log".into(),
             banner: "B".into(), start: Instant::now(), dry_run: true,
             src_start: HashMap::new(),
         };
         log.log_event(&RunEvent::DayDir(tmp.display().to_string()));
-        assert!(!tmp.join("keel-run.log").exists(), "dry run writes nothing to the destination");
+        assert!(!tmp.join("keel-backup-run.log").exists(), "dry run writes nothing to the destination");
         fs::remove_dir_all(&tmp).ok();
     }
 
@@ -511,6 +543,7 @@ mod tests {
         }));
         let log = Arc::new(Mutex::new(RunLog {
             local: None, local_path: None, dest: None, dest_path: None,
+            dest_name: "keel-backup-run.log".into(),
             banner: "B".into(), start: Instant::now(), dry_run: false,
             src_start: HashMap::new(),
         }));
@@ -562,6 +595,7 @@ mod tests {
                 local_path: None,
                 dest: None,
                 dest_path: None,
+                dest_name: "keel-backup-run.log".into(),
                 banner: "B".into(),
                 start: Instant::now(),
                 dry_run: false,
