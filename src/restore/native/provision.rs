@@ -753,6 +753,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
     fn mkfs_plan_btrfs_ext4_xfs_swap() {
         let s = |fs: &str, label: &str, uuid: &str| MkfsSpec {
             num: 3, fstype: fs.into(), label: label.into(), uuid: uuid.into(),
