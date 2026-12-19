@@ -194,6 +194,13 @@ fn retarget_day(
 /// non-empty subvolumes, so a populated target aborts the run instead of
 /// being silently destroyed. A missing path (stage (c) never ran, or an
 /// earlier attempt already cleared it) is not an error.
+///
+/// E.0c field bug 2026-12-19: stage (c) ALSO sets `@` as the DEFAULT
+/// subvolume, and btrfs refuses to delete the default subvolume of a
+/// mounted fs — "WARNING: not deleting default subvolume", exit 1, and no
+/// deletion happens. Re-point the default at the FS top (subvolid 5) first;
+/// the root's `redefault_after` re-points it at the received `@` once the
+/// stream lands.
 fn delete_placeholder_subvol(path: &Path, name: &str) -> Result<()> {
     if !path.exists() {
         return Ok(());
@@ -210,21 +217,72 @@ fn delete_placeholder_subvol(path: &Path, name: &str) -> Result<()> {
             path.display()
         );
     }
-    let st = Command::new("btrfs")
+    // Default-subvol guard (E.0c field bug): btrfs will not delete the
+    // default subvolume of a mounted fs. `path` is `<top>/<sv>` (the call
+    // site joins the FS-top mount with the manifest subvol), so `top` is
+    // the parent — re-point the default at the FS tree before deleting.
+    let top = path
+        .parent()
+        .with_context(|| format!("placeholder {} has no parent directory", path.display()))?;
+    if is_default_subvol(top, path)? {
+        let st = Command::new("btrfs")
+            .args(["subvolume", "set-default", "5"])
+            .arg(top)
+            .stderr(std::process::Stdio::piped())
+            .status()
+            .context("spawning `btrfs subvolume set-default 5`")?;
+        if !st.success() {
+            bail!(
+                "`btrfs subvolume set-default 5 {}` failed — the placeholder for '{name}' \
+                 is the default subvolume and could not be re-pointed (refusing to delete it)",
+                top.display()
+            );
+        }
+        println!("  ✔ re-pointed default subvol to the FS top — placeholder '{name}' is deletable");
+    }
+    let out = Command::new("btrfs")
         .args(["subvolume", "delete"])
         .arg(path)
-        .stderr(std::process::Stdio::piped())
-        .status()
+        .output()
         .context("spawning `btrfs subvolume delete`")?;
-    if !st.success() {
+    if !out.status.success() {
+        // Surface btrfs's OWN words — the pre-fix message guessed "not
+        // empty" and swallowed the real reason (the default-subvol refusal).
         bail!(
-            "`btrfs subvolume delete {}` failed — the placeholder for '{name}' is not empty \
-             (unexpected: stage (c) creates it empty; refusing to destroy anything)",
-            path.display()
+            "`btrfs subvolume delete {}` failed — btrfs says: {}",
+            path.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
         );
     }
     println!("  ✔ cleared placeholder subvolume {} (btrfs-send lands on the name)", path.display());
     Ok(())
+}
+
+/// Is `path` the default subvolume of the btrfs mounted at `top`?
+/// Runs `btrfs subvolume get-default <top>` and compares the reported
+/// FS-top-relative path with the placeholder's file name. A failing
+/// get-default (no default recorded, unreadable fs) means "not the
+/// default" — there is nothing to re-point.
+fn is_default_subvol(top: &Path, path: &Path) -> Result<bool> {
+    let out = Command::new("btrfs")
+        .args(["subvolume", "get-default"])
+        .arg(top)
+        .output()
+        .context("spawning `btrfs subvolume get-default`")?;
+    if !out.status.success() {
+        return Ok(false);
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let rel = default_subvol_path(&stdout);
+    Ok(rel == Some(path.file_name().and_then(|s| s.to_str()).unwrap_or("")))
+}
+
+/// Pure parse of `btrfs subvolume get-default <top>` stdout: the subvol
+/// path RELATIVE to the FS top (`@`), or `None` when the default is the FS
+/// tree itself ("ID 5 (FS_TREE)" — no path field) or the output is
+/// unparseable. Field-tested 2026-12-19 (lab-pc E.0c).
+fn default_subvol_path(stdout: &str) -> Option<&str> {
+    stdout.split(" path ").nth(1).map(str::trim)
 }
 
 /// Re-point the default subvolume at the received root subvol after the
@@ -718,6 +776,31 @@ mod tests {
         let s = nsrc_m("var_lib_portables", "/var/lib/portables", None, "btrfs-send");
         let t = retarget_for(&s, 2, &mounts()).unwrap();
         assert_eq!(t, PathBuf::from("/mnt/keel-c.bbb"));
+    }
+
+    // default_subvol_path: pure parse of `btrfs subvolume get-default`
+    // stdout (E.0c field bug — real outputs from lab-pc 2026-12-19).
+    #[test]
+    fn default_subvol_path_parses_named_subvol() {
+        assert_eq!(
+            default_subvol_path("ID 256 gen 9 top level 5 path @\n"),
+            Some("@")
+        );
+        assert_eq!(
+            default_subvol_path("ID 260 gen 9 top level 5 path @home"),
+            Some("@home")
+        );
+    }
+
+    #[test]
+    fn default_subvol_path_fs_tree_is_none() {
+        // After `set-default 5`, get-default prints "ID 5 (FS_TREE)" —
+        // no path field → None → "not a placeholder's name" → no re-point.
+        assert_eq!(default_subvol_path("ID 5 (FS_TREE)"), None);
+        assert_eq!(default_subvol_path(""), None);
+        // Deliberately free of the " path " delimiter (an earlier version
+        // of this test said "...path field" and matched the delimiter).
+        assert_eq!(default_subvol_path("command failed: no such subvolume"), None);
     }
 
     #[test]
