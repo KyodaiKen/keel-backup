@@ -437,12 +437,11 @@ pub(crate) fn run_content(day_dir: &Path, disk: &Path, yes: bool) -> Result<()> 
     // subvols are missing. See `ensure_subvol_layout`.
     ensure_subvol_layout(disk, &spec)?;
 
-    // Mount every captured partition at fresh /mnt/keel-c.* points. The
-    // guards are tracked by crate::mounts (Q③ teardown on any exit); they
-    // must outlive this function — the mounts are torn down by the
-    // session's cleanup at process end (mounts::cleanup_all via the
-    // enter_restore_session session), not by a local scope.
-    let mounts = mount_partitions(disk, &spec)?;
+    // Mount every captured partition at fresh /mnt/keel-c.* points.
+    // `_content_guards` is held (never read) purely for its Drop: it keeps
+    // the mounts alive until run_content returns, then Q③-tears them down
+    // on ANY exit path (normal, `?` error, panic). See mount_partitions.
+    let (mounts, _content_guards) = mount_partitions(disk, &spec)?;
     println!("mounted {} partition(s) for content placement", mounts.len());
 
     // btrfs-send collision: clear the placeholders the layout stage made.
@@ -562,14 +561,16 @@ fn fresh_mount_point() -> Result<PathBuf> {
 
 /// Mount every captured partition (swap — empty fstype — carries no
 /// content: skipped). btrfs partitions mount with `subvolid=5` (the FS
-/// top). Returns partition number → mount point. The MountGuards are
-/// tracked globally (crate::mounts) — the session teardown (Q③) drops
-/// them in reverse order at process end.
+/// top). Returns partition number → mount point, plus the MountGuards.
+/// The caller MUST hold the guards until after the last use of the
+/// mounts: their Drop performs the Q③ teardown (umount + rmdir) on ANY
+/// exit (normal return, `?` error, panic).
 fn mount_partitions(
     disk: &Path,
     spec: &provision::ProvisionSpec,
-) -> Result<BTreeMap<u32, PathBuf>> {
+) -> Result<(BTreeMap<u32, PathBuf>, Vec<crate::mounts::MountGuard>)> {
     let mut mounts: BTreeMap<u32, PathBuf> = BTreeMap::new();
+    let mut guards: Vec<crate::mounts::MountGuard> = Vec::new();
     for m in &spec.mkfs {
         if m.fstype.is_empty() {
             continue; // swap
@@ -598,16 +599,18 @@ fn mount_partitions(
                 String::from_utf8_lossy(&mres.stderr).trim()
             );
         }
-        // Track for the session teardown. The guard value itself is kept
-        // alive in a leaked box on purpose: the mounts must outlive this
-        // function (the engine pipeline runs against them), and the
-        // session's cleanup_all drops them at process end.
+        // Q③: hand the guard back to the caller instead of leaking it —
+        // the caller holds the guards until run_content returns, so their
+        // Drop tears the mounts down on ANY exit. (An earlier version did
+        // `mem::forget` expecting a process-end `cleanup_all`, but
+        // cleanup_all is only wired to the signal handlers, so the normal
+        // exit leaked the mounts — E.0c field finding 2026-12-19.)
         let guard = crate::mounts::MountGuard::new(mnt.clone(), true);
-        std::mem::forget(guard);
+        guards.push(guard);
         println!("  ✔ p{} ({}) mounted at {}", m.num, m.fstype, mnt.display());
         mounts.insert(m.num, mnt);
     }
-    Ok(mounts)
+    Ok((mounts, guards))
 }
 
 #[cfg(test)]
