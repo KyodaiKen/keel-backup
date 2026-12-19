@@ -502,6 +502,7 @@ pub(crate) fn run_content(
     disk: &Path,
     yes: bool,
     selection: Option<Vec<super::dryrun::SelectedSource>>,
+    events: Option<crate::plan::EventArc>,
 ) -> Result<()> {
     if !crate::mounts::is_root() {
         bail!("content re-targeting needs root — re-run with sudo");
@@ -622,6 +623,15 @@ pub(crate) fn run_content(
     let opts = super::dryrun::NativeOpts { target_dir: None, source: None, method: None, selection };
     let prepared = super::exec::prepare(&retargeted, &opts)?;
     prepared.announce();
+    // Increment 2 extension (Kyo field report 2026-12-19): the bare-metal
+    // pipeline attaches the JSON event sink here — the content stage is
+    // the LONG part of a bare-metal run, and the TUI draws the per-source
+    // + run-total bars from these events (capture parity). Standalone
+    // --content (CLI stepping stone) passes None and keeps the text stream.
+    let prepared = match events {
+        Some(sink) => prepared.with_sink(sink),
+        None => prepared,
+    };
     prepared.run()?;
 
     // Default-subvol fixup (btrfs-send root restores only) — skipped

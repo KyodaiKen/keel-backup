@@ -194,13 +194,16 @@ fn validate_restore_flags(a: &RestoreArgs) -> Result<()> {
         bail!("--out is script-mode only (where to write RESTORE.sh)");
     }
     // Increment 2 scope: the JSON event protocol covers the PLAIN native
-    // restore (target-dir/selection). The bare-metal stages stream text
-    // for now — event wiring there is a later increment (the TUI only
-    // passes --json-events for the plain path).
-    if a.json_events
-        && (a.baremetal.is_some() || a.disk.is_some() || a.content.is_some() || a.finalize.is_some())
-    {
-        bail!("--json-events covers the plain native restore — the bare-metal stages stream text for now");
+    // restore (target-dir/selection) AND the bare-metal pipeline (Kyo
+    // field report 2026-12-19: live-env restores force baremetal — he
+    // saw NO bars there; the content stage now carries the sink, so the
+    // TUI draws real per-source + run-total bars). The stage text stream
+    // (provision/finalize printlns) rides along as plain lines — the
+    // TUI's hybrid pump renders non-JSON lines as neutral log lines.
+    // The single-stage modes (--disk/--content/--finalize) still reject
+    // it: they are CLI stepping stones, the TUI never spawns them.
+    if a.json_events && (a.disk.is_some() || a.content.is_some() || a.finalize.is_some()) {
+        bail!("--json-events covers the plain native restore and --baremetal — not the single-stage modes (--disk/--content/--finalize)");
     }
     Ok(())
 }
@@ -370,7 +373,12 @@ pub(crate) fn validate_selection(day: &restore::native::NativeDay, sel: &[restor
 /// pipeline at the failing step (Q③ unmounts everything on any exit);
 /// the remaining steps are the user's call to re-run (each step is
 /// re-runnable).
-fn cmd_restore_baremetal(day: &std::path::Path, disk: &std::path::Path, a: &RestoreArgs) -> Result<()> {
+fn cmd_restore_baremetal(
+    day: &std::path::Path,
+    disk: &std::path::Path,
+    a: &RestoreArgs,
+    runlog: &std::sync::Arc<std::sync::Mutex<runlog::RunLog>>,
+) -> Result<()> {
     let nd = restore::native::load_day(day)?;
     let spec = restore::native::provision::load(day)?.context(
         "this day carries no gpt capture — cannot bare-metal restore (re-run the backup with a gpt source)",
@@ -439,8 +447,32 @@ fn cmd_restore_baremetal(day: &std::path::Path, disk: &std::path::Path, a: &Rest
         }
     }
 
+    // Increment 2 extension (Kyo field report 2026-12-19): the TUI spawns
+    // the bare-metal child with --json-events and draws the bars from it.
+    // The CONTENT stage carries the sink (per-source bars — the long part
+    // of the run); the provision/finalize stage text streams as plain
+    // stdout lines (the TUI's hybrid pump renders them as neutral log
+    // lines — stdout is NOT required to be JSON-clean in this mode).
+    // The sink also feeds the runlog (same wrap as the plain path).
+    let content_events: Option<crate::plan::EventArc> = if a.json_events {
+        let sink: crate::plan::EventArc = std::sync::Arc::new(std::sync::Mutex::new(
+            |e: &crate::plan::RunEvent| {
+                let mut out = std::io::stdout();
+                if let Ok(s) = serde_json::to_string(e) {
+                    let _ = writeln!(out, "{s}");
+                    let _ = out.flush();
+                }
+            },
+        ));
+        let sink = runlog::wrap(sink, runlog.clone());
+        crate::plan::emit(&sink, &crate::plan::RunEvent::DayDir(day.display().to_string()));
+        Some(sink)
+    } else {
+        None
+    };
+
     restore::native::provision::run_provision(day, disk, true)?;
-    restore::native::provision_content::run_content(day, disk, true, selection)?;
+    restore::native::provision_content::run_content(day, disk, true, selection, content_events)?;
     restore::native::provision_boot::run_finalize(day, disk, true)?;
     Ok(())
 }
@@ -510,7 +542,7 @@ fn cmd_restore_native_inner(
     // destructive runs. (--json-events is rejected up front by
     // `validate_restore_flags` — the bare-metal stages stream text.)
     if let Some(disk) = a.baremetal {
-        return cmd_restore_baremetal(&day, disk, a);
+        return cmd_restore_baremetal(&day, disk, a, runlog);
     }
     // Bare-metal provisioning mode (stages a+b+c, Kyo's locked design
     // 2026-12-18): --disk wipes the target, recreates the captured GPT
@@ -526,7 +558,7 @@ fn cmd_restore_native_inner(
     // partitions of the provisioned disk and run the engine pipeline into
     // them (btrfs-send placeholders cleared, default subvol re-pointed).
     if let Some(disk) = a.content {
-        return restore::native::provision_content::run_content(&day, disk, a.yes, None);
+        return restore::native::provision_content::run_content(&day, disk, a.yes, None, None);
     }
     // Bare-metal post-provisioning (stage e): mount the restored root +
     // boot/ESP partitions, chroot-rebuild initramfs/boot config, queue the
@@ -687,15 +719,17 @@ mod tests {
     }
 
     #[test]
-    fn json_events_rejects_baremetal_stages() {
-        // --baremetal: rejected up front (the stages stream text for now)
+    fn json_events_allows_baremetal_rejects_step_modes() {
+        // Kyo field report 2026-12-19: live-env restores force baremetal —
+        // the TUI spawns THAT child with --json-events (content-stage
+        // bars). --baremetal must be allowed now.
         let mut a = ra();
         a.native = true;
         a.json_events = true;
         a.baremetal = Some(std::path::Path::new("/dev/null"));
-        let e = validate_restore_flags(&a).unwrap_err();
-        assert!(format!("{e:#}").contains("--json-events"), "{e:#}");
-        // …and every step flag
+        assert!(validate_restore_flags(&a).is_ok(), "--json-events + --baremetal must pass");
+        // …but every single-stage flag still bails (CLI stepping stones;
+        // the TUI never spawns them with events).
         for set in [
             "disk",
             "content",

@@ -73,13 +73,15 @@ pub(crate) fn start_restore(
         .arg("--native");
     if let Some(disk) = &baremetal {
         cmd.arg("--baremetal").arg(disk);
-    } else {
-        // Increment 2 (Kyo 2026-12-19): the plain restore child speaks the
-        // JSON RunEvent protocol — its stdout drives the bars (capture
-        // parity). Baremetal still streams text; its event wiring is a
-        // later increment (the child REJECTS --json-events there).
-        cmd.arg("--json-events");
     }
+    // Increment 2 (Kyo 2026-12-19): the restore child speaks the JSON
+    // RunEvent protocol — its stdout drives the bars (capture parity).
+    // PLAIN: stdout is JSON-clean (events only). BAREMETAL (Kyo field
+    // report: live-env restores force baremetal — no bars was a bug):
+    // the CONTENT stage carries the sink (per-source + run-total bars);
+    // provision/finalize stage text rides along as plain stdout lines —
+    // the hybrid pump renders those as neutral log lines.
+    cmd.arg("--json-events");
     cmd.arg("--yes")
         .arg("--selection")
         .arg(&sel_file);
@@ -144,15 +146,16 @@ pub(crate) fn start_restore(
 
     // stdout routing depends on the mode:
     // - PLAIN restore: the child speaks the JSON RunEvent protocol
-    //   (increment 2) → the bars; stderr = the human text stream.
-    // - BAREMETAL: the child streams plain text on BOTH pipes (it rejects
-    //   --json-events up front — the event wiring is a later increment),
-    //   so stdout must go through the TEXT pump. Routing it through the
-    //   JSON pump turned every provision/content line into a red
+    //   (increment 2) — stdout is JSON-clean → the pure event pump.
+    // - BAREMETAL: the content stage emits events (the bars), while the
+    //   provision/finalize stages stream plain text → the HYBRID pump
+    //   (JSON line = event; anything else = neutral styled log line).
+    //   Routing baremetal stdout through the PURE event pump before the
+    //   content sink existed turned every stage line into red
     //   "non-JSON line" spam (Kyo field report 2026-12-19).
     let s2 = shared.clone();
     let out_join = if baremetal.is_some() {
-        std::thread::spawn(move || pump_child_output(s2, stdout))
+        std::thread::spawn(move || pump_restore_hybrid(s2, stdout))
     } else {
         std::thread::spawn(move || pump_restore_events(s2, stdout))
     };
@@ -201,6 +204,27 @@ fn pump_restore_events(shared: Arc<Mutex<State>>, pipe: impl Read) {
                     ));
                 }
             }
+        }
+    }
+}
+
+/// BAREMETAL stdout pump (Kyo field report 2026-12-19): the child mixes
+/// JSON RunEvents (the content stage's bars) with plain stage text
+/// (provision/finalize printlns). A JSON line is an event → [`apply_event`];
+/// anything else is a NEUTRAL styled log line ([`style_restore_line`]) —
+/// NOT a red protocol violation: in this mode the text stream is expected.
+fn pump_restore_hybrid(shared: Arc<Mutex<State>>, pipe: impl Read) {
+    for line in BufReader::new(pipe).lines() {
+        let Ok(line) = line else { break };
+        if line.trim().is_empty() {
+            continue;
+        }
+        if let Ok(e) = parse_run_event(&line) {
+            if let Ok(mut st) = shared.lock() {
+                apply_event(&mut st, &e);
+            }
+        } else if let Ok(mut st) = shared.lock() {
+            st.events.push(style_restore_line(&line));
         }
     }
 }
@@ -442,6 +466,42 @@ mod tests {
         let text = events_text(&st);
         assert!(text.contains("rootfs"), "{text}");
         assert!(text.contains("non-JSON line"), "{text}");
+    }
+
+    /// Baremetal stdout mixes JSON events (content-stage bars) with plain
+    /// stage text (provision/finalize) — Kyo field report 2026-12-19: the
+    /// text MUST render as neutral log lines, never red protocol spam.
+    #[test]
+    fn pump_restore_hybrid_mixes_events_and_plain_text() {
+        use crate::plan::RunEvent;
+        let st = Arc::new(Mutex::new(State::new(None)));
+        let start = serde_json::to_string(&RunEvent::SourceStart {
+            idx: 0,
+            label: "root".into(),
+            engine: "btrfs-send".into(),
+            out_rel: "/mnt/keel-c.mnt/2/@".into(),
+        })
+        .unwrap();
+        let prog =
+            serde_json::to_string(&RunEvent::Progress { idx: 0, raw: 42, written: 42 }).unwrap();
+        let data = format!("mounted 3 partition(s) for content placement\n{start}\n{prog}\n  SKIP: 'odd' — no placement\n");
+        pump_restore_hybrid(st.clone(), std::io::Cursor::new(data));
+        let st = st.lock().unwrap();
+        // The event drove the bar…
+        assert_eq!(st.bars.get(&0), Some(&(42, 42)));
+        let text = events_text(&st);
+        // …the stage text landed as neutral lines…
+        assert!(text.contains("mounted 3 partition(s)"), "{text}");
+        assert!(text.contains("SKIP: 'odd'"), "{text}");
+        // …and NOTHING was flagged as a protocol violation.
+        assert!(!text.contains("non-JSON line"), "{text}");
+        // The plain stage line carries no red styling.
+        let red = st
+            .events
+            .iter()
+            .filter(|l| l.style.fg == Some(Color::Red))
+            .count();
+        assert_eq!(red, 0, "no red lines in the hybrid pump: {:?}", st.events);
     }
 
     /// Log styling by prefix: the child's status lines get their colours,
