@@ -157,7 +157,9 @@ pub(crate) fn boot_mount_points(
 /// entries are not checked (stage (b) stamps labels too, but the UUID is
 /// the field-proven fstab form).
 pub(crate) fn fstab_uuid_warnings(fstab: &str, disk_uuids: &[String]) -> Vec<String> {
-    let mut out = Vec::new();
+    // One warning per MISSING UUID (not per fstab line — the root fs
+    // typically carries 5-7 subvol entries sharing one UUID).
+    let mut missing: Vec<(String, Vec<String>)> = Vec::new();
     for line in fstab.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -172,14 +174,22 @@ pub(crate) fn fstab_uuid_warnings(fstab: &str, disk_uuids: &[String]) -> Vec<Str
             continue;
         }
         if !disk_uuids.iter().any(|u| u.eq_ignore_ascii_case(uuid)) {
-            out.push(format!(
-                "fstab UUID={uuid} (mount {}) not found on the provisioned disk — \
-                 expected if it lives on another disk, otherwise a stage-(b) stamp may have failed",
-                fields[1]
-            ));
+            match missing.iter_mut().find(|(u, _)| u.eq_ignore_ascii_case(uuid)) {
+                Some((_, mps)) => mps.push(fields[1].to_string()),
+                None => missing.push((uuid.to_string(), vec![fields[1].to_string()])),
+            }
         }
     }
-    out
+    missing
+        .into_iter()
+        .map(|(u, mps)| {
+            format!(
+                "fstab UUID={u} (mounts {}) not found on the provisioned disk — \
+                 expected if it lives on another disk, otherwise a stage-(b) stamp may have failed",
+                mps.join(", ")
+            )
+        })
+        .collect()
 }
 
 /// A fresh `/mnt/keel-f.XXXXXX` mount point (the stage-(e) convention —
@@ -430,12 +440,19 @@ pub(crate) fn run_finalize(day_dir: &Path, disk: &Path, yes: bool) -> Result<()>
     let _run_guard = crate::mounts::MountGuard::new(run_t, true);
 
     // --- The chroot ------------------------------------------------------
-    // The restored system's own shell (usrmerge: /usr/bin/sh; the /bin/sh
-    // fallback covers pre-usrmerge trees). Stdio stays inherited — the
-    // rebuild is slow and per-kernel progress matters.
-    let sh = [root_mnt.join("usr/bin/sh"), root_mnt.join("bin/sh")]
-        .into_iter()
-        .find(|p| p.is_file());
+    // The restored system's own shell — chroot resolves the command INSIDE
+    // the new root, so pass the IN-TREE path (/usr/bin/sh, usrmerge; the
+    // /bin/sh fallback covers pre-usrmerge trees). Passing the host-side
+    // absolute path would be looked up inside the chroot and fail with
+    // 127 (field bug, first --finalize run 2026-12-19). Stdio stays
+    // inherited — the rebuild is slow and per-kernel progress matters.
+    let sh = if root_mnt.join("usr/bin/sh").is_file() {
+        Some("/usr/bin/sh")
+    } else if root_mnt.join("bin/sh").is_file() {
+        Some("/bin/sh")
+    } else {
+        None
+    };
     let mut chroot_ok = false;
     match sh {
         Some(sh) => {
@@ -477,7 +494,11 @@ pub(crate) fn run_finalize(day_dir: &Path, disk: &Path, yes: bool) -> Result<()>
     }
 
     println!();
-    println!("post-provisioning complete — {disk:?} carries the restored system.");
+    if chroot_ok {
+        println!("post-provisioning complete — {disk:?} carries the restored system.");
+    } else {
+        println!("post-provisioning finished WITH WARNINGS — the chroot rebuild did NOT complete; the system may not boot until initramfs/boot config are fixed by hand.");
+    }
     println!("next bare-metal stages: (f) NVRAM replay, (g) TUI flow.");
     Ok(())
 }
@@ -604,6 +625,17 @@ swap\tswap\tswap\t-\t-\t-
         let w = fstab_uuid_warnings(fstab, &uuids);
         assert_eq!(w.len(), 1, "only the missing UUID warns: {w:?}");
         assert!(w[0].contains("deadbeef") && w[0].contains("/srv"), "{}", w[0]);
+    }
+
+    #[test]
+    fn fstab_check_dedups_per_uuid() {
+        // The root fs carries several subvol entries sharing one UUID —
+        // ONE warning listing all the mounts (field run 2026-12-19: seven
+        // identical lines for one missing UUID was noise).
+        let fstab = "UUID=aaa\t/\tbtrfs\tsubvol=@\t0 0\nUUID=aaa\t/home\tbtrfs\tsubvol=@home\t0 0\nUUID=aaa\t/srv\tbtrfs\tsubvol=@srv\t0 0\n";
+        let w = fstab_uuid_warnings(fstab, &[]);
+        assert_eq!(w.len(), 1, "one warning per missing UUID: {w:?}");
+        assert!(w[0].contains("/, /home, /srv"), "mounts listed together: {}", w[0]);
     }
 
     #[test]
