@@ -6,7 +6,7 @@
 use anyhow::{bail, Context, Result};
 use std::io::{IsTerminal as _, Write as _};
 
-use crate::{mounts, profile, restore};
+use crate::{mounts, profile, restore, runlog};
 
 /// One `keel restore` invocation — day scan, script mode (default) or native.
 pub(crate) struct RestoreArgs<'a> {
@@ -374,6 +374,39 @@ fn cmd_restore_native(a: &RestoreArgs) -> Result<()> {
         Some(d) => resolve_day_dir(d)?,
         None => resolve_day_dir(&std::env::current_dir().context("no --day given and no cwd")?)?,
     };
+    // b1 (Kyo 2026-12-19): persistent run log — the restore path never
+    // called runlog::begin (only the backup entries did), so restore runs
+    // left NO log anywhere and the TUI's stream was the only record
+    // (uncopyable). Same two files as capture: /var/log/keel +
+    // <day>/keel-run.log. Best effort — never fails a run.
+    let runlog = runlog::begin(a.profile.map(std::path::Path::new), false, false);
+    {
+        let mode = if a.baremetal.is_some() {
+            "baremetal"
+        } else if a.disk.is_some() {
+            "provision"
+        } else if a.content.is_some() {
+            "content"
+        } else if a.finalize.is_some() {
+            "finalize"
+        } else {
+            "native"
+        };
+        if let Ok(mut l) = runlog.lock() {
+            l.note(&format!("RESTORE mode: {mode} — day {}", day.display()));
+            l.open_dest(&day);
+        }
+    }
+    let r = cmd_restore_native_inner(a, day);
+    if let Err(e) = &r {
+        if let Ok(mut l) = runlog.lock() {
+            l.note(&format!("RUN FAILED: {e:#}"));
+        }
+    }
+    r
+}
+
+fn cmd_restore_native_inner(a: &RestoreArgs, day: std::path::PathBuf) -> Result<()> {
     // Stage (g): the WHOLE bare-metal pipeline in one invocation — the
     // TUI/ISO front door. Provision (a–c) → content (d) → finalize (e+f).
     // The selection is validated against the day BEFORE anything

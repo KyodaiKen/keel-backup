@@ -287,7 +287,7 @@ fn fmt_event(e: &RunEvent) -> Option<String> {
     Some(body)
 }
 
-fn hum_dur(el: Duration) -> String {
+pub(crate) fn hum_dur(el: Duration) -> String {
     let s = el.as_secs();
     if s < 60 {
         format!("{s}s")

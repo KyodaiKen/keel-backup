@@ -3,6 +3,7 @@
 //! module overview; `runners.rs` holds the engine commands.
 
 use std::path::Path;
+use std::time::Instant;
 
 use anyhow::{bail, Result};
 use indicatif::MultiProgress;
@@ -10,6 +11,7 @@ use indicatif::MultiProgress;
 use super::runners::{current_uid, run_borg, run_btrfs, run_plain, run_squashfs, run_tar};
 use super::{build_steps, Step};
 use crate::detect::which;
+use crate::runlog::hum_dur;
 use crate::restore::native::dryrun::NativeOpts;
 use crate::restore::native::{DEFERRED_ENGINES, NativeDay};
 
@@ -89,20 +91,40 @@ impl Prepared {
         let mut deferred: Vec<String> = Vec::new();
         let mut failed: Vec<String> = Vec::new();
         let root = self.root;
+        let run_start = Instant::now();
+        let total = self.runnable.len();
 
         for step in &self.deferred {
             let (_, inc) = DEFERRED_ENGINES
                 .iter()
                 .find(|(e, _)| *e == step.engine)
                 .expect("step classified deferred");
-            println!("✘ {} — {}: native execution lands in {inc}", step.name, step.engine);
+            let msg = format!("✘ {} — {}: native execution lands in {inc}", step.name, step.engine);
+            println!("{msg}");
+            crate::runlog::note(&msg);
             deferred.push(step.name.clone());
         }
         for s in &self.skipped {
-            println!("⊘ {} ({}) — skipped: {}", s.name, s.engine, s.reason);
+            let msg = format!("⊘ {} ({}) — skipped: {}", s.name, s.engine, s.reason);
+            println!("{msg}");
+            crate::runlog::note(&msg);
         }
 
-        for step in &self.runnable {
+        for (i, step) in self.runnable.iter().enumerate() {
+            // b1 (Kyo 2026-12-19): per-step start line — the TUI log panel
+            // gets a "now working on X" anchor instead of silence between
+            // status lines (the bars themselves can't draw on a pipe).
+            let start_msg = format!(
+                "▶ [{}/{}] {} ({}) → {}",
+                i + 1,
+                total,
+                step.name,
+                step.engine,
+                step.target.display()
+            );
+            println!("{start_msg}");
+            crate::runlog::note(&start_msg);
+            let t0 = Instant::now();
             let need: &[&str] = match step.engine.as_str() {
                 "tar" => &["zstd", "tar"],
                 "btrfs-send" => &["btrfs", "zstd"],
@@ -112,15 +134,18 @@ impl Prepared {
                 "squashfs" => &["rsync"],
                 "plain" => &["cp"],
                 other => {
-                    let msg = format!("no native command known for engine '{other}'");
-                    println!("✘ {}: {msg}", step.name);
+                    let msg =
+                        format!("✘ {}: no native command known for engine '{other}'", step.name);
+                    println!("{msg}");
+                    crate::runlog::note(&msg);
                     failed.push(step.name.clone());
                     continue;
                 }
             };
             if let Some(t) = need.iter().find(|t| which(t).is_none()) {
-                let msg = format!("required tool '{t}' not found in PATH");
-                println!("✘ {}: {msg}", step.name);
+                let msg = format!("✘ {}: required tool '{t}' not found in PATH", step.name);
+                println!("{msg}");
+                crate::runlog::note(&msg);
                 failed.push(step.name.clone());
                 continue;
             }
@@ -132,12 +157,14 @@ impl Prepared {
                 _ => step.payload.is_none(),
             };
             if payload_missing {
-                let msg = if step.engine == "borg" {
+                let reason = if step.engine == "borg" {
                     "manifest lists no repo/archive for this borg method"
                 } else {
                     "manifest lists no payload for this method"
                 };
-                println!("✘ {}: {msg}", step.name);
+                let msg = format!("✘ {}: {reason}", step.name);
+                println!("{msg}");
+                crate::runlog::note(&msg);
                 failed.push(step.name.clone());
                 continue;
             }
@@ -152,26 +179,41 @@ impl Prepared {
                 "plain" => run_plain(step, &mp),
                 _ => unreachable!("engines filtered above"),
             };
+            let took = hum_dur(t0.elapsed());
             match res {
                 Ok(()) => {
-                    println!("✔ {} ({}) → {}", step.name, step.engine, step.target.display());
+                    let msg = format!(
+                        "✔ {} ({}) → {} · {took}",
+                        step.name,
+                        step.engine,
+                        step.target.display()
+                    );
+                    println!("{msg}");
+                    crate::runlog::note(&msg);
                     done.push(step.name.clone());
                 }
                 Err(e) => {
-                    println!("✘ {}: {e:#}", step.name);
+                    let msg = format!("✘ {}: {e:#} · {took}", step.name);
+                    println!("{msg}");
+                    crate::runlog::note(&msg);
                     failed.push(step.name.clone());
                 }
             }
         }
 
         println!();
-        println!(
+        let summary = format!(
             "restored: {} · deferred: {} · failed: {} · skipped: {}",
             done.len(),
             deferred.len(),
             failed.len(),
             self.skipped.len()
         );
+        println!("{summary}");
+        crate::runlog::note(&format!(
+            "{summary} · RESTORE FINISH — took {}",
+            hum_dur(run_start.elapsed())
+        ));
         if !self.skipped.is_empty() && failed.is_empty() && deferred.is_empty() {
             println!(
                 "hint: the skipped sources need a writable target — re-run as root, \

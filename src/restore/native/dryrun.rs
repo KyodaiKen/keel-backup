@@ -296,8 +296,9 @@ pub(crate) fn render(day: &NativeDay, opts: &NativeOpts) -> Result<String> {
     Ok(out)
 }
 
-/// 1.2 GiB-style size for the dry-run artifact column.
-fn human_bytes(n: u64) -> String {
+/// 1.2 GiB-style size for the dry-run artifact column (shared: the
+/// piped-mode progress lines in exec/runners.rs use the same shape).
+pub(crate) fn human_bytes(n: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
     let mut v = n as f64;
     let mut u = 0;

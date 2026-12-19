@@ -3,12 +3,12 @@
 //! (gen/content.rs) and the dry-run renderer — see `mod.rs` for the module
 //! overview.
 
-use std::io::{BufRead, Read, Write};
+use std::io::{IsTerminal as _, Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
@@ -18,6 +18,107 @@ use crate::engine::proc::stderr_text;
 
 /// Spinner frames, same set as `cmd_run`'s bars.
 const TICKS: &str = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏";
+
+/// b1 (Kyo 2026-12-19): when stdout is a PIPE — the TUI's restore child,
+/// CI, `| tee` — indicatif draws NOTHING, so the run looks frozen until the
+/// ✔/✘ status line lands minutes later. These helpers emit throttled
+/// plain-text progress lines instead (the TUI log panel streams them; the
+/// ▸ prefix gets cyan via `style_restore_line`). On a TTY every method is a
+/// no-op — the bars keep drawing as before.
+pub(super) struct LineProgress {
+    piped: bool,
+    label: String,
+    total: Option<u64>,
+    start: Instant,
+    last: Option<Instant>,
+    interval: Duration,
+}
+
+impl LineProgress {
+    /// Byte-counted shape (tar/btrfs/rsync): `total` = the day's raw
+    /// estimate when known, else the line counts up.
+    fn bytes(name: &str, engine: &str, total: Option<u64>) -> Self {
+        Self::with_interval(
+            format!("{name} ({engine})"),
+            total,
+            !std::io::stdout().is_terminal(),
+            Duration::from_secs(2),
+        )
+    }
+    /// Text shape (borg): the tick carries borg's own progress line — no
+    /// byte counter exists on that side.
+    fn text(name: &str, engine: &str) -> Self {
+        Self::with_interval(
+            format!("{name} ({engine})"),
+            None,
+            !std::io::stdout().is_terminal(),
+            Duration::from_secs(2),
+        )
+    }
+    fn with_interval(label: String, total: Option<u64>, piped: bool, interval: Duration) -> Self {
+        LineProgress {
+            piped,
+            label,
+            total,
+            start: Instant::now(),
+            last: None,
+            interval,
+        }
+    }
+    /// Throttled byte tick (call from the runner's poll loop).
+    fn tick(&mut self, raw: u64) {
+        if !self.piped || !self.allow() {
+            return;
+        }
+        let line = fmt_tick(raw, self.total, self.start.elapsed());
+        println!("  ▸ {} — {line}", self.label);
+    }
+    /// Throttled text tick (borg's progress line verbatim).
+    fn tick_text(&mut self, text: &str) {
+        let t = text.trim();
+        if !self.piped || t.is_empty() || !self.allow() {
+            return;
+        }
+        println!("  ▸ {} — {}", self.label, t);
+    }
+    /// Final line (always emitted in piped mode): bytes moved + elapsed.
+    fn finish(&mut self, raw: Option<u64>) {
+        if !self.piped {
+            return;
+        }
+        let took = crate::runlog::hum_dur(self.start.elapsed());
+        let body = match raw {
+            Some(n) => format!("{} in {took}", super::dryrun::human_bytes(n)),
+            None => format!("done in {took}"),
+        };
+        println!("  ▸ {} — {body}", self.label);
+    }
+    fn allow(&mut self) -> bool {
+        let now = Instant::now();
+        if let Some(t) = self.last {
+            if now.duration_since(t) < self.interval {
+                return false;
+            }
+        }
+        self.last = Some(now);
+        true
+    }
+}
+
+/// One progress line body: "4.2 GiB / 15.6 GiB (27%) · 1m 12s" — the total
+/// and percent drop out when the estimate is unknown (count-up). u128 math:
+/// the raw stream can pass a low estimate without overflowing.
+fn fmt_tick(raw: u64, total: Option<u64>, took: Duration) -> String {
+    let r = super::dryrun::human_bytes(raw);
+    let denom = match total.filter(|t| *t > 0) {
+        Some(t) => {
+            let pct = ((raw as u128) * 100 / (t as u128)).min(u128::from(u64::MAX));
+            format!("{} / {} ({}%)", r, super::dryrun::human_bytes(t), pct)
+        }
+        None => r,
+    };
+    format!("{denom} · {}", crate::runlog::hum_dur(took))
+}
 
 /// `zstd -dc <art> | tar -x -C <target> --numeric-owner --xattrs --xattrs-include='*' [--same-owner]`.
 /// The pump thread counts extracted raw bytes (the progress position); both
@@ -100,14 +201,19 @@ pub(super) fn run_tar(step: &Step, root: bool, mp: &MultiProgress) -> Result<()>
         // t_in dropped here → tar sees EOF.
     });
 
-    // Progress: poll until the decompressor finishes.
+    // Progress: poll until the decompressor finishes. Piped stdout (TUI
+    // child) draws no bar — LineProgress emits throttled text lines (b1).
+    let mut lp = LineProgress::bytes(&step.name, "tar", finite);
     loop {
         if zstd.try_wait().ok().flatten().is_some() {
             break;
         }
-        bar.set_position(raw.load(Ordering::Relaxed));
+        let n = raw.load(Ordering::Relaxed);
+        bar.set_position(n);
+        lp.tick(n);
         std::thread::sleep(Duration::from_millis(120));
     }
+    lp.finish(Some(raw.load(Ordering::Relaxed)));
 
     let t_err_h = tar.stderr.take();
     let t_status = tar.wait().context("waiting for tar")?;
@@ -203,13 +309,19 @@ pub(super) fn run_btrfs(step: &Step, mp: &MultiProgress) -> Result<()> {
         // r_in dropped here → btrfs receive sees EOF.
     });
 
+    // Piped stdout (TUI child) draws no bar — LineProgress emits throttled
+    // text lines (b1).
+    let mut lp = LineProgress::bytes(&step.name, "btrfs-send", finite);
     loop {
         if zstd.try_wait().ok().flatten().is_some() {
             break;
         }
-        bar.set_position(raw.load(Ordering::Relaxed));
+        let n = raw.load(Ordering::Relaxed);
+        bar.set_position(n);
+        lp.tick(n);
         std::thread::sleep(Duration::from_millis(120));
     }
+    lp.finish(Some(raw.load(Ordering::Relaxed)));
 
     let r_err_h = recv.stderr.take();
     let r_status = recv.wait().context("waiting for btrfs receive")?;
@@ -410,6 +522,9 @@ pub(super) fn run_borg(step: &Step, mp: &MultiProgress) -> Result<()> {
             borg_progress_note(&String::from_utf8_lossy(&seg), &latest_t, &tail_t);
         }
     });
+    // Piped stdout (TUI child) draws no spinner — LineProgress relays
+    // borg's own progress lines as throttled text (b1).
+    let mut lp = LineProgress::text(&step.name, "borg");
     loop {
         if b.try_wait().ok().flatten().is_some() {
             break;
@@ -418,12 +533,14 @@ pub(super) fn run_borg(step: &Step, mp: &MultiProgress) -> Result<()> {
         if !l.is_empty() {
             bar.set_message(format!("extracting {} (borg) \u{00b7} {}", step.name, l));
         }
+        lp.tick_text(&l);
         std::thread::sleep(Duration::from_millis(120));
     }
     let st = b.wait().context("waiting for borg extract")?;
     drainer.join().ok();
     let err = tail.lock().unwrap().clone();
     bar.finish_and_clear();
+    lp.finish(None);
     if !st.success() {
         // borg exit 1 = EXIT_WARNING: the archive WAS extracted, but some
         // attributes the target filesystem cannot hold were skipped (field
@@ -590,25 +707,37 @@ fn run_rsync_into(step: &Step, mnt: &Path, bar: &ProgressBar) -> Result<()> {
     // pause can look like a hang (Kyo field report 2026-12-17) — say what
     // is happening while the bar shows no progress yet.
     bar.set_message(format!("building restore index for {} …", step.name));
-    let (ok1, _err1) = rsync_pass(bar, &src, &dst, &full)?;
+    // Piped stdout (TUI child) draws no bar — LineProgress emits throttled
+    // text lines fed from rsync's own --info=progress2 bytes (b1).
+    let mut lp = LineProgress::bytes(&step.name, "squashfs", finite);
+    let (ok1, _err1, n1) = rsync_pass(bar, &mut lp, &src, &dst, &full)?;
     bar.set_message(format!("restoring {} (squashfs)", step.name));
     if ok1 {
+        lp.finish(Some(n1));
         return Ok(());
     }
     eprintln!(
         "  note: rsync failed — retrying WITHOUT extended attributes (filesystem may not support SELinux labels; first-boot relabel will fix the root)"
     );
     let nox = ["-aHA", "--numeric-ids", "--no-i-r", "--whole-file", "--info=progress2"];
-    let (ok2, err2) = rsync_pass(bar, &src, &dst, &nox)?;
+    let (ok2, err2, n2) = rsync_pass(bar, &mut lp, &src, &dst, &nox)?;
     if !ok2 {
         bail!("`rsync` from the mounted image failed: {err2}");
     }
+    lp.finish(Some(n2));
     Ok(())
 }
 
-/// One rsync pass; drains the progress lines into the bar. Returns
-/// (success, last error line seen on stderr).
-fn rsync_pass(bar: &ProgressBar, src: &str, dst: &str, args: &[&str]) -> Result<(bool, String)> {
+/// One rsync pass; drains the progress lines into the bar (and the piped
+/// text lines). Returns (success, last error line seen on stderr, bytes
+/// transferred — rsync's progress2 field 0 of the last update).
+fn rsync_pass(
+    bar: &ProgressBar,
+    lp: &mut LineProgress,
+    src: &str,
+    dst: &str,
+    args: &[&str],
+) -> Result<(bool, String, u64)> {
     // --no-i-r: build the full file list BEFORE copying, so the progress2
     // total is known up front and the percentage never goes backwards (Kyo
     // field report 2026-12-17: incremental recursion discovers files
@@ -617,34 +746,72 @@ fn rsync_pass(bar: &ProgressBar, src: &str, dst: &str, args: &[&str]) -> Result<
         .args(args)
         .arg(src)
         .arg(dst)
-        // `--info=progress2` writes the progress lines to stderr; keeping
-        // stdout clean matches the rest of keel's runners.
+        // `--info=progress2` writes \r-separated updates to STDOUT (rsync
+        // 3.5.2 verified on lab-pc 2026-12-19); real errors go to stderr.
+        // BOTH pipes must be drained concurrently — a null'd stdout both
+        // loses all progress and hides rsync's real error output, and an
+        // unread pipe deadlocks the child once its buffer fills.
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .context("failed to spawn rsync")?;
+    // stderr drained in parallel (concurrent-drain rule: pipes-after-wait
+    // deadlocks); kept as text for the failure message.
     let err_h = rs.stderr.take().expect("stderr piped");
-    let mut reader = std::io::BufReader::new(err_h);
-    let mut line = String::new();
-    let mut last_err = String::new();
+    let err_task = std::thread::spawn(move || {
+        let mut err_h = err_h;
+        let mut s = String::new();
+        let _ = err_h.read_to_string(&mut s);
+        s
+    });
+    let out_h = rs.stdout.take().expect("stdout piped");
+    let mut reader = std::io::BufReader::new(out_h);
+    let mut chunk: Vec<u8> = Vec::new();
+    let mut buf = [0u8; 8192];
+    let mut last_n: u64 = 0;
     loop {
-        line.clear();
-        match reader.read_line(&mut line) {
+        match reader.read(&mut buf) {
             Ok(0) => break,
-            Ok(_) => {
-                if let Some(n) = parse_rsync_progress(&line) {
-                    bar.set_position(n);
-                }
-                if line.trim_end().ends_with(')') {
-                    // the (xfr#…, to-chk=…) lines carry the only real errors
-                    last_err = line.trim().to_string();
+            Ok(n) => {
+                for &b in &buf[..n] {
+                    if b == b'\r' || b == b'\n' {
+                        // progress2 repaints one line with \r — split on
+                        // BOTH so every repaint is a parseable update.
+                        if let Ok(s) = std::str::from_utf8(&chunk) {
+                            if let Some(pos) = parse_rsync_progress(s) {
+                                bar.set_position(pos);
+                                lp.tick(pos);
+                                last_n = pos;
+                            }
+                        }
+                        chunk.clear();
+                    } else {
+                        chunk.push(b);
+                    }
                 }
             }
             Err(_) => break,
         }
     }
+    if !chunk.is_empty() {
+        if let Ok(s) = std::str::from_utf8(&chunk) {
+            if let Some(pos) = parse_rsync_progress(s) {
+                bar.set_position(pos);
+                lp.tick(pos);
+                last_n = pos;
+            }
+        }
+    }
     let st = rs.wait().context("waiting for rsync")?;
+    let err_text = err_task.join().unwrap_or_default();
+    let last_err = err_text
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("")
+        .trim()
+        .to_string();
     let err = if st.success() {
         String::new()
     } else if last_err.is_empty() {
@@ -652,20 +819,25 @@ fn rsync_pass(bar: &ProgressBar, src: &str, dst: &str, args: &[&str]) -> Result<
     } else {
         last_err
     };
-    Ok((st.success(), err))
+    Ok((st.success(), err, last_n))
 }
 
-/// Parse rsync's `--info=progress2` line → the transferred-bytes field
-/// (field 0). Real rsync 3.5.2 shapes: `3B`, `32,768B`, `8,388,608B` —
-/// comma-grouped with a `B` suffix; larger sizes may carry K/M/G/T units.
-/// Non-progress lines (error text, blank) carry no leading number+unit.
+/// Parse rsync's `--info=progress2` update → the transferred-bytes field
+/// (field 0). Grouping is LOCALE-dependent: en `8,388,608B`, de
+/// `314.572.800B` (dot-grouped; the rate field then flips to comma
+/// decimals — irrelevant, only field 0 is parsed). Byte counts are never
+/// fractional, so stripping every `.`/`,` separator is unambiguous.
+/// Non-progress chunks (blank) carry no leading number.
 fn parse_rsync_progress(line: &str) -> Option<u64> {
     let t = line.trim();
     if t.is_empty() {
         return None;
     }
     let first = t.split_whitespace().next()?;
-    let digits: String = first.chars().take_while(|c| c.is_ascii_digit() || *c == ',').collect();
+    let digits: String = first
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == ',' || *c == '.')
+        .collect();
     if digits.is_empty() {
         return None;
     }
@@ -679,7 +851,7 @@ fn parse_rsync_progress(line: &str) -> Option<u64> {
         "T" | "TB" | "TIB" => 1024u64.pow(4),
         _ => return None,
     };
-    let n: u64 = digits.replace(',', "").parse().ok()?;
+    let n: u64 = digits.chars().filter(|c| c.is_ascii_digit()).collect::<String>().parse().ok()?;
     n.checked_mul(mult)
 }
 
@@ -733,7 +905,8 @@ pub(super) fn current_uid() -> Option<u32> {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_rsync_progress, pick_received_subvol};
+    use super::{parse_rsync_progress, pick_received_subvol, fmt_tick, LineProgress};
+    use std::time::Duration;
 
     fn v(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| s.to_string()).collect()
@@ -764,6 +937,12 @@ mod tests {
         assert_eq!(parse_rsync_progress("            3B 100%       0B/s    0:00:00"), Some(3));
         assert_eq!(parse_rsync_progress("      32,768B   0%       0B/s    0:00:00"), Some(32768));
         assert_eq!(parse_rsync_progress("      8,388,608B 100%   1.67GB/s    0:00:00 (xfr#1, to-chk=0/1)"), Some(8388608));
+        // de locale (lab-pc, rsync 3.5.2): dot-grouped bytes, comma-decimal rate
+        assert_eq!(
+            parse_rsync_progress("    314.572.800B 100%   1,36GB/s    0:00:00 (xfr#1, to-chk=0/2)"),
+            Some(314_572_800)
+        );
+        assert_eq!(parse_rsync_progress("      32.768B   0%       0B/s    0:00:00"), Some(32768));
         // unit-suffix tolerance (defensive; current rsync only emits B)
         assert_eq!(parse_rsync_progress("    123,456B  42%   1.20MB/s    0:00:03"), Some(123456));
         assert_eq!(parse_rsync_progress("          0B   0%       0B/s    0:00:00 (xfr#0, to-chk=1/4)"), Some(0));
@@ -783,5 +962,56 @@ mod tests {
         // multiple new: first in sorted order wins (deterministic)
         let after = v(&["zz-new", "aa-new", "home", "root"]);
         assert_eq!(pick_received_subvol(&before, &after).as_deref(), Some("aa-new"));
+    }
+
+    // b1 (2026-12-19): piped-mode progress lines — format + throttle.
+    #[test]
+    fn fmt_tick_with_total() {
+        let s = fmt_tick(
+            4 * 1024 * 1024 * 1024,
+            Some(16 * 1024 * 1024 * 1024),
+            Duration::from_secs(72),
+        );
+        assert!(s.contains("4.0 GiB / 16.0 GiB (25%)"), "{s}");
+        assert!(s.ends_with("· 1m 12s"), "{s}");
+    }
+
+    #[test]
+    fn fmt_tick_count_up() {
+        let s = fmt_tick(2048, None, Duration::from_secs(5));
+        assert_eq!(s, "2.0 KiB · 5s");
+    }
+
+    #[test]
+    fn fmt_tick_pct_no_overflow() {
+        // raw far past the estimate must not overflow raw*100.
+        let s = fmt_tick(u64::MAX, Some(1), Duration::from_secs(1));
+        assert!(s.contains('('), "{s}");
+    }
+
+    #[test]
+    fn line_progress_throttles() {
+        let mut lp = LineProgress::with_interval(
+            "x (tar)".into(),
+            Some(100),
+            true,
+            Duration::from_secs(60),
+        );
+        assert!(lp.allow(), "first tick passes");
+        assert!(!lp.allow(), "second tick within interval is throttled");
+    }
+
+    #[test]
+    fn line_progress_tty_noop() {
+        // TTY mode: tick/finish must not print (the bars draw) and not panic.
+        let mut lp = LineProgress::with_interval(
+            "x (tar)".into(),
+            Some(100),
+            false,
+            Duration::from_millis(0),
+        );
+        lp.tick(50);
+        lp.tick_text("whatever");
+        lp.finish(Some(50));
     }
 }
