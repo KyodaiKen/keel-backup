@@ -91,6 +91,20 @@ pub(crate) enum Placement {
 /// partition-role match — the captured path's first component (`/boot` →
 /// role `boot`, `/` → role `root`) — so a keel/2 day still places when the
 /// captured roles line up.
+///
+/// LAST RESORT (lab-pc field report 2026-12-19): a source the capture
+/// could not give an fs identity for STILL places when the day itself says
+/// it is btrfs content — `subvol:` present or a `btrfs-send` method. The
+/// captured layout's btrfs partition then carries it (unique → place;
+/// several → the root-role one; none/ambiguous → MANUAL). Why the gap
+/// exists at all: `fs_identity` resolves via findmnt, whose positional
+/// form only matches EXACT mount targets — nested subvolume paths that
+/// are not separately mounted (var_lib_portables, var_lib_machines,
+/// .snapshots on lab-pc) resolved to nothing → `fs: None` in the manifest
+/// → role match on the first component ("var"/".snapshots" = no such
+/// role) → MANUAL skip. The capture side now walks up to the containing
+/// mount (`--target`), so future days carry the fs identity; this
+/// fallback rescues days captured before that fix WITHOUT a re-backup.
 pub(crate) fn place_source(src: &crate::restore::model::MSource, info: &PartitionInfo) -> Placement {
     if let Some(fs) = &src.fs {
         if let Some(part) = fs
@@ -106,6 +120,25 @@ pub(crate) fn place_source(src: &crate::restore::model::MSource, info: &Partitio
     let role = if head.is_empty() { "root" } else { head };
     if let Some(p) = info.partitions.iter().find(|p| p.role == role) {
         return Placement::Part(p.num);
+    }
+    // btrfs-content fallback: the stream/subvolume can only live on the
+    // layout's btrfs partition.
+    let btrfs_captured =
+        src.subvol.is_some() || src.methods.iter().any(|m| m.engine == "btrfs-send");
+    if btrfs_captured {
+        let btrfs: Vec<_> = info
+            .partitions
+            .iter()
+            .filter(|p| p.fstype == "btrfs")
+            .collect();
+        if btrfs.len() == 1 {
+            return Placement::Part(btrfs[0].num);
+        }
+        if btrfs.len() > 1 {
+            if let Some(p) = btrfs.iter().find(|p| p.role == "root") {
+                return Placement::Part(p.num);
+            }
+        }
     }
     Placement::OffDisk(src.source.clone())
 }
@@ -817,8 +850,88 @@ mod tests {
 
     #[test]
     fn place_source_off_disk_when_no_match() {
+        // No fs identity, no role match, NO btrfs signal → MANUAL (a tar
+        // -only tree from an unresolvable path stays manual — placing it
+        // on the root partition would be a guess).
         let s = msrc("odd", "/srv/odd", "tree", None, &[]);
         assert_eq!(place_source(&s, &info()), Placement::OffDisk("/srv/odd".into()));
+    }
+
+    /// lab-pc field report 2026-12-19: nested subvolume paths that are not
+    /// separately mounted lost their fs identity at capture time (positional
+    /// findmnt only matches exact mount targets) → `fs: None` in the
+    /// manifest. The btrfs signal (btrfs-send method / subvol name) still
+    /// places them on the layout's btrfs partition instead of skipping.
+    fn mmethod(engine: &str) -> MMethod {
+        MMethod {
+            engine: engine.into(),
+            ok: true,
+            stream_rel: None,
+            extra: BTreeMap::new(),
+            archive: None,
+            repo: None,
+            error: None,
+            raw_bytes: None,
+            snapshot: None,
+        }
+    }
+
+    #[test]
+    fn place_source_btrfs_signal_places_on_btrfs_partition() {
+        // /var/lib/portables — head "var" has no role, but the day carries
+        // a btrfs-send method → the unique btrfs partition (p2).
+        let mut s = msrc("var_lib_portables", "/var/lib/portables", "tree", None, &[]);
+        s.methods = vec![mmethod("btrfs-send"), mmethod("tar")];
+        assert_eq!(place_source(&s, &info()), Placement::Part(2));
+        // /.snapshots — head ".snapshots" has no role → same fallback.
+        let mut s = msrc("snapshots", "/.snapshots", "tree", None, &[]);
+        s.methods = vec![mmethod("btrfs-send")];
+        assert_eq!(place_source(&s, &info()), Placement::Part(2));
+        // subvol: present but no btrfs-send method (keel/2-shaped day)
+        // → the subvol name alone is the btrfs signal.
+        let s = msrc("machines", "/var/lib/machines", "tree", Some("var/lib/machines"), &[]);
+        assert_eq!(place_source(&s, &info()), Placement::Part(2));
+    }
+
+    #[test]
+    fn place_source_btrfs_signal_ambiguous_or_absent_stays_manual() {
+        // Several btrfs partitions, no root-role one → ambiguous → MANUAL.
+        let info2 = PartitionInfo {
+            disk: "/dev/nvme0n1".into(),
+            size_bytes: Some(1_000_000_000_000),
+            partitions: vec![
+                InfoPart { num: 1, uuid: None, fstype: "vfat".into(), role: "boot".into() },
+                InfoPart { num: 2, uuid: None, fstype: "btrfs".into(), role: "data".into() },
+                InfoPart { num: 3, uuid: None, fstype: "btrfs".into(), role: "home".into() },
+            ],
+        };
+        let mut s = msrc("x", "/var/lib/x", "tree", None, &[]);
+        s.methods = vec![mmethod("btrfs-send")];
+        assert_eq!(place_source(&s, &info2), Placement::OffDisk("/var/lib/x".into()));
+        // …but with a root-role btrfs among them, root wins.
+        let info3 = PartitionInfo {
+            disk: "/dev/nvme0n1".into(),
+            size_bytes: Some(1_000_000_000_000),
+            partitions: vec![
+                InfoPart { num: 1, uuid: None, fstype: "vfat".into(), role: "boot".into() },
+                InfoPart { num: 2, uuid: None, fstype: "btrfs".into(), role: "data".into() },
+                InfoPart { num: 3, uuid: None, fstype: "btrfs".into(), role: "root".into() },
+            ],
+        };
+        assert_eq!(place_source(&s, &info3), Placement::Part(3));
+        // No btrfs partition at all (ext4 root) → MANUAL even with the
+        // signal — there is nowhere btrfs to place it.
+        let info4 = PartitionInfo {
+            disk: "/dev/nvme0n1".into(),
+            size_bytes: Some(1_000_000_000_000),
+            partitions: vec![InfoPart {
+                num: 1,
+                uuid: None,
+                fstype: "ext4".into(),
+                role: "root".into(),
+            }],
+        };
+        assert_eq!(place_source(&s, &info4), Placement::OffDisk("/var/lib/x".into()));
     }
 
     #[test]

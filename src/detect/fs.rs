@@ -62,9 +62,18 @@ pub fn is_btrfs_subvolume_root(path: &Path) -> bool {
 pub fn fs_identity(path: &Path) -> Result<crate::manifest::FsIdentity> {
     use crate::manifest::{FsIdentity, FsMember};
 
-    // 1) findmnt: SOURCE FSTYPE UUID OPTIONS
+    // 1) findmnt: SOURCE FSTYPE UUID OPTIONS. `--target` (NOT the
+    // positional form): it resolves the mount CONTAINING `path`, walking
+    // up — the positional form only matches EXACT mount targets, so every
+    // path that is not itself a mount point resolved to nothing. That lost
+    // the fs identity of nested subvolume paths that are not separately
+    // mounted (lab-pc field report 2026-12-19: /var/lib/portables,
+    // /var/lib/machines, /.snapshots landed in the manifest with `fs: None`
+    // → restore could not place them → MANUAL skip). Verified on the host:
+    // `findmnt --target /mnt/data/GIT` → the containing btrfs mount, while
+    // the positional form exits 1.
     let out = std::process::Command::new("findmnt")
-        .args(["-n", "-o", "SOURCE,FSTYPE,UUID,OPTIONS"])
+        .args(["-n", "-o", "SOURCE,FSTYPE,UUID,OPTIONS", "--target"])
         .arg(path)
         .output()
         .context("spawning findmnt")?;
