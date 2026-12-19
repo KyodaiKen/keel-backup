@@ -11,6 +11,7 @@ use crate::plan::{self, Plan};
 use crate::profile;
 use crate::tui::fields::FieldId;
 use crate::tui::restoretab::{RestoreConfirm, RestoreDay, RestorePrompt};
+use crate::tui::restoretab::disks::RestoreDiskPicker;
 use crate::tui::restoretab::scanpicker::RestoreScanPicker;
 use crate::tui::srcfields::SrcFieldId;
 
@@ -321,6 +322,12 @@ pub(crate) struct State {
     // a day dir itself, so keel scanned it for day dirs (the ISO front
     // door: type the backup SSD's mount, pick a day).
     pub(crate) restore_scan: Option<RestoreScanPicker>,
+    // Stage (g) — bare-metal mode: `E` toggles it (FORCED on in a live
+    // env — root fs squashfs/iso9660/overlay); the picked target disk;
+    // the open disk picker (None = closed).
+    pub(crate) restore_baremetal: bool,
+    pub(crate) restore_baremetal_disk: Option<PathBuf>,
+    pub(crate) restore_disks: Option<RestoreDiskPicker>,
     // P8 8e.2 — restore EXECUTION: the confirm overlay (Enter on the
     // restore tab; carries what `prepare` would skip so the user consents
     // with full knowledge), the running restore child's pid (for the
@@ -337,7 +344,7 @@ pub(crate) struct State {
     // P8 8e.3 — the borg browse overlay (None = closed). The overlay layer
     // in `run.rs` consumes all its keys; closing always unmounts.
     pub(crate) browse: Option<crate::tui::restoretab::browse::BrowseState>,
-    pub(crate) pending_restore_elevated: Option<(PathBuf, PathBuf)> // (day dir, selection file)
+    pub(crate) pending_restore_elevated: Option<(PathBuf, PathBuf, Option<PathBuf>)> // (day dir, selection file, bare-metal disk)
 }
 
 impl State {
@@ -390,6 +397,9 @@ impl State {
             restore_prompt: None,
             last_restore_day: None,
             restore_scan: None,
+            restore_baremetal: false,
+            restore_baremetal_disk: None,
+            restore_disks: None,
             restore_confirm: None,
             restore_running: false,
             restore_pid: None,

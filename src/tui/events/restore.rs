@@ -25,7 +25,9 @@ use super::{kill, SIGINT, SIGKILL};
 /// `sel_file`: the one-shot JSON selection handoff (the TUI wrote it; the
 /// child reads it once, then deletes it). `elevated`: spawn via `sudo --`
 /// (auth already happened via `sudo -v` — stdin is null so a mid-run
-/// prompt can never garble raw mode).
+/// prompt can never garble raw mode). `baremetal`: the target disk — when
+/// Some, the child runs the WHOLE bare-metal pipeline (`--baremetal <disk>`:
+/// provision → content → finalize) instead of a normal restore.
 ///
 /// The child gets its OWN process group (`process_group(0)` → pid ==
 /// pgid), so [`interrupt_restore`] can SIGINT/SIGKILL the whole tree —
@@ -40,6 +42,7 @@ pub(crate) fn start_restore(
     day_dir: PathBuf,
     sel_file: PathBuf,
     elevated: bool,
+    baremetal: Option<PathBuf>,
 ) {
     let exe = match std::env::current_exe() {
         Ok(e) => e,
@@ -67,8 +70,11 @@ pub(crate) fn start_restore(
     cmd.arg("restore")
         .arg("--day")
         .arg(&day_dir)
-        .arg("--native")
-        .arg("--yes")
+        .arg("--native");
+    if let Some(disk) = &baremetal {
+        cmd.arg("--baremetal").arg(disk);
+    }
+    cmd.arg("--yes")
         .arg("--selection")
         .arg(&sel_file);
     // stdin closed = fail fast; the child never prompts (--yes + the

@@ -114,6 +114,12 @@ pub(crate) fn render(f: &mut Frame, st: &mut State) {
         crate::tui::restoretab::scanpicker::render_scan_picker(f, st, chunks[1]);
     }
 
+    // Stage (g): the bare-metal disk picker — same layer family; it only
+    // ever opens from the restore tab's Enter in bare-metal mode.
+    if st.restore_disks.is_some() {
+        crate::tui::restoretab::disks::render_disk_picker(f, st, chunks[1]);
+    }
+
     // P8 8e.2: the restore confirm overlay (what will run / what gets
     // skipped for lack of root / y·s·n keys) — on top of the prompt.
     if st.restore_confirm.is_some() {

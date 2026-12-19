@@ -1,0 +1,424 @@
+//! Stage (g): bare-metal mode support — disk enumeration (`lsblk`),
+//! live-environment detection (root fs squashfs/iso9660/overlay → the TUI
+//! runs from a rescue medium), and the disk-picker overlay.
+//!
+//! House pattern: the picker is a centered, content-sized overlay that
+//! owns its key block in run.rs — ↑↓ move · Enter picks · Esc/q closes.
+//! Picking a disk does NOT start anything: it opens the ERASE text prompt
+//! (the explicit "type ERASE" warning step), which then feeds the normal
+//! restore confirm overlay.
+
+use std::path::PathBuf;
+
+use anyhow::Context;
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::Block;
+use ratatui::Frame;
+
+use crate::tui::modals::overlay;
+use crate::tui::state::State;
+
+use super::{RestorePrompt, RestorePurpose};
+
+/// One physical disk from `lsblk` (TYPE=disk rows only — partitions, loop
+/// devices, readers and zram swap are NOT restorable targets and never
+/// listed).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct DiskInfo {
+    pub(crate) name: String, // "nvme0n1"
+    pub(crate) path: PathBuf, // /dev/nvme0n1
+    pub(crate) size_bytes: u64,
+    pub(crate) rm: bool, // removable
+    pub(crate) ro: bool, // read-only
+    pub(crate) model: String,
+}
+
+/// Parse `lsblk -b -P -o NAME,PATH,SIZE,TYPE,RM,RO,MODEL` output; keep
+/// TYPE="disk" rows only. Pure — tests feed captured fixtures. Malformed
+/// lines are skipped (a stray line must never kill the picker).
+pub(crate) fn parse_lsblk_p(out: &str) -> Vec<DiskInfo> {
+    let mut disks = Vec::new();
+    for line in out.lines() {
+        let pairs = parse_pairs(line);
+        let get = |k: &str| {
+            pairs
+                .iter()
+                .find(|(kk, _)| kk == k)
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default()
+        };
+        if get("TYPE") != "disk" {
+            continue;
+        }
+        let name = get("NAME");
+        let path = get("PATH");
+        if name.is_empty() || path.is_empty() {
+            continue;
+        }
+        // zram devices report TYPE=disk but are compressed-RAM swap —
+        // never a restore target, and listing them is noise (Fedora/KDE
+        // boxes have zram0). Loop devices are already out via TYPE=loop.
+        if name.starts_with("zram") {
+            continue;
+        }
+        disks.push(DiskInfo {
+            name,
+            path: PathBuf::from(path),
+            size_bytes: get("SIZE").parse().unwrap_or(0),
+            rm: get("RM") == "1",
+            ro: get("RO") == "1",
+            model: get("MODEL"),
+        });
+    }
+    disks
+}
+
+/// One `KEY="value"` pair per entry — the lsblk `-P` format. Quotes bound
+/// every value (MODEL may contain spaces); anything else is ignored.
+fn parse_pairs(line: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut rest = line;
+    while let Some(pos) = rest.find('=') {
+        let key = rest[..pos].trim();
+        let after = &rest[pos + 1..];
+        let Some(after) = after.strip_prefix('"') else {
+            break; // not a KEY="value" shape — stop on this line
+        };
+        // Key must be identifier-ish (uppercase + underscore) — guards
+        // against values that merely contain `="`.
+        if key.is_empty() || !key.chars().all(|c| c.is_ascii_uppercase() || c == '_') {
+            break;
+        }
+        let Some(end) = after.find('"') else {
+            break; // unterminated quote — malformed line
+        };
+        out.push((key.to_string(), after[..end].to_string()));
+        rest = &after[end + 1..];
+    }
+    out
+}
+
+/// `lsblk` the machine — the picker's data source.
+pub(crate) fn fetch_disks() -> anyhow::Result<Vec<DiskInfo>> {
+    let out = std::process::Command::new("lsblk")
+        .args(["-b", "-P", "-o", "NAME,PATH,SIZE,TYPE,RM,RO,MODEL"])
+        .output()
+        .context("running lsblk")?;
+    if !out.status.success() {
+        anyhow::bail!(
+            "lsblk failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(parse_lsblk_p(&String::from_utf8_lossy(&out.stdout)))
+}
+
+/// Filesystem types that mean "this TUI runs from a live/rescue medium" —
+/// in a live env bare-metal mode is FORCED (the running system's disks
+/// ARE the restore targets; a normal restore into the live root is
+/// meaningless).
+pub(crate) fn root_fstype_live(fstype: &str) -> bool {
+    matches!(fstype, "squashfs" | "iso9660" | "overlay")
+}
+
+/// Live-env check via `/proc/self/mounts` (the `/` row's fstype).
+/// Unreadable → false (assume installed; the toggle stays a choice).
+pub(crate) fn live_env() -> bool {
+    let Ok(mounts) = std::fs::read_to_string("/proc/self/mounts") else {
+        return false;
+    };
+    for line in mounts.lines() {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        if f.len() >= 3 && f[1] == "/" {
+            return root_fstype_live(f[2]);
+        }
+    }
+    false
+}
+
+// ---- the disk picker ---------------------------------------------------------
+
+/// The open disk picker: candidate disks (lsblk order) + the cursor.
+#[derive(Debug, Clone)]
+pub(crate) struct RestoreDiskPicker {
+    pub(crate) disks: Vec<DiskInfo>,
+    pub(crate) sel: usize,
+}
+
+/// `Enter` in bare-metal mode with no disk picked yet: enumerate and open
+/// the picker. Zero disks / a failed lsblk keeps the flow closed with the
+/// reason in the message.
+pub(crate) fn open_disk_picker(st: &mut State) {
+    match fetch_disks() {
+        Ok(disks) if !disks.is_empty() => {
+            let n = disks.len();
+            st.restore_disks = Some(RestoreDiskPicker { disks, sel: 0 });
+            st.msg = format!(
+                "bare-metal: {n} disk(s) — pick the TARGET (it will be WIPED) · Enter picks · Esc cancels"
+            );
+        }
+        Ok(_) => st.msg = "lsblk found no disks — bare-metal restore needs a physical disk".into(),
+        Err(e) => st.msg = format!("disk scan failed: {e:#}"),
+    }
+}
+
+/// ↑ on the open picker.
+pub(crate) fn disk_up(st: &mut State) {
+    if let Some(p) = st.restore_disks.as_mut() {
+        p.sel = p.sel.saturating_sub(1);
+    }
+}
+
+/// ↓ on the open picker (clamped to the last disk).
+pub(crate) fn disk_down(st: &mut State) {
+    if let Some(p) = st.restore_disks.as_mut() {
+        if p.sel + 1 < p.disks.len() {
+            p.sel += 1;
+        }
+    }
+}
+
+/// Enter on the open picker: remember the picked disk, close the picker,
+/// and open the ERASE prompt (the explicit warning step — the confirm
+/// overlay only opens once "ERASE" was typed).
+pub(crate) fn disk_enter(st: &mut State) {
+    let Some(disk) = st
+        .restore_disks
+        .as_ref()
+        .and_then(|p| p.disks.get(p.sel))
+        .map(|d| d.path.clone())
+    else {
+        return;
+    };
+    st.restore_baremetal_disk = Some(disk.clone());
+    st.restore_disks = None;
+    let title = format!(
+        "type ERASE to wipe {disk:?} and bare-metal restore it"
+    );
+    st.restore_prompt = Some(RestorePrompt {
+        title,
+        chars: vec![],
+        cursor: 0,
+        purpose: RestorePurpose::Erase,
+    });
+    st.msg = format!(
+        "{disk:?} is the target — type ERASE in capitals to continue (anything else keeps the prompt open)"
+    );
+}
+
+/// Esc/q on the open picker: close it (the mode stays on; Enter re-opens).
+pub(crate) fn disk_close(st: &mut State) {
+    st.restore_disks = None;
+    st.msg = "disk picker closed — Enter re-opens it (bare-metal mode stays on)".into();
+}
+
+// ---- rendering ---------------------------------------------------------------
+
+/// Size as a human string (GB for the picker — disk sizes only).
+fn gib(bytes: u64) -> String {
+    let gb = bytes as f64 / 1_000_000_000.0;
+    if gb >= 1000.0 {
+        format!("{:.1} TB", gb / 1000.0)
+    } else {
+        format!("{gb:.0} GB")
+    }
+}
+
+/// The open disk picker — centered, content-sized box (house pattern, same
+/// as the day-scan picker). One line per disk: name · size · model · flags;
+/// the cursor highlights the row. A red warning sits above the list: the
+/// picked disk WILL be wiped.
+pub(crate) fn render_disk_picker(f: &mut Frame, st: &State, area: ratatui::layout::Rect) {
+    let Some(p) = st.restore_disks.as_ref() else { return; };
+    let w = area.width.saturating_sub(4).clamp(64, 110);
+    let hint = "↑↓ move · Enter picks the target · Esc/q closes";
+    let hint_l = crate::tui::render::hint_lines_white(hint, w);
+
+    let mut lines: Vec<Line> = Vec::new();
+    lines.push(Line::styled(
+        " ⚠ BARE-METAL TARGET — the picked disk is WIPED (GPT + filesystems",
+        Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+    ));
+    lines.push(Line::styled(
+        "   re-provisioned from the capture). Everything on it is gone. ",
+        Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+    ));
+    lines.push(Line::from(Span::raw("")));
+    let dim = Style::default().fg(Color::DarkGray);
+    let sel_style = Style::default().bg(Color::Blue).fg(Color::White);
+    for (i, d) in p.disks.iter().enumerate() {
+        let sel = i == p.sel;
+        let base = if sel { sel_style } else { Style::default() };
+        let mut flags = Vec::new();
+        if d.ro {
+            flags.push("RO");
+        }
+        if d.rm {
+            flags.push("removable");
+        }
+        let flag_s = if flags.is_empty() {
+            String::new()
+        } else {
+            format!("  [{}]", flags.join(" "))
+        };
+        let model = if d.model.is_empty() {
+            String::new()
+        } else {
+            format!(" · {}", d.model)
+        };
+        lines.push(Line::styled(
+            format!(" {:>2}. {:<10} {:>8}{}{}{}", i + 1, d.name, gib(d.size_bytes), model, flag_s, format!("  ({})", d.path.display())),
+            base,
+        ));
+    }
+    lines.push(Line::from(Span::raw("")));
+    lines.push(Line::styled(
+        " (the RUNNING system's disk is a valid target — this TUI is",
+        dim,
+    ));
+    lines.push(Line::styled(
+        "  about to erase itself if you pick it. Be sure.) ",
+        dim,
+    ));
+    lines.push(Line::from(Span::raw("")));
+    lines.extend(hint_l);
+
+    let h = (lines.len() as u16).min(area.height.saturating_sub(2)).max(7);
+    let parea = ratatui::layout::Rect {
+        x: area.x + area.width.saturating_sub(w) / 2,
+        y: area.y + area.height.saturating_sub(h) / 2,
+        width: w,
+        height: h,
+    };
+    // Window around the cursor when the list is taller than the box (the
+    // selection sits after the 3 header lines, one line per disk).
+    let content_h = h.saturating_sub(2) as usize;
+    let sel_line = 3 + p.sel;
+    let start = sel_line
+        .saturating_sub(content_h.saturating_sub(2))
+        .min(lines.len().saturating_sub(content_h));
+    let visible: Vec<Line> = lines
+        .iter()
+        .skip(start)
+        .take(content_h)
+        .cloned()
+        .collect();
+
+    overlay(
+        f,
+        parea,
+        Block::default()
+            .borders(ratatui::widgets::Borders::ALL)
+            .title(" bare-metal target disk ")
+            .border_style(Style::default().fg(Color::Red)),
+        visible,
+        true,
+        (0, 0),
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Captured-style lsblk -P fixture: two disks, a partition, a loop,
+    /// and a MODEL with spaces.
+    const FIXTURE: &str = concat!(
+        "NAME=\"sda\" PATH=\"/dev/sda\" SIZE=\"960197124096\" TYPE=\"disk\" RM=\"0\" RO=\"0\" MODEL=\"Samsung SSD 970 EVO Plus\"\n",
+        "NAME=\"sda1\" PATH=\"/dev/sda1\" SIZE=\"536870912\" TYPE=\"part\" RM=\"0\" RO=\"0\" MODEL=\"\"\n",
+        "NAME=\"nvme0n1\" PATH=\"/dev/nvme0n1\" SIZE=\"500107862016\" TYPE=\"disk\" RM=\"0\" RO=\"0\" MODEL=\"Kingston SUV500\"\n",
+        "NAME=\"loop0\" PATH=\"/dev/loop0\" SIZE=\"1073741824\" TYPE=\"loop\" RM=\"0\" RO=\"0\" MODEL=\"\"\n",
+        "NAME=\"zram0\" PATH=\"/dev/zram0\" SIZE=\"66751299584\" TYPE=\"disk\" RM=\"0\" RO=\"0\" MODEL=\"\"\n",
+    );
+
+    #[test]
+    fn parse_keeps_disks_only() {
+        let disks = parse_lsblk_p(FIXTURE);
+        assert_eq!(disks.len(), 2, "partitions/loops/zram filtered out");
+        assert!(!disks.iter().any(|d| d.name.starts_with("zram")), "zram is not a target");
+        assert_eq!(disks[0].name, "sda");
+        assert_eq!(disks[0].path, PathBuf::from("/dev/sda"));
+        assert_eq!(disks[0].size_bytes, 960_197_124_096);
+        assert!(!disks[0].rm && !disks[0].ro);
+        assert_eq!(disks[0].model, "Samsung SSD 970 EVO Plus");
+        assert_eq!(disks[1].name, "nvme0n1");
+        assert_eq!(disks[1].model, "Kingston SUV500");
+    }
+
+    #[test]
+    fn parse_flags_and_malformed_lines() {
+        let out = "NAME=\"sdb\" PATH=\"/dev/sdb\" SIZE=\"1000\" TYPE=\"disk\" RM=\"1\" RO=\"1\" MODEL=\"USB\"\n\
+                   garbage line\n\
+                   NAME=\"\" PATH=\"/dev/x\" TYPE=\"disk\"\n";
+        let disks = parse_lsblk_p(out);
+        assert_eq!(disks.len(), 1, "malformed/empty-name lines skipped");
+        assert!(disks[0].rm && disks[0].ro);
+    }
+
+    #[test]
+    fn parse_empty_output() {
+        assert!(parse_lsblk_p("").is_empty());
+    }
+
+    #[test]
+    fn live_fstype_detection() {
+        assert!(root_fstype_live("squashfs"));
+        assert!(root_fstype_live("iso9660"));
+        assert!(root_fstype_live("overlay"));
+        assert!(!root_fstype_live("ext4"));
+        assert!(!root_fstype_live("btrfs"));
+        assert!(!root_fstype_live("xfs"));
+    }
+
+    #[test]
+    fn picker_cursor_moves_and_clamps() {
+        let mut st = State::new(None);
+        st.restore_disks = Some(RestoreDiskPicker {
+            disks: vec![
+                DiskInfo { name: "sda".into(), path: "/dev/sda".into(), size_bytes: 1, rm: false, ro: false, model: String::new() },
+                DiskInfo { name: "sdb".into(), path: "/dev/sdb".into(), size_bytes: 1, rm: false, ro: false, model: String::new() },
+            ],
+            sel: 0,
+        });
+        disk_down(&mut st);
+        assert_eq!(st.restore_disks.as_ref().unwrap().sel, 1);
+        disk_down(&mut st);
+        assert_eq!(st.restore_disks.as_ref().unwrap().sel, 1, "clamped");
+        disk_up(&mut st);
+        disk_up(&mut st);
+        assert_eq!(st.restore_disks.as_ref().unwrap().sel, 0, "clamped at start");
+    }
+
+    #[test]
+    fn picker_enter_picks_disk_and_opens_erase_prompt() {
+        let mut st = State::new(None);
+        st.restore_disks = Some(RestoreDiskPicker {
+            disks: vec![
+                DiskInfo { name: "sda".into(), path: "/dev/sda".into(), size_bytes: 1, rm: false, ro: false, model: String::new() },
+                DiskInfo { name: "sdb".into(), path: "/dev/sdb".into(), size_bytes: 1, rm: false, ro: false, model: String::new() },
+            ],
+            sel: 1,
+        });
+        disk_enter(&mut st);
+        assert!(st.restore_disks.is_none(), "picker closes");
+        assert_eq!(st.restore_baremetal_disk, Some(PathBuf::from("/dev/sdb")));
+        let p = st.restore_prompt.as_ref().expect("ERASE prompt open");
+        assert!(matches!(p.purpose, RestorePurpose::Erase));
+        assert!(p.title.contains("/dev/sdb"), "{}", p.title);
+    }
+
+    #[test]
+    fn picker_close_keeps_mode_and_clears_picker() {
+        let mut st = State::new(None);
+        st.restore_baremetal = true;
+        st.restore_disks = Some(RestoreDiskPicker {
+            disks: vec![DiskInfo { name: "sda".into(), path: "/dev/sda".into(), size_bytes: 1, rm: false, ro: false, model: String::new() }],
+            sel: 0,
+        });
+        disk_close(&mut st);
+        assert!(st.restore_disks.is_none());
+        assert!(st.restore_baremetal, "mode survives a closed picker");
+        assert!(st.msg.contains("Enter re-opens"), "{}", st.msg);
+    }
+}

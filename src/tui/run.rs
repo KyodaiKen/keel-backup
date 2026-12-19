@@ -21,11 +21,14 @@ use crate::tui::render::render;
 use crate::tui::restoretab::{
     open_restore_day_prompt, restore_begin_confirm, restore_begin_target_edit, restore_confirm_key,
     restore_cycle_method, restore_down, restore_prompt_submit, restore_reload_day, restore_spawn_inputs,
-    restore_toggle, restore_up, write_selection_file, ConfirmKeyResult,
+    restore_toggle, restore_toggle_baremetal, restore_up, write_selection_file, ConfirmKeyResult,
 };
 use crate::tui::restoretab::browse::{
     browse_back, browse_down, browse_enter, browse_refresh, browse_up, restore_begin_browse,
     restore_browse_close,
+};
+use crate::tui::restoretab::disks::{
+    disk_close, disk_down, disk_enter, disk_up, open_disk_picker,
 };
 use crate::tui::restoretab::scanpicker::{
     scan_close, scan_down, scan_enter, scan_rescan, scan_up,
@@ -113,8 +116,8 @@ pub(crate) fn run_loop(
             let mut st = shared.lock().expect("state lock");
             st.pending_restore_elevated.take()
         };
-        if let Some((day_dir, sel_file)) = restore_payload {
-            start_restore(shared.clone(), day_dir, sel_file, true);
+        if let Some((day_dir, sel_file, disk)) = restore_payload {
+            start_restore(shared.clone(), day_dir, sel_file, true, disk);
             continue;
         }
 
@@ -686,6 +689,20 @@ pub(crate) fn run_loop(
             continue;
         }
 
+        // Stage (g): the bare-metal disk picker swallows its own keys —
+        // ↑↓ move · Enter picks (opens the ERASE prompt) · Esc/q closes.
+        // Sits above the browse/confirm layers like the scan picker.
+        if st.restore_disks.is_some() {
+            match ev.code {
+                KeyCode::Up => disk_up(&mut st),
+                KeyCode::Down => disk_down(&mut st),
+                KeyCode::Enter | KeyCode::Char('\r') | KeyCode::Char('\n') => disk_enter(&mut st),
+                KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('Q') => disk_close(&mut st),
+                _ => {}
+            }
+            continue;
+        }
+
         // P8 8e.3: the borg browse overlay swallows its own keys — and
         // q/Esc/Ctrl+C CLOSE + unmount here, so no quit path can ever fall
         // through to the global handlers with a FUSE mount still up.
@@ -740,18 +757,21 @@ pub(crate) fn run_loop(
                     continue;
                 }
             };
+            // Stage (g): the bare-metal target disk rides along (None =
+            // normal restore — the child gets no --baremetal arg).
+            let disk = st.restore_baremetal_disk.clone();
             st.restore_confirm = None;
             if matches!(action, ConfirmKeyResult::Elevate) {
                 // Root is on the table: hand the terminal to `sudo -v`
                 // (clean prompt), then run_loop re-enters and spawns the
                 // elevated child from the stashed payload.
-                st.pending_restore_elevated = Some((day_dir, sel_file));
+                st.pending_restore_elevated = Some((day_dir, sel_file, disk));
                 drop(st);
                 return Ok(LoopAction::Elevate);
             }
             let shared_c = shared.clone();
             drop(st);
-            start_restore(shared_c, day_dir, sel_file, false);
+            start_restore(shared_c, day_dir, sel_file, false, disk);
             continue;
         }
 
@@ -795,9 +815,21 @@ pub(crate) fn run_loop(
                     restore_begin_browse(&mut st);
                     true
                 }
+                // Stage (g): bare-metal mode toggle. `b` stays browse —
+                // E is the mode key (forced on in a live env).
+                KeyCode::Char('E') => {
+                    restore_toggle_baremetal(&mut st);
+                    true
+                }
                 // Some terminals/SSH stacks report Enter as CR/LF — accept all.
+                // Stage (g): in bare-metal mode with no disk picked yet,
+                // Enter opens the disk picker instead of the confirm.
                 KeyCode::Enter | KeyCode::Char('\r') | KeyCode::Char('\n') => {
-                    restore_begin_confirm(&mut st);
+                    if st.restore_baremetal && st.restore_baremetal_disk.is_none() {
+                        open_disk_picker(&mut st);
+                    } else {
+                        restore_begin_confirm(&mut st);
+                    }
                     true
                 }
                 _ => false,

@@ -329,7 +329,7 @@ fn selection_from_day_covers_included_only() {
     let mut s = st();
     loaded(&mut s, &day);
     restore_toggle(&mut s); // root out (cursor starts on its source row)
-    let sel = selection_from_day(s.restore.as_ref().unwrap());
+    let sel = selection_from_day(s.restore.as_ref().unwrap(), false);
     let names: Vec<&str> = sel.iter().map(|x| x.name.as_str()).collect();
     assert_eq!(names, vec!["home", "creds"], "root out, gpt (bare-metal) never in");
     assert_eq!(sel[0].method, "tar");
@@ -337,7 +337,7 @@ fn selection_from_day_covers_included_only() {
     // target override rides along
     cursor_to_source(&mut s, 1); // home
     set_target(&mut s, "mnt/rescue");
-    let sel = selection_from_day(s.restore.as_ref().unwrap());
+    let sel = selection_from_day(s.restore.as_ref().unwrap(), false);
     assert_eq!(sel[0].target, Some(PathBuf::from("mnt/rescue")));
     std::fs::remove_dir_all(&day).ok();
 }
@@ -373,6 +373,112 @@ fn restore_spawn_inputs_needs_a_day() {
     std::fs::remove_dir_all(&day).ok();
 }
 
+// ---- stage (g): bare-metal mode ---------------------------------------------
+
+/// Bare-metal selection: gpt/efi dropped, EVERY target None — the CLI
+/// re-derives targets from the capture (a captured/live target path
+/// would break the re-pointing onto the fresh disk mounts).
+#[test]
+fn selection_from_day_baremetal_drops_gpt_and_targets() {
+    let day = synth("selbm", MANIFEST, FILES);
+    let mut s = st();
+    loaded(&mut s, &day);
+    // A target override on home — must NOT leak into the bare-metal sel.
+    cursor_to_source(&mut s, 1); // home
+    set_target(&mut s, "mnt/rescue");
+    s.restore_baremetal = true;
+    let sel = selection_from_day(s.restore.as_ref().unwrap(), true);
+    let names: Vec<&str> = sel.iter().map(|x| x.name.as_str()).collect();
+    assert!(!names.contains(&"gpt"), "gpt/efi never in a bare-metal selection");
+    assert!(names.contains(&"root") && names.contains(&"home") && names.contains(&"creds"));
+    assert!(sel.iter().all(|x| x.target.is_none()), "targets always None (re-pointed)");
+    std::fs::remove_dir_all(&day).ok();
+}
+
+/// The ERASE prompt: anything but the exact word keeps it open; the exact
+/// word closes it and opens the bare-metal confirm (wipe warning, no
+/// prepare probe — the targets are fresh mounts that do not exist yet).
+#[test]
+fn erase_prompt_arms_and_opens_baremetal_confirm() {
+    let day = synth("erase", MANIFEST, FILES);
+    let mut s = st();
+    loaded(&mut s, &day);
+    // The test host may BE root (containers) — the confirm's root offer
+    // keys off `is_root`, so pin it to the unprivileged case.
+    s.is_root = false;
+    s.restore_baremetal = true;
+    s.restore_baremetal_disk = Some(PathBuf::from("/dev/nvme0n1"));
+    // Wrong case: prompt stays, no confirm.
+    s.restore_prompt = Some(RestorePrompt {
+        title: "type ERASE".into(),
+        chars: "erase".chars().collect(),
+        cursor: 5,
+        purpose: RestorePurpose::Erase,
+    });
+    restore_prompt_submit(&mut s);
+    assert!(s.restore_prompt.is_some(), "wrong case keeps the prompt open");
+    assert!(s.restore_confirm.is_none());
+    // Exact word: prompt closes, bare-metal confirm opens.
+    *s.restore_prompt.as_mut().unwrap() = RestorePrompt {
+        title: "type ERASE".into(),
+        chars: "ERASE".chars().collect(),
+        cursor: 5,
+        purpose: RestorePurpose::Erase,
+    };
+    restore_prompt_submit(&mut s);
+    assert!(s.restore_prompt.is_none());
+    let c = s.restore_confirm.as_ref().expect("bare-metal confirm open");
+    assert!(c.baremetal);
+    assert!(c.offer_root, "bare-metal offers root (test runs unprivileged)");
+    assert!(c.skipped.is_empty(), "no prepare probe in bare-metal mode");
+    assert!(c.included.iter().any(|(n, ..)| n == "root"));
+    assert!(!c.included.iter().any(|(n, ..)| n == "gpt"), "gpt not a selection entry");
+    assert!(
+        c.included.iter().any(|(n, _m, t)| n == "root" && t.contains("/dev/nvme0n1")),
+        "entries show disk → captured: {:?}",
+        c.included
+    );
+    std::fs::remove_dir_all(&day).ok();
+}
+
+/// `[s]` (run without root) is refused on the bare-metal confirm — the
+/// wipe is root-only; `[y]` still elevates.
+#[test]
+fn confirm_key_s_refused_in_baremetal() {
+    let mut s = st();
+    s.restore_confirm = Some(RestoreConfirm {
+        included: vec![],
+        skipped: vec![],
+        offer_root: true,
+        sudo_note: false,
+        baremetal: true,
+    });
+    assert!(matches!(restore_confirm_key(&mut s, KeyCode::Char('s')), ConfirmKeyResult::Stay));
+    assert!(s.msg.contains("NEEDS root"), "{}", s.msg);
+    assert!(matches!(restore_confirm_key(&mut s, KeyCode::Char('y')), ConfirmKeyResult::Elevate));
+}
+
+/// The E toggle: off clears the picked disk; target editing is refused
+/// while bare-metal mode is on.
+#[test]
+fn baremetal_toggle_and_target_refusal() {
+    let day = synth("bmtoggle", MANIFEST, FILES);
+    let mut s = st();
+    loaded(&mut s, &day);
+    s.restore_baremetal = true;
+    s.restore_baremetal_disk = Some(PathBuf::from("/dev/sda"));
+    restore_toggle_baremetal(&mut s);
+    assert!(!s.restore_baremetal);
+    assert!(s.restore_baremetal_disk.is_none(), "toggling off clears the picked disk");
+    restore_toggle_baremetal(&mut s);
+    assert!(s.restore_baremetal);
+    cursor_to_source(&mut s, 0);
+    restore_begin_target_edit(&mut s);
+    assert!(s.restore_prompt.is_none(), "target edit refused in bare-metal mode");
+    assert!(s.msg.contains("no target editing"), "{}", s.msg);
+    std::fs::remove_dir_all(&day).ok();
+}
+
 /// Confirm-overlay keys: y/elevate/s/n decisions, with and without root
 /// on the table; cancel clears the overlay and says nothing ran.
 #[test]
@@ -383,6 +489,7 @@ fn restore_confirm_key_decisions() {
         skipped: vec![("home".into(), "tar".into(), "not writable".into())],
         offer_root,
         sudo_note: false,
+        baremetal: false,
     };
     // root on the table (non-root user, something skipped)
     s.restore_confirm = Some(confirm(true));

@@ -24,6 +24,7 @@
 //! can open before any day exists. Tests: `tests.rs`.
 
 pub(crate) mod browse;
+pub(crate) mod disks;
 pub(crate) mod scanpicker;
 
 use std::path::{Path, PathBuf};
@@ -69,6 +70,10 @@ pub(crate) enum RestorePurpose {
     /// Target path of source `idx` — empty input resets to the captured
     /// path (the manifest default).
     Target(usize),
+    /// Stage (g): the ERASE arming step — the input MUST equal "ERASE"
+    /// exactly (capitals); anything else keeps the prompt open. Only
+    /// reachable with a disk picked in bare-metal mode.
+    Erase,
 }
 
 /// A single-line text input — same primitive shape as `NamePrompt`, its own
@@ -278,12 +283,62 @@ pub(crate) fn restore_prompt_submit(st: &mut State) {
             st.restore_prompt = None;
             clamp_sel(rd);
         }
+        RestorePurpose::Erase => {
+            // Stage (g): the explicit wipe arming. The disk lives on the
+            // state (picked via the disk picker); anything but the exact
+            // word ERASE keeps the prompt open — no accidental wipe.
+            let Some(disk) = st.restore_baremetal_disk.clone() else {
+                st.restore_prompt = None;
+                st.msg = "no target disk picked — press Enter to start over".into();
+                return;
+            };
+            if input.trim() != "ERASE" {
+                st.msg = "type ERASE in capital letters — the prompt stays open".into();
+                return;
+            }
+            st.restore_prompt = None;
+            st.msg = format!("ERASE accepted — target {disk:?}; confirm the wipe below");
+            restore_begin_confirm(st);
+        }
+    }
+}
+
+/// `E`: toggle bare-metal mode (stage g). Bare-metal restores a WHOLE
+/// disk — provision (GPT + filesystems + subvols) → content → boot —
+/// via `keel restore --native --baremetal <DISK>`. In a live/rescue
+/// environment (root fs squashfs/iso9660/overlay) the mode is FORCED on:
+/// the running system's disks ARE the targets and a normal restore into
+/// the live root is meaningless. Toggling clears the picked disk (the
+/// flow restarts at the picker).
+pub(crate) fn restore_toggle_baremetal(st: &mut State) {
+    if st.restore_running {
+        st.msg = "restore already running — Ctrl+C (or q) twice to interrupt".into();
+        return;
+    }
+    if st.restore_baremetal {
+        st.restore_baremetal = false;
+        st.restore_baremetal_disk = None;
+        st.msg = "bare-metal mode OFF — normal restore (targets = live paths)".into();
+        return;
+    }
+    st.restore_baremetal = true;
+    st.restore_baremetal_disk = None;
+    if disks::live_env() {
+        st.msg =
+            "live environment detected (root fs is squashfs/iso9660/overlay) — bare-metal mode FORCED: press Enter to pick the target disk".into();
+    } else {
+        st.msg = "bare-metal mode ON — press Enter to pick the target disk (it will be WIPED)".into();
     }
 }
 
 /// `t`: open the target-path prompt for the source under the cursor,
 /// prefilled with the effective target (override else captured path).
 pub(crate) fn restore_begin_target_edit(st: &mut State) {
+    if st.restore_baremetal {
+        st.msg =
+            "bare-metal mode: targets are the FRESH disk mounts — no target editing".into();
+        return;
+    }
     let Some(rd) = st.restore.as_ref() else { return; };
     let Some(idx) = rd.source_at_sel() else {
         st.msg = "move the cursor onto a source row first".into();
@@ -318,10 +373,17 @@ pub(crate) fn restore_toggle(st: &mut State) {
     };
     let src = &rd.day.sources[idx];
     if src.bare_metal {
-        st.msg = format!(
-            "'{}' is bare-metal (gpt/efi) — RESTORE.sh territory, nothing to restore here",
-            src.name
-        );
+        st.msg = if st.restore_baremetal {
+            format!(
+                "'{}' is bare-metal (gpt/efi) — the bare-metal pipeline places it from the capture (fixed)",
+                src.name
+            )
+        } else {
+            format!(
+                "'{}' is bare-metal (gpt/efi) — RESTORE.sh territory, nothing to restore here",
+                src.name
+            )
+        };
         return;
     }
     if !src.restorable() {
@@ -410,12 +472,21 @@ pub(crate) fn render_restore(f: &mut Frame, st: &State, area: ratatui::layout::R
 
     let d = &rd.day;
     let restorable = d.sources.iter().filter(|s| s.restorable()).count();
+    let bm_badge = if st.restore_baremetal {
+        match &st.restore_baremetal_disk {
+            Some(p) => format!("  ·  BARE-METAL → {} ", p.display()),
+            None => "  ·  BARE-METAL (no disk picked — Enter) ".to_string(),
+        }
+    } else {
+        String::new()
+    };
     let title = format!(
-        " restore — {}  ·  {}  ·  {}{} ",
+        " restore — {}  ·  {}  ·  {}{}{} ",
         d.day_dir.display(),
         d.host,
         d.completed_utc,
         if d.complete { "" } else { "  ·  INCOMPLETE DAY " },
+        bm_badge,
     );
     let dim = Style::default().fg(Color::DarkGray);
     let sel_bg = Style::default().bg(Color::Blue).fg(Color::White);
@@ -428,19 +499,28 @@ pub(crate) fn render_restore(f: &mut Frame, st: &State, area: ratatui::layout::R
             RestoreRow::Source { idx, included } => {
                 let src = &d.sources[*idx];
                 let stt = &rd.srcs[*idx];
-                let box_ = if *included { "[x]" } else { "[ ]" };
+                // Stage (g): in bare-metal mode the gpt/efi rows render
+                // FIXED-included — the --baremetal pipeline places them
+                // from the capture; the toggle refuses them.
+                let fixed_in = src.bare_metal && st.restore_baremetal;
+                let shown_in = *included || fixed_in;
+                let box_ = if shown_in { "[x]" } else { "[ ]" };
                 let target = match &stt.target {
                     Some(t) => format!("{}  (edited)", t.display()),
                     None => src.captured.clone(),
                 };
                 let note = if src.bare_metal {
-                    "   — bare-metal (gpt/efi): RESTORE.sh territory"
+                    if st.restore_baremetal {
+                        "   — bare-metal (gpt/efi): placed by the pipeline (fixed)"
+                    } else {
+                        "   — bare-metal (gpt/efi): RESTORE.sh territory"
+                    }
                 } else if !src.restorable() {
                     "   — no restorable method (failed or payload pruned)"
                 } else {
                     ""
                 };
-                let base = if *included {
+                let base = if shown_in {
                     Style::default()
                 } else {
                     dim
@@ -449,11 +529,11 @@ pub(crate) fn render_restore(f: &mut Frame, st: &State, area: ratatui::layout::R
                     Span::styled(format!(" {box_} "), base),
                     Span::styled(
                         format!("{} ", src.name),
-                        if *included { base.add_modifier(Modifier::BOLD) } else { base },
+                        if shown_in { base.add_modifier(Modifier::BOLD) } else { base },
                     ),
                     Span::styled(
                         format!("· {} · {} → {}", src.kind, src.category, target),
-                        if *included {
+                        if shown_in {
                             base.fg(Color::Cyan)
                         } else {
                             base
@@ -530,7 +610,8 @@ pub(crate) fn render_restore(f: &mut Frame, st: &State, area: ratatui::layout::R
 
     // Key hint pinned to the bottom line of the tab area.
     let hint = format!(
-        " {restorable} restorable · d day · ↑↓ move · space include · m method · t target · r reload · Enter start "
+        " {restorable} restorable · d day · E bare-metal{} · ↑↓ move · space include · m method · t target · r reload · Enter start ",
+        if st.restore_baremetal { " (ON)" } else { "" },
     );
     let hint_area = ratatui::layout::Rect {
         y: area.y + area.height.saturating_sub(1),
@@ -564,6 +645,14 @@ fn render_restore_guidance(f: &mut Frame, area: ratatui::layout::Rect) {
         Style::default().fg(Color::DarkGray),
     ));
     lines.push(Line::from(Span::raw("")));
+    lines.push(Line::styled(
+        "   [E]  toggle bare-metal mode — restore a WHOLE disk (wipe +",
+        Style::default().fg(Color::Red),
+    ));
+    lines.push(Line::styled(
+        "        provision + content + boot); FORCED on in a live env",
+        Style::default().fg(Color::Red),
+    ));
     lines.push(Line::from(Span::raw("")));
     lines.push(Line::styled(
         "   [Enter] confirm + start the restore (targets that need root are",
@@ -601,6 +690,9 @@ pub(crate) fn render_restore_prompt(f: &mut Frame, st: &State, area: ratatui::la
         RestorePurpose::Target(_) => {
             "empty input resets to the captured path — ~ expands to $HOME"
         }
+        RestorePurpose::Erase => {
+            "type the word ERASE in capital letters — anything else keeps the prompt open (the disk is NOT touched yet)"
+        }
     };
     let hint_l = crate::tui::render::hint_lines_white(hint, w);
     let h = (hint_l.len() as u16 + 5)
@@ -616,6 +708,7 @@ pub(crate) fn render_restore_prompt(f: &mut Frame, st: &State, area: ratatui::la
     let verb = match p.purpose {
         RestorePurpose::DayDir => "Enter loads the day (or scans a root) · Esc keeps the current day",
         RestorePurpose::Target(_) => "Enter sets the override · empty resets · Esc keeps",
+        RestorePurpose::Erase => "Enter arms the wipe (exact word ERASE) · Esc cancels",
     };
     let mut lines: Vec<Line> = Vec::new();
     lines.push(Line::styled(
@@ -675,6 +768,9 @@ pub(crate) struct RestoreConfirm {
     pub(crate) skipped: Vec<(String, String, String)>,
     pub(crate) offer_root: bool,
     pub(crate) sudo_note: bool,
+    /// Stage (g): bare-metal flow — the render shows the wipe warning and
+    /// `[s]` (run without root) is refused: the wipe NEEDS root.
+    pub(crate) baremetal: bool,
 }
 
 /// What one confirm-overlay keypress decided. Spawning/elevation is
@@ -714,7 +810,17 @@ pub(crate) fn restore_confirm_key(st: &mut State, key: KeyCode) -> ConfirmKeyRes
         }
         KeyCode::Char('s') | KeyCode::Char('S') => {
             if offer_root {
-                ConfirmKeyResult::Spawn
+                if st
+                    .restore_confirm
+                    .as_ref()
+                    .map(|c| c.baremetal)
+                    .unwrap_or(false)
+                {
+                    st.msg = "a bare-metal restore NEEDS root (the wipe is root-only) — [y] elevate · [n] cancel".into();
+                    ConfirmKeyResult::Stay
+                } else {
+                    ConfirmKeyResult::Spawn
+                }
             } else {
                 st.msg = "no root option here — [y] start, [n] cancel".into();
                 ConfirmKeyResult::Stay
@@ -733,18 +839,27 @@ pub(crate) fn restore_confirm_key(st: &mut State, key: KeyCode) -> ConfirmKeyRes
 }
 
 /// The selection the child gets: one entry per INCLUDED source — its
-/// active method + target override (None = the captured path). Bare-metal
-/// sources can never be included (the toggle refuses), so they never show.
-pub(crate) fn selection_from_day(rd: &RestoreDay) -> Vec<SelectedSource> {
+/// active method + target override (None = the captured path).
+///
+/// Stage (g), `baremetal = true`: gpt/efi sources are DROPPED (the
+/// --baremetal pipeline places them from the capture — they are not
+/// selection entries) and every entry carries `target: None` — a
+/// captured/live-system target path would break the re-pointing onto
+/// the fresh disk mounts (the CLI re-derives targets from the capture).
+pub(crate) fn selection_from_day(rd: &RestoreDay, baremetal: bool) -> Vec<SelectedSource> {
     rd.day
         .sources
         .iter()
         .enumerate()
-        .filter(|(i, _)| rd.srcs[*i].included)
+        .filter(|(i, s)| rd.srcs[*i].included && !(baremetal && s.bare_metal))
         .map(|(i, s)| SelectedSource {
             name: s.name.clone(),
             method: rd.srcs[i].method.clone(),
-            target: rd.srcs[i].target.clone(),
+            target: if baremetal {
+                None
+            } else {
+                rd.srcs[i].target.clone()
+            },
         })
         .collect()
 }
@@ -759,7 +874,7 @@ pub(crate) fn restore_spawn_inputs(st: &State) -> Option<(PathBuf, Vec<SelectedS
     } else {
         rd.day.day_dir.clone()
     };
-    Some((day_dir, selection_from_day(rd)))
+    Some((day_dir, selection_from_day(rd, st.restore_baremetal)))
 }
 
 /// Write the selection handoff file (JSON) for the child: temp dir, unique
@@ -792,9 +907,44 @@ pub(crate) fn restore_begin_confirm(st: &mut State) {
         st.msg = "no day loaded — press d for the day-dir prompt".into();
         return;
     };
-    let sel = selection_from_day(&rd);
+    let sel = selection_from_day(&rd, st.restore_baremetal);
     if sel.is_empty() {
         st.msg = "nothing selected — include at least one source (space)".into();
+        return;
+    }
+    // Stage (g): bare-metal flow — the targets are the FRESH disk mounts,
+    // so `exec::prepare` probing LIVE paths would be meaningless (the dirs
+    // do not exist yet; the wipe creates them). The confirm shows the plan
+    // + the wipe warning; root is ALWAYS required (the CLI validates the
+    // selection again before the wipe — belt and braces).
+    if st.restore_baremetal {
+        let disk = st
+            .restore_baremetal_disk
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("<no disk picked>"));
+        let sudo_note = sel.iter().any(|s| s.method == "borg");
+        st.restore_confirm = Some(RestoreConfirm {
+            included: sel
+                .iter()
+                .map(|s| {
+                    let captured = rd
+                        .day
+                        .sources
+                        .iter()
+                        .find(|x| x.name == s.name)
+                        .map(|x| x.captured.clone())
+                        .unwrap_or_else(|| "?".to_string());
+                    (s.name.clone(), s.method.clone(), format!("{disk:?} → {captured}"))
+                })
+                .collect(),
+            skipped: vec![],
+            offer_root: !st.is_root,
+            sudo_note,
+            baremetal: true,
+        });
+        st.msg = format!(
+            "confirm the BARE-METAL restore — {disk:?} WILL BE WIPED — [y] elevate · [n] cancel"
+        );
         return;
     }
     let opts = NativeOpts {
@@ -832,6 +982,7 @@ pub(crate) fn restore_begin_confirm(st: &mut State) {
                 skipped,
                 offer_root,
                 sudo_note,
+                baremetal: false,
             });
             st.msg = if offer_root {
                 "confirm the restore — [y] elevate · [s] run without root · [n] cancel".into()
@@ -851,6 +1002,22 @@ pub(crate) fn render_restore_confirm(f: &mut Frame, st: &State, area: ratatui::l
     let Some(c) = st.restore_confirm.as_ref() else { return; };
     let mut lines: Vec<Line> = Vec::new();
     lines.push(Line::from(Span::raw("")));
+    if c.baremetal {
+        let red = Style::default().fg(Color::Red).add_modifier(Modifier::BOLD);
+        lines.push(Line::styled(
+            " ⚠ BARE-METAL RESTORE — the target disk will be WIPED:",
+            red,
+        ));
+        lines.push(Line::styled(
+            "   GPT + filesystems + subvols re-provisioned from the capture,",
+            red,
+        ));
+        lines.push(Line::styled(
+            "   then the content restored. Everything on it is GONE.",
+            red,
+        ));
+        lines.push(Line::from(Span::raw("")));
+    }
     lines.push(Line::styled(
         format!(" will restore {} source(s):", c.included.len()),
         Style::default().fg(Color::White),
