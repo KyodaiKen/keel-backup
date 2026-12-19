@@ -556,25 +556,28 @@ fn note_log_paths(
     runlog: &std::sync::Arc<std::sync::Mutex<runlog::RunLog>>,
     dest_log_err: Option<&str>,
 ) {
-    let l = runlog.lock();
-    let Ok(l) = l else { return };
-    let (lp, dp) = l.paths();
-    let lp = lp.map(|p| p.display().to_string()).unwrap_or_else(|| "(none)".into());
-    match dest_log_err {
-        Some(e) => crate::plan::emit(
-            sink,
-            &crate::plan::RunEvent::Note(format!(
+    // Read the paths + format the message UNDER the lock, then DROP it
+    // BEFORE emitting. The sink is the runlog-wrapped sink: emitting
+    // through it locks the SAME Mutex<RunLog> to log the event first —
+    // holding the guard across the emit deadlocked the child (std Mutex
+    // is not reentrant; Kyo field report 2026-12-19: "nothing is showing,
+    // restore running — streaming…", child asleep at 0:00 CPU).
+    let msg = {
+        let l = runlog.lock();
+        let Ok(l) = l else { return };
+        let (lp, dp) = l.paths();
+        let lp = lp.map(|p| p.display().to_string()).unwrap_or_else(|| "(none)".into());
+        match dest_log_err {
+            Some(e) => format!(
                 "⚠ restore day-dir log could NOT be written ({e}) — only the local log exists: {lp}"
-            )),
-        ),
-        None => {
-            let dp = dp.map(|p| p.display().to_string()).unwrap_or_else(|| "(none)".into());
-            crate::plan::emit(
-                sink,
-                &crate::plan::RunEvent::Note(format!("run log: local {lp} · dest {dp}")),
-            );
+            ),
+            None => {
+                let dp = dp.map(|p| p.display().to_string()).unwrap_or_else(|| "(none)".into());
+                format!("run log: local {lp} · dest {dp}")
+            }
         }
-    }
+    };
+    crate::plan::emit(sink, &crate::plan::RunEvent::Note(msg));
 }
 
 fn cmd_restore_native_inner(
