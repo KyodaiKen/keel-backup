@@ -279,7 +279,7 @@ pub(crate) fn validate_selection(day: &restore::native::NativeDay, sel: &[restor
 /// re-runnable).
 fn cmd_restore_baremetal(day: &std::path::Path, disk: &std::path::Path, a: &RestoreArgs) -> Result<()> {
     let nd = restore::native::load_day(day)?;
-    let _spec = restore::native::provision::load(day)?.context(
+    let spec = restore::native::provision::load(day)?.context(
         "this day carries no gpt capture — cannot bare-metal restore (re-run the backup with a gpt source)",
     )?;
     // Selection: the one-shot JSON handoff (same read-then-delete shape
@@ -299,6 +299,22 @@ fn cmd_restore_baremetal(day: &std::path::Path, disk: &std::path::Path, a: &Rest
     if let Some(sel) = &selection {
         validate_selection(&nd, sel)?;
     }
+    // Stage (g) field bug (lab-pc 2026-12-19): the content stage drops
+    // off-disk (MANUAL) sources and gpt/efi items from the pipeline day —
+    // a selection carrying them would fail AFTER the wipe. Filter HERE
+    // (pre-wipe, locked design: validation before destruction) so the
+    // confirm banner is honest and the run cannot die mid-content.
+    let selection = if let Some(sel) = selection {
+        let dp = restore::native::provision_content::placement_table(day, &spec)?;
+        let (kept, dropped) =
+            restore::native::provision_content::filter_baremetal_selection(&nd, &dp.part_of, sel);
+        for (name, why) in &dropped {
+            println!("  SKIP: '{name}' — {why}");
+        }
+        Some(kept)
+    } else {
+        None
+    };
 
     // One confirm for the whole pipeline (interactive only; --yes and
     // piped invocations follow their established shapes).

@@ -117,6 +117,7 @@ pub(crate) fn start_restore(
         let mut st = shared.lock().expect("state lock");
         st.running = true;
         st.restore_running = true;
+        st.log_restore = true; // log panel streams THIS run — title it right
         st.restore_pid = Some(pid);
         st.restore_interrupt = false;
         // The child's output lands in the backup tab — take the user there.

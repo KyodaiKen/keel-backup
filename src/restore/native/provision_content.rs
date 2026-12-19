@@ -379,6 +379,91 @@ fn redefault_after(
 /// targets are ALWAYS the re-pointed mount paths — a selection entry's
 /// `target` would name a LIVE-system path, so bare-metal callers send
 /// `target: None` (the TUI does).
+/// Everything the placement stage needs: the source → partition table, the
+/// off-disk (MANUAL) entries, and the parsed manifest (the banner and the
+/// placeholder-clear loop want host/entries).
+pub(crate) struct DayPlacement {
+    pub(crate) part_of: BTreeMap<String, u32>,
+    /// (name, captured-source) pairs with no partition placement — keel/2
+    /// without a role match, or nested subvols the capture could not give
+    /// an fs identity for.
+    pub(crate) off_disk: Vec<(String, String)>,
+    pub(crate) manifest: MManifest,
+}
+
+/// The placement table for a day: which captured source lands on which
+/// partition of the provisioned disk, and which are MANUAL (off-disk).
+/// Shared by the content stage AND the pre-wipe selection filter of
+/// `--baremetal` — lab-pc field bug 2026-12-19: the content stage drops
+/// off-disk sources from the pipeline day, so a selection carrying them
+/// must be filtered BEFORE the wipe, not discovered missing AFTER it.
+pub(crate) fn placement_table(
+    day_dir: &Path,
+    spec: &provision::ProvisionSpec,
+) -> Result<DayPlacement> {
+    let mtext = std::fs::read_to_string(day_dir.join("manifest.yaml"))
+        .with_context(|| format!("reading {}", day_dir.join("manifest.yaml").display()))?;
+    let manifest: MManifest = serde_yaml::from_str(&mtext).context("parsing manifest.yaml")?;
+
+    // Placement table: source name → partition number. Off-disk sources
+    // (keel/2 without a role match; nested subvolumes the capture could
+    // not give an fs identity) are MANUAL items — RESTORE.sh parity: warn
+    // loudly, skip them, restore everything that DOES place. They are
+    // dropped from the pipeline day below (their captured paths point at
+    // the LIVE system — prepare probes/creates every step target).
+    let mut part_of: BTreeMap<String, u32> = BTreeMap::new();
+    let mut off_disk: Vec<(String, String)> = Vec::new();
+    for s in &manifest.entries {
+        if s.kind == "gpt" || s.kind == "efi" {
+            continue; // bare-metal: the layout already carries them
+        }
+        match place_source(s, &spec.info) {
+            Placement::Part(n) => {
+                part_of.insert(s.name.clone(), n);
+            }
+            Placement::OffDisk(src) => off_disk.push((s.name.clone(), src)),
+        }
+    }
+    Ok(DayPlacement {
+        part_of,
+        off_disk,
+        manifest,
+    })
+}
+
+/// Split a bare-metal selection into (restorable, dropped-with-reason).
+/// gpt/efi layout items and off-disk (MANUAL) sources can never be
+/// restored by the bare-metal pipeline — the layout already carries
+/// gpt/efi, and off-disk streams have no partition placement. RESTORE.sh
+/// parity: warn + skip them, never fail the run (lab-pc field bug
+/// 2026-12-19: the TUI selection carried var_lib_portables & co; the
+/// post-prune resolution bailed AFTER the wipe). Names unknown to the day
+/// are KEPT — that is a stale selection, and failing fast before the wipe
+/// is `validate_selection`'s job.
+pub(crate) fn filter_baremetal_selection(
+    day: &NativeDay,
+    part_of: &BTreeMap<String, u32>,
+    sel: Vec<super::dryrun::SelectedSource>,
+) -> (Vec<super::dryrun::SelectedSource>, Vec<(String, String)>) {
+    let mut kept = Vec::new();
+    let mut dropped = Vec::new();
+    for s in sel {
+        match day.sources.iter().find(|x| x.name == s.name) {
+            None => kept.push(s), // stale — validate_selection's territory
+            Some(src) if src.bare_metal => dropped.push((
+                s.name,
+                "gpt/efi layout item — the pipeline places it from the capture".to_string(),
+            )),
+            Some(_) if part_of.contains_key(s.name.as_str()) => kept.push(s),
+            Some(_) => dropped.push((
+                s.name,
+                "no partition placement (MANUAL) — place the stream manually".to_string(),
+            )),
+        }
+    }
+    (kept, dropped)
+}
+
 pub(crate) fn run_content(
     day_dir: &Path,
     disk: &Path,
@@ -391,29 +476,13 @@ pub(crate) fn run_content(
     let spec = provision::load(day_dir)?.context(
         "this day carries no gpt capture — cannot re-target content at a provisioned disk (re-run the backup with a gpt source)",
     )?;
-    let mtext = std::fs::read_to_string(day_dir.join("manifest.yaml"))
-        .with_context(|| format!("reading {}", day_dir.join("manifest.yaml").display()))?;
-    let manifest: MManifest = serde_yaml::from_str(&mtext).context("parsing manifest.yaml")?;
-
-    // Placement table: source name → partition number. Off-disk sources
-    // (keel/2 without a role match; nested subvolumes the capture could
-    // not give an fs identity) are MANUAL items — RESTORE.sh parity: warn
-    // loudly, skip them, restore everything that DOES place. They are
-    // dropped from the pipeline day below (their captured paths point at
-    // the LIVE system — prepare probes/creates every step target).
-    let mut part_of: BTreeMap<String, u32> = BTreeMap::new();
-    let mut off_disk: Vec<String> = Vec::new();
-    for s in &manifest.entries {
-        if s.kind == "gpt" || s.kind == "efi" {
-            continue; // bare-metal: the layout already carries them
-        }
-        match place_source(s, &spec.info) {
-            Placement::Part(n) => {
-                part_of.insert(s.name.clone(), n);
-            }
-            Placement::OffDisk(src) => off_disk.push(format!("{} ({})", s.name, src)),
-        }
-    }
+    // Placement table + manifest (shared helper — its doc says why the
+    // --baremetal path needs the same table PRE-wipe).
+    let DayPlacement {
+        part_of,
+        off_disk,
+        manifest,
+    } = placement_table(day_dir, &spec)?;
 
     // Plan + confirm: the disk is provisioned already, but writing a whole
     // system onto it is still a bare-metal operation — same posture as
@@ -431,9 +500,9 @@ pub(crate) fn run_content(
     }
     if !off_disk.is_empty() {
         println!();
-        for s in &off_disk {
+        for (name, src) in &off_disk {
             println!(
-                "  MANUAL: {s} — no captured partition placement (keel/2 day, or a \
+                "  MANUAL: {name} ({src}) — no captured partition placement (keel/2 day, or a \
                  nested subvol without fs identity) — place the stream manually"
             );
         }
@@ -475,6 +544,19 @@ pub(crate) fn run_content(
 
     // btrfs-send collision: clear the placeholders the layout stage made.
     let mut day = load_day(day_dir)?;
+    // Defense in depth: the --baremetal path already filtered the
+    // selection PRE-wipe (cmd_restore_baremetal); a selection arriving
+    // here with off-disk or gpt/efi entries would fail the post-prune
+    // resolution — drop them with a warning instead (standalone --content
+    // passes None today). Runs BEFORE the retain: the pruned day no
+    // longer knows the off-disk names.
+    let selection = selection.map(|sel| {
+        let (kept, dropped) = filter_baremetal_selection(&day, &part_of, sel);
+        for (name, why) in &dropped {
+            println!("  SKIP: selection '{name}' — {why}");
+        }
+        kept
+    });
     // MANUAL (off-disk) sources leave the pipeline day — their captured
     // paths are LIVE-system paths (see the placement comment above).
     day.sources.retain(|s| s.bare_metal || part_of.contains_key(&s.name));
@@ -499,8 +581,10 @@ pub(crate) fn run_content(
     }
 
     // The engine pipeline on the re-pointed day. The selection (stage g)
-    // name-filters + method-overrides INSIDE prepare/build_steps — the
-    // retargeted day stays complete.
+    // name-filters + method-overrides INSIDE prepare/build_steps. The day
+    // is NOT complete anymore — off-disk sources were pruned above, so the
+    // selection must carry no entry they name (filtered pre-wipe in
+    // cmd_restore_baremetal, and again before the retain).
     let retargeted = retarget_day(&day, &part_of, &mounts)?;
     let opts = super::dryrun::NativeOpts { target_dir: None, source: None, method: None, selection };
     let prepared = super::exec::prepare(&retargeted, &opts)?;
@@ -893,6 +977,55 @@ mod tests {
         let oids = provision::parse_subvol_oids("ID 256 gen 45 top level 5 path @\nID 257 gen 46 top level 5 path @home");
         assert_eq!(oids.get("@"), Some(&256));
         assert_eq!(oids.get("@home"), Some(&257));
+    }
+
+    // --- stage (g) field-bug regression (lab-pc 2026-12-19): a TUI
+    // selection carrying off-disk / gpt-efi sources must be filtered out
+    // — resolving them against the pruned pipeline day bailed AFTER the
+    // wipe ("selection: no source 'var_lib_portables' in this day"). ---
+    fn nsrc_f(name: &str, kind: &str, bare_metal: bool) -> NativeSource {
+        NativeSource {
+            name: name.into(),
+            captured: "/x".into(),
+            category: "os".into(),
+            kind: kind.into(),
+            subvol: None,
+            methods: vec![],
+            bare_metal,
+            esp: false,
+        }
+    }
+
+    #[test]
+    fn filter_baremetal_selection_drops_unplaceable_keeps_placed() {
+        use crate::restore::native::dryrun::SelectedSource;
+        let d = NativeDay {
+            day_dir: PathBuf::from("/day"),
+            host: "lab-pc".into(),
+            completed_utc: String::new(),
+            complete: true,
+            sources: vec![
+                nsrc_f("rootfs", "tree", false),
+                nsrc_f("var_lib_portables", "tree", false),
+                nsrc_f("gpt-nvme0n1", "gpt", true),
+            ],
+        };
+        let mut part_of = BTreeMap::new();
+        part_of.insert("rootfs".to_string(), 2u32);
+        let sel = vec![
+            SelectedSource { name: "rootfs".into(), method: "btrfs-send".into(), target: None },
+            SelectedSource { name: "var_lib_portables".into(), method: "tar".into(), target: None },
+            SelectedSource { name: "gpt-nvme0n1".into(), method: "gpt".into(), target: None },
+            SelectedSource { name: "stale-src".into(), method: "tar".into(), target: None },
+        ];
+        let (kept, dropped) = filter_baremetal_selection(&d, &part_of, sel);
+        let kept_names: Vec<&str> = kept.iter().map(|s| s.name.as_str()).collect();
+        // placed kept; unknown-to-day kept (validate_selection's job — it
+        // bails pre-wipe on stale names, this filter must not hide them).
+        assert_eq!(kept_names, vec!["rootfs", "stale-src"], "placed + unknown kept");
+        let dropped_names: Vec<&str> = dropped.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(dropped_names, vec!["var_lib_portables", "gpt-nvme0n1"], "off-disk + gpt dropped");
+        assert!(dropped.iter().all(|(_, why)| !why.is_empty()));
     }
 
     // silence unused-import warnings for test-only helpers

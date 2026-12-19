@@ -481,7 +481,15 @@ pub(crate) fn render_log(f: &mut Frame, st: &mut State, area: ratatui::layout::R
     st.log_bottom = bottom;
     f.render_widget(
         Paragraph::new(lines)
-            .block(Block::default().borders(ratatui::widgets::Borders::ALL).title("backup — live run output"))
+            .block(
+                Block::default()
+                    .borders(ratatui::widgets::Borders::ALL)
+                    .title(if st.log_restore {
+                        "restore — live run output"
+                    } else {
+                        "backup — live run output"
+                    }),
+            )
             .wrap(ratatui::widgets::Wrap { trim: false })
             .scroll((offset as u16, 0)),
         area,

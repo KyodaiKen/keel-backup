@@ -335,6 +335,11 @@ pub(crate) struct State {
     // the post-`sudo -v` elevated spawn.
     pub(crate) restore_confirm: Option<RestoreConfirm>,
     pub(crate) restore_running: bool,
+    // The log panel (backup tab) streams BOTH backup and restore output;
+    // this flag titles it for what it actually shows (lab-pc field test:
+    // a restore run under a hardcoded "backup — live run output" title
+    // read like a backup had run).
+    pub(crate) log_restore: bool,
     pub(crate) restore_pid: Option<u32>,
     pub(crate) restore_interrupt: bool,
     // #13: pid of the elevated `sudo -- keel run` child (None for in-process
@@ -402,6 +407,7 @@ impl State {
             restore_disks: None,
             restore_confirm: None,
             restore_running: false,
+            log_restore: false,
             restore_pid: None,
             restore_interrupt: false,
             run_pid: None,

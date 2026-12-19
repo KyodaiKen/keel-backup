@@ -186,6 +186,7 @@ pub(crate) fn spawn_run(shared: Arc<Mutex<State>>) -> Result<()> {
     {
         let mut st = shared.lock().expect("state lock");
         st.running = true;
+        st.log_restore = false; // backup run — the log panel titles itself so
         st.confirm_start = false;
         st.msg = "run started — streaming…".into();
         // Fresh run-total accounting (keel #9): a re-run must not inherit
@@ -309,6 +310,7 @@ pub(crate) fn spawn_elevated_run(shared: Arc<Mutex<State>>) -> Result<()> {
     {
         let mut st = shared.lock().expect("state lock");
         st.running = true;
+        st.log_restore = false; // backup run — the log panel titles itself so
         // #13: remember the child so the confirmed-abort path can SIGINT it
         // (its handler deletes in-flight snapshots before exiting 130).
         st.run_pid = Some(child.id());
