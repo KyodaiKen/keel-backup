@@ -171,6 +171,62 @@ fn parse_subvol_option(options: &str) -> Option<String> {
     None
 }
 
+/// The filesystem-TOP-relative path of an UNMOUNTED btrfs subvolume root —
+/// the case [`subvol_of`] cannot resolve.
+///
+/// `subvol_of` parses findmnt's `subvol=` option, which only exists for
+/// MOUNTED subvolumes. A nested subvolume that is not separately mounted
+/// (lab-pc field report 2026-12-19: `/var/lib/portables`,
+/// `/var/lib/machines`, `/.snapshots` — real subvolume roots, but no mount
+/// point of their own) carries no `subvol=` → the manifest lost the name →
+/// restore could not rename the received stream (WARN "place it manually",
+/// the subvol stranded under its `.keel-*` captured name).
+///
+/// Root-free: a subvolume root carries inode 256 (the
+/// [`is_btrfs_subvolume_root`] check — the same trick
+/// [`find_nested_subvolumes`] uses, no root needed), and the filesystem-top
+/// path is computed from the CONTAINING mount (`findmnt --target`):
+/// `<containing subvol>/<path relative to the mount>`. Returns `None` when
+/// `path` is not a subvolume root, is not on btrfs, or IS itself a mount
+/// point (then `subvol_of` owns it).
+pub fn subvol_path_from_top(path: &Path) -> Option<String> {
+    if !is_btrfs_subvolume_root(path) {
+        return None;
+    }
+    let out = std::process::Command::new("findmnt")
+        .args(["-n", "-o", "TARGET,OPTIONS", "--target"])
+        .arg(path)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let line = String::from_utf8_lossy(&out.stdout);
+    subvol_path_from_mount(path, line.trim())
+}
+
+/// Pure core of [`subvol_path_from_top`]: `path` + one
+/// `findmnt -n -o TARGET,OPTIONS --target` line → the filesystem-top
+/// relative subvol path. Split out so the join logic is unit-testable
+/// without a live btrfs. Returns `None` when `path` is not under the
+/// reported mount or IS the mount point (a mounted subvol — `subvol_of`
+/// owns that case).
+pub(crate) fn subvol_path_from_mount(path: &Path, findmnt_line: &str) -> Option<String> {
+    let mut it = findmnt_line.split_whitespace();
+    let mount = it.next()?;
+    let opts = it.collect::<Vec<_>>().join(" ");
+    // The containing mount's subvolume ("" = top-level / subvolid=5 mount).
+    let sub = parse_subvol_option(&opts).unwrap_or_default();
+    // The source path relative to the containing mount.
+    let rel = path.strip_prefix(mount).ok()?;
+    let rel = rel.to_string_lossy().trim_start_matches('/').to_string();
+    if rel.is_empty() {
+        // `path` IS the mount point — a mounted subvol; `subvol_of` owns it.
+        return None;
+    }
+    Some(if sub.is_empty() { rel } else { format!("{sub}/{rel}") })
+}
+
 /// Resolve the block device backing the filesystem that contains `path`
 /// (e.g. `/dev/nvme0n1p3`), stripping any btrfs subvolume suffix.
 ///
@@ -299,6 +355,72 @@ mod tests {
             parse_subvol_option("rw,relatime,subvolid=257,subvol=/root\n"),
             Some("root".to_string())
         );
+    }
+
+    /// Pure core of [`subvol_path_from_top`] — the capture-side fix for
+    /// Kyo's field report 2026-12-19 (unmounted nested subvolume roots lost
+    /// their manifest name → restore could not rename the received stream).
+    #[test]
+    fn subvol_path_from_mount_joins_containing_subvol_and_rel() {
+        use std::path::Path;
+        // Nested subvol inside a NAMED containing subvolume (lab-pc shape:
+        // /var/lib/portables inside the root subvol "root").
+        assert_eq!(
+            subvol_path_from_mount(
+                Path::new("/var/lib/portables"),
+                "/ rw,relatime,subvolid=257,subvol=/root"
+            )
+            .as_deref(),
+            Some("root/var/lib/portables")
+        );
+        // Nested subvol inside a TOP-LEVEL (subvolid=5) containing mount.
+        assert_eq!(
+            subvol_path_from_mount(
+                Path::new("/mnt/data/GIT/x"),
+                "/mnt/data rw,subvolid=5,subvol=/"
+            )
+            .as_deref(),
+            Some("GIT/x")
+        );
+        // No subvol= token at all (top-level mount) → bare relative path.
+        assert_eq!(
+            subvol_path_from_mount(Path::new("/var/lib/foo"), "/ rw,relatime").as_deref(),
+            Some("var/lib/foo")
+        );
+        // The path IS the mount point → a mounted subvol (subvol_of owns it).
+        assert_eq!(
+            subvol_path_from_mount(Path::new("/"), "/ rw,subvolid=257,subvol=/root"),
+            None
+        );
+        // The path is not under the reported mount → cannot compute.
+        assert_eq!(
+            subvol_path_from_mount(Path::new("/var/lib/foo"), "/mnt/data rw,subvol=/"),
+            None
+        );
+        // Degenerate findmnt line → None.
+        assert_eq!(subvol_path_from_mount(Path::new("/x"), ""), None);
+    }
+
+    /// [`subvol_path_from_top`] end-to-end on the live host. FELINE carries
+    /// no unmounted nested subvolume to exercise the positive path (that is
+    /// the pure test's job), so this asserts the two None shapes that hold
+    /// on ANY host: a non-subvolume directory, and a mount point itself.
+    #[test]
+    fn subvol_path_from_top_live_none_shapes() {
+        if running_in_container() {
+            eprintln!("skipping: live host test (inside a container)");
+            return;
+        }
+        // /usr/share is a plain directory inside the root fs — not a
+        // subvolume root (inode != 256) → None regardless of fstype.
+        assert_eq!(
+            subvol_path_from_top(Path::new("/usr/share")),
+            None,
+            "a plain directory is not a subvolume root"
+        );
+        // / is a mount point — even when it IS a subvolume root, the
+        // relative part is empty → None (subvol_of owns mounted subvols).
+        assert_eq!(subvol_path_from_top(Path::new("/")), None, "the mount point itself");
     }
 
     #[test]

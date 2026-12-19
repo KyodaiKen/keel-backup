@@ -172,8 +172,22 @@ pub fn run(plan: &Plan, profile: &Profile, ev: &EventArc, dry_run: bool) -> Resu
         // places received streams under this name so fstab's `subvol=`
         // entries (and the first boot) work. None = top-level / non-btrfs.
         let subvol = match &it.spec {
-            SourceSpec::Tree { .. } =>
-                crate::detect::subvol_of(std::path::Path::new(&it.source)),
+            SourceSpec::Tree { .. } => {
+                let p = std::path::Path::new(&it.source);
+                // Mounted subvol (findmnt `subvol=`) — the normal case.
+                if let Some(s) = crate::detect::subvol_of(p) {
+                    Some(s)
+                } else {
+                    // Kyo field report 2026-12-19: an UNMOUNTED nested
+                    // subvolume root (lab-pc /var/lib/portables, /var/lib/
+                    // machines, /.snapshots) has no mount point → subvol_of
+                    // finds nothing → the manifest lost the name → restore
+                    // could not rename the received stream (stranded under
+                    // its `.keel-*` captured name). Detect the subvolume
+                    // root by inode and record its filesystem-top path.
+                    crate::detect::subvol_path_from_top(p)
+                }
+            }
             _ => None,
         };
 
