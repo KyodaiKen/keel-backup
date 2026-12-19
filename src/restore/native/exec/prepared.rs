@@ -129,6 +129,23 @@ impl Prepared {
         let run_start = Instant::now();
         let total = self.runnable.len();
 
+        // Kyo 2026-12-19 (total-bar fix): ALL totals upfront — capture
+        // parity (Bug#1 lesson): the run-total denominator must show the
+        // WHOLE run's estimate from the START, not grow as each step
+        // begins (the old lazy per-step emission made the early % wrong —
+        // the denominator was only the sources started so far). Units:
+        // tar/btrfs = the payload stream's on-disk size (what flows into
+        // the decoder — "the data read is our progress indication",
+        // Kyo); squashfs keeps the manifest raw estimate (kernel decoder).
+        for (i, step) in self.runnable.iter().enumerate() {
+            let t = match step.engine.as_str() {
+                "tar" | "btrfs-send" => step.payload_size,
+                "squashfs" => step.raw_total,
+                _ => continue, // borg/plain count up — no total, no weight
+            };
+            self.ev_emit(&RunEvent::SourceTotal { idx: i, total: t.filter(|t| *t > 0) });
+        }
+
         for step in &self.deferred {
             let (_, inc) = DEFERRED_ENGINES
                 .iter()
@@ -165,15 +182,7 @@ impl Prepared {
                 engine: step.engine.clone(),
                 out_rel: step.target.display().to_string(),
             });
-            // Finite total ONLY when the engine reports bytes (tar /
-            // btrfs-send / squashfs-rsync): a total without Progress would
-            // stall the bar at 0 — borg/plain count up instead.
-            if matches!(step.engine.as_str(), "tar" | "btrfs-send" | "squashfs") {
-                self.ev_emit(&RunEvent::SourceTotal {
-                    idx: i,
-                    total: step.raw_total.filter(|t| *t > 0),
-                });
-            }
+            // (The SourceTotal for this step went out UPFRONT — see above.)
             let ctx = self
                 .events
                 .as_ref()

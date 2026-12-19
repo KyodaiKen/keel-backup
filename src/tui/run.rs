@@ -1088,7 +1088,24 @@ pub(crate) fn run_loop(
                         st.plan_scroll = st.plan_sel;
                     }
                 } else if st.tab == 2 {
-                    st.log_scroll = usize::MAX; // follow to bottom
+                    // Kyo 2026-12-19 (mouse-scroll bug): Down steps ONE
+                    // line, exactly like Up — it must NOT jump to the
+                    // bottom. The terminal translates mouse-wheel down
+                    // into Down arrows, and the old `usize::MAX`
+                    // follow-bottom made every wheel-click snap to the
+                    // last line ("scrolling up works normally" — the
+                    // asymmetry WAS the bug). Follow-bottom re-arms only
+                    // when a step actually reaches the bottom page
+                    // (log_bottom = the last full page offset, from the
+                    // previous draw).
+                    if st.log_scroll != usize::MAX {
+                        let next = st.log_scroll + 1;
+                        st.log_scroll = if next >= st.log_bottom {
+                            usize::MAX
+                        } else {
+                            next
+                        };
+                    }
                 }
             }
             KeyCode::Enter => {

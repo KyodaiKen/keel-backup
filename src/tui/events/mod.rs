@@ -87,12 +87,21 @@ pub(crate) fn apply_event(st: &mut State, e: &RunEvent) {
             st.events.push(Line::styled(format!("   ✘ failed: {err}"), Style::default().fg(Color::Red)));
         }
         RunEvent::SourceDone { idx, raw, .. } => {
+            // Kyo 2026-12-19 (total-bar fix): only sources that were
+            // WEIGHTED into the denominator (a finite SourceTotal) count
+            // their bytes toward the run-total numerator — a count-up
+            // source (borg/plain/kind) has no denominator share, so
+            // adding its bytes would overshoot the bar. Check BEFORE the
+            // totals entry is removed below.
+            let weighted = st.totals.contains_key(idx);
             st.bars.remove(idx);
             st.totals.remove(idx);
             st.starts.remove(idx);
             st.live.remove(idx);
             // Actual bytes moved → run-total bar numerator (keel #9).
-            st.run_done_raw = st.run_done_raw.saturating_add(*raw);
+            if weighted {
+                st.run_done_raw = st.run_done_raw.saturating_add(*raw);
+            }
         }
         RunEvent::Manifest(s) => st
             .events

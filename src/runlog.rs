@@ -135,9 +135,15 @@ impl RunLog {
     /// the DayDir event; dry runs never touch the destination. 0600 from
     /// birth — logs quote paths and notes, and backups are private by
     /// default. Append mode: same-day runs share the file, banner-separated.
-    pub fn open_dest(&mut self, day: &Path) {
+    ///
+    /// Kyo 2026-12-19: the failure is RETURNED (never fatal — a missing
+    /// dest log never fails a run), but no longer silent: a restore from a
+    /// read-only source mount (keel's discover auto-mounts ro) used to
+    /// leave NO log anywhere persistent with no hint why. Callers surface
+    /// the error (the restore CLI prints a warning line).
+    pub fn open_dest(&mut self, day: &Path) -> Result<(), String> {
         if self.dest.is_some() {
-            return;
+            return Ok(());
         }
         let path = day.join("keel-run.log");
         let mut opts = OpenOptions::new();
@@ -159,8 +165,9 @@ impl RunLog {
                 let _ = f.flush();
                 self.dest = Some(f);
                 self.dest_path = Some(path);
+                Ok(())
             }
-            Err(_) => {} // best effort — a missing dest log never fails the run
+            Err(e) => Err(format!("{}: {e}", path.display()))
         }
     }
 
@@ -170,7 +177,10 @@ impl RunLog {
     pub fn log_event(&mut self, e: &RunEvent) {
         if let RunEvent::DayDir(day) = e {
             if !self.dry_run {
-                self.open_dest(Path::new(day));
+                // Best effort here (the explicit restore-path call already
+                // surfaced any failure); a retry on a read-only mount just
+                // fails again, silently.
+                let _ = self.open_dest(Path::new(day));
             }
         }
         let Some(body) = fmt_event(e) else { return };
@@ -447,14 +457,14 @@ mod tests {
         assert!(body.contains("FINISH   run complete"));
         assert!(body.contains("FINISH run took"), "finish summary line");
         // Append semantics: a second "run" on the same day adds, not replaces.
-        log.open_dest(&day); // no-op: dest already open
+        let _ = log.open_dest(&day); // no-op: dest already open
         drop(log);
         let mut log2 = RunLog {
             local: None, local_path: None, dest: None, dest_path: None,
             banner: "BANNER2".into(), start: Instant::now(), dry_run: false,
             src_start: HashMap::new(),
         };
-        log2.open_dest(&day);
+        let _ = log2.open_dest(&day);
         log2.log_event(&RunEvent::Note("second run".into()));
         let body = read(&dest);
         assert!(body.contains("BANNER") && body.contains("BANNER2"), "same-day runs append");

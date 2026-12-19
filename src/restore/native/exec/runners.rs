@@ -33,21 +33,34 @@ pub(super) struct LineProgress {
     start: Instant,
     last: Option<Instant>,
     interval: Duration,
+    /// Kyo 2026-12-19: the EVENT ticks run at a separate (fast) cadence —
+    /// capture parity means the TUI bars move like the capture bars (~100
+    /// ms), while the ▸ TEXT lines stay at the slow cadence (a text line
+    /// per 100 ms would drown the log). Two instants, two intervals.
+    last_ev: Option<Instant>,
+    ev_interval: Duration,
     /// Increment 2 (Kyo 2026-12-19): JSON event emitter — when Some, ticks
     /// become `RunEvent::Progress`/`Note` on the sink (the TUI draws bars,
     /// capture parity) and NO text lines print (stdout stays JSON-clean).
     events: Option<(EventArc, usize)>,
 }
 
+/// Kyo 2026-12-19: event-tick cadence — "make it like when capturing
+/// (100ms)". The runners' poll loop sleeps 120 ms, so this is the
+/// effective rate (poll-bound), matching the capture side.
+const EV_TICK: Duration = Duration::from_millis(100);
+/// Text-line cadence (▸ lines in piped non-event mode — keep slow).
+const TEXT_TICK: Duration = Duration::from_secs(2);
+
 impl LineProgress {
-    /// Byte-counted shape (tar/btrfs/rsync): `total` = the day's raw
-    /// estimate when known, else the line counts up.
+    /// Byte-counted shape (tar/btrfs/rsync): `total` = the source's stream
+    /// size when known, else the line counts up.
     fn bytes(name: &str, engine: &str, total: Option<u64>) -> Self {
         Self::with_interval(
             format!("{name} ({engine})"),
             total,
             !std::io::stdout().is_terminal(),
-            Duration::from_secs(2),
+            TEXT_TICK,
         )
     }
     /// Text shape (borg): the tick carries borg's own progress line — no
@@ -57,7 +70,7 @@ impl LineProgress {
             format!("{name} ({engine})"),
             None,
             !std::io::stdout().is_terminal(),
-            Duration::from_secs(2),
+            TEXT_TICK,
         )
     }
     fn with_interval(label: String, total: Option<u64>, piped: bool, interval: Duration) -> Self {
@@ -68,6 +81,8 @@ impl LineProgress {
             start: Instant::now(),
             last: None,
             interval,
+            last_ev: None,
+            ev_interval: EV_TICK,
             events: None,
         }
     }
@@ -77,13 +92,20 @@ impl LineProgress {
         self.events = Some((ev.sink.clone(), ev.idx));
         self
     }
-    /// Throttled byte tick (call from the runner's poll loop).
+    /// Throttled byte tick (call from the runner's poll loop). Event ticks
+    /// run at [`EV_TICK`] (100 ms — capture parity, Kyo 2026-12-19); text
+    /// ticks at the slow cadence (log spam guard).
     fn tick(&mut self, raw: u64) {
-        if !self.allow() {
+        if self.events.is_some() {
+            if !self.allow_ev() {
+                return;
+            }
+            if let Some((sink, idx)) = &self.events {
+                emit(sink, &RunEvent::Progress { idx: *idx, raw, written: raw });
+            }
             return;
         }
-        if let Some((sink, idx)) = &self.events {
-            emit(sink, &RunEvent::Progress { idx: *idx, raw, written: raw });
+        if !self.allow() {
             return;
         }
         if !self.piped {
@@ -134,6 +156,18 @@ impl LineProgress {
         self.last = Some(now);
         true
     }
+    /// Event-tick throttle — separate instant from the text ticks so the
+    /// two cadences never interfere.
+    fn allow_ev(&mut self) -> bool {
+        let now = Instant::now();
+        if let Some(t) = self.last_ev {
+            if now.duration_since(t) < self.ev_interval {
+                return false;
+            }
+        }
+        self.last_ev = Some(now);
+        true
+    }
 }
 
 /// One progress line body: "4.2 GiB / 15.6 GiB (27%) · 1m 12s" — the total
@@ -152,16 +186,20 @@ fn fmt_tick(raw: u64, total: Option<u64>, took: Duration) -> String {
 }
 
 /// `zstd -dc <art> | tar -x -C <target> --numeric-owner --xattrs --xattrs-include='*' [--same-owner]`.
-/// The pump thread counts extracted raw bytes (the progress position); both
-/// children's stderr is kept for the error message.
+/// Kyo 2026-12-19 (total-bar fix): the progress counter sits on the
+/// DECODER INPUT side — an input pump reads the stream file and feeds
+/// zstd's stdin, counting the bytes that flow into the decoder ("the data
+/// read is our progress indication itself"); the total is the stream
+/// file's size (same unit). The output pump (zstd → tar) forwards without
+/// counting. Both children's stderr is kept for the error message.
 pub(super) fn run_tar(step: &Step, root: bool, mp: &MultiProgress, ev: Option<&StepEvents>) -> Result<u64> {
     let art = step.payload.as_deref().context("no payload for tar step")?;
-    let finite = step.raw_total.filter(|t| *t > 0);
+    let finite = step.payload_size.filter(|t| *t > 0);
     let bar = mp.add(ProgressBar::new(finite.unwrap_or(u64::MAX)));
     bar.set_style(
         ProgressStyle::with_template(match finite {
             Some(_) => "{spinner} {msg}  |  {bytes} / {total}  ETA {eta}  →  {prefix}",
-            None => "{spinner} {msg}  |  {bytes} extracted  →  {prefix}",
+            None => "{spinner} {msg}  |  {bytes} read  →  {prefix}",
         })
         .unwrap()
         .tick_chars(TICKS),
@@ -169,9 +207,13 @@ pub(super) fn run_tar(step: &Step, root: bool, mp: &MultiProgress, ev: Option<&S
     bar.set_message(format!("restoring {} (tar)", step.name));
     bar.set_prefix(step.target.display().to_string());
 
+    // The stream file opens HERE (fail fast, clear error) — the input pump
+    // owns the handle; zstd reads from OUR pipe so the pump can count.
+    let mut art_file = std::fs::File::open(art)
+        .with_context(|| format!("failed to open stream {}", art.display()))?;
     let mut zstd = Command::new("zstd")
         .arg("-dc")
-        .arg(art)
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -209,13 +251,34 @@ pub(super) fn run_tar(step: &Step, root: bool, mp: &MultiProgress, ev: Option<&S
         .spawn()
         .context("failed to spawn tar")?;
 
+    let mut z_in = zstd.stdin.take().expect("stdin piped");
     let mut z_out = zstd.stdout.take().expect("stdout piped");
     let mut t_in = tar.stdin.take().expect("stdin piped");
     let raw = Arc::new(AtomicU64::new(0));
 
-    // Pump thread: decompressed bytes → tar, counting as they flow.
+    // INPUT pump: stream file → zstd stdin, counting the decoder-input
+    // bytes (the progress position — Kyo's "data read" metric).
     let raw_pump = raw.clone();
-    let pump = std::thread::spawn(move || {
+    let pump_in = std::thread::spawn(move || {
+        let mut buf = [0u8; 1 << 16];
+        loop {
+            match art_file.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if z_in.write_all(&buf[..n]).is_err() {
+                        break; // zstd died — the wait below surfaces it
+                    }
+                    raw_pump.fetch_add(n as u64, Ordering::Relaxed);
+                }
+                Err(_) => break,
+            }
+        }
+        // z_in dropped here → zstd sees EOF.
+    });
+
+    // OUTPUT pump: zstd stdout → tar stdin (forwards; no counting — the
+    // input side is the progress unit now).
+    let pump_out = std::thread::spawn(move || {
         let mut buf = [0u8; 1 << 16];
         loop {
             match z_out.read(&mut buf) {
@@ -224,7 +287,6 @@ pub(super) fn run_tar(step: &Step, root: bool, mp: &MultiProgress, ev: Option<&S
                     if t_in.write_all(&buf[..n]).is_err() {
                         break; // tar died
                     }
-                    raw_pump.fetch_add(n as u64, Ordering::Relaxed);
                 }
                 Err(_) => break,
             }
@@ -253,7 +315,8 @@ pub(super) fn run_tar(step: &Step, root: bool, mp: &MultiProgress, ev: Option<&S
     let t_err_h = tar.stderr.take();
     let t_status = tar.wait().context("waiting for tar")?;
     let t_err = t_err_h.map(|mut h| stderr_text(&mut h)).unwrap_or_default();
-    let pump_res = pump.join();
+    let in_res = pump_in.join();
+    let out_res = pump_out.join();
     let z_err_h = zstd.stderr.take();
     let z_status = zstd.wait().context("waiting for zstd")?;
     let z_err = z_err_h.map(|mut h| stderr_text(&mut h)).unwrap_or_default();
@@ -261,7 +324,7 @@ pub(super) fn run_tar(step: &Step, root: bool, mp: &MultiProgress, ev: Option<&S
     bar.set_position(raw.load(Ordering::Relaxed));
     bar.finish_and_clear();
 
-    if pump_res.is_err() {
+    if in_res.is_err() || out_res.is_err() {
         bail!("pipe pump thread panicked while extracting {}", art.display());
     }
     if !t_status.success() {
@@ -288,12 +351,14 @@ pub(super) fn run_tar(step: &Step, root: bool, mp: &MultiProgress, ev: Option<&S
 /// never abort the restore over it.
 pub(super) fn run_btrfs(step: &Step, mp: &MultiProgress, ev: Option<&StepEvents>) -> Result<u64> {
     let art = step.payload.as_deref().context("no payload for btrfs-send step")?;
-    let finite = step.raw_total.filter(|t| *t > 0);
+    // Kyo 2026-12-19 (total-bar fix): decoder-input units — the total is
+    // the stream file's size; the counter reads the input side (below).
+    let finite = step.payload_size.filter(|t| *t > 0);
     let bar = mp.add(ProgressBar::new(finite.unwrap_or(u64::MAX)));
     bar.set_style(
         ProgressStyle::with_template(match finite {
             Some(_) => "{spinner} {msg}  |  {bytes} / {total}  ETA {eta}  →  {prefix}",
-            None => "{spinner} {msg}  |  {bytes} received  →  {prefix}",
+            None => "{spinner} {msg}  |  {bytes} read  →  {prefix}",
         })
         .unwrap()
         .tick_chars(TICKS),
@@ -306,9 +371,13 @@ pub(super) fn run_btrfs(step: &Step, mp: &MultiProgress, ev: Option<&StepEvents>
     // the receive itself reports any real problem.
     let before = subvol_list(&step.target);
 
+    // The stream file opens HERE (fail fast, clear error) — the input pump
+    // owns the handle; zstd reads from OUR pipe so the pump can count.
+    let mut art_file = std::fs::File::open(art)
+        .with_context(|| format!("failed to open stream {}", art.display()))?;
     let mut zstd = Command::new("zstd")
         .arg("-dc")
-        .arg(art)
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -321,13 +390,33 @@ pub(super) fn run_btrfs(step: &Step, mp: &MultiProgress, ev: Option<&StepEvents>
         .spawn()
         .context("failed to spawn btrfs receive")?;
 
+    let mut z_in = zstd.stdin.take().expect("stdin piped");
     let mut z_out = zstd.stdout.take().expect("stdout piped");
     let mut r_in = recv.stdin.take().expect("stdin piped");
     let raw = Arc::new(AtomicU64::new(0));
 
-    // Pump thread: decompressed stream → btrfs receive, counting as it flows.
+    // INPUT pump: stream file → zstd stdin, counting the decoder-input
+    // bytes (the progress position — Kyo's "data read" metric).
     let raw_pump = raw.clone();
-    let pump = std::thread::spawn(move || {
+    let pump_in = std::thread::spawn(move || {
+        let mut buf = [0u8; 1 << 16];
+        loop {
+            match art_file.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if z_in.write_all(&buf[..n]).is_err() {
+                        break; // zstd died — the wait below surfaces it
+                    }
+                    raw_pump.fetch_add(n as u64, Ordering::Relaxed);
+                }
+                Err(_) => break,
+            }
+        }
+        // z_in dropped here → zstd sees EOF.
+    });
+
+    // OUTPUT pump: zstd stdout → btrfs receive (forwards; no counting).
+    let pump_out = std::thread::spawn(move || {
         let mut buf = [0u8; 1 << 16];
         loop {
             match z_out.read(&mut buf) {
@@ -336,7 +425,6 @@ pub(super) fn run_btrfs(step: &Step, mp: &MultiProgress, ev: Option<&StepEvents>
                     if r_in.write_all(&buf[..n]).is_err() {
                         break; // btrfs receive died
                     }
-                    raw_pump.fetch_add(n as u64, Ordering::Relaxed);
                 }
                 Err(_) => break,
             }
@@ -365,7 +453,8 @@ pub(super) fn run_btrfs(step: &Step, mp: &MultiProgress, ev: Option<&StepEvents>
     let r_err_h = recv.stderr.take();
     let r_status = recv.wait().context("waiting for btrfs receive")?;
     let r_err = r_err_h.map(|mut h| stderr_text(&mut h)).unwrap_or_default();
-    let pump_res = pump.join();
+    let in_res = pump_in.join();
+    let out_res = pump_out.join();
     let z_err_h = zstd.stderr.take();
     let z_status = zstd.wait().context("waiting for zstd")?;
     let z_err = z_err_h.map(|mut h| stderr_text(&mut h)).unwrap_or_default();
@@ -373,7 +462,7 @@ pub(super) fn run_btrfs(step: &Step, mp: &MultiProgress, ev: Option<&StepEvents>
     bar.set_position(raw.load(Ordering::Relaxed));
     bar.finish_and_clear();
 
-    if pump_res.is_err() {
+    if in_res.is_err() || out_res.is_err() {
         bail!("pipe pump thread panicked while receiving {}", art.display());
     }
     if !r_status.success() {

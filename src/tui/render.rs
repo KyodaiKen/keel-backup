@@ -235,7 +235,16 @@ pub(crate) fn render_bars(f: &mut Frame, st: &State, area: ratatui::layout::Rect
     }
 
     // ---- run total: Σ estimates vs Σ actual raw moved -----------------------
-    let in_flight: u64 = st.bars.values().map(|(raw, _)| *raw).sum();
+    // Kyo 2026-12-19 (total-bar fix): only bars of sources that were
+    // WEIGHTED into the denominator (a finite total) contribute their
+    // in-flight bytes — a count-up source's bar must not overshoot the
+    // run-total numerator (mirrors the SourceDone gate in apply_event).
+    let in_flight: u64 = st
+        .bars
+        .iter()
+        .filter(|(idx, _)| st.totals.contains_key(*idx))
+        .map(|(_, (raw, _))| *raw)
+        .sum();
     let done = st.run_done_raw.saturating_add(in_flight);
     let run_pct = progress::pct(done, st.run_total);
     let bar = progress::bar_glyphs(run_pct, bar_w);

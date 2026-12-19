@@ -519,7 +519,13 @@ fn cmd_restore_native(a: &RestoreArgs) -> Result<()> {
         };
         if let Ok(mut l) = runlog.lock() {
             l.note(&format!("RESTORE mode: {mode} — day {}", day.display()));
-            l.open_dest(&day);
+            // Kyo 2026-12-19 (runlog visibility): surface a failed dest-log
+            // open — restores from a read-only discover mount used to leave
+            // no log anywhere persistent and no hint why (open failed
+            // silently). Never fatal: the run proceeds regardless.
+            if let Err(e) = l.open_dest(&day) {
+                eprintln!("warning: restore log could not be written to {e} (source mounted read-only?)");
+            }
         }
     }
     let r = cmd_restore_native_inner(a, day, &runlog);

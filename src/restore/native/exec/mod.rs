@@ -62,6 +62,13 @@ struct Step {
     strip: usize,
     /// Manifest `raw_bytes` — the finite progress-bar total for tar.
     raw_total: Option<u64>,
+    /// Kyo 2026-12-19 (total-bar fix): the payload STREAM file's on-disk
+    /// size — what flows into the decoder (zstd), the unit the tar/btrfs
+    /// progress counters moved to. Stat'd at build time ("evaluate the
+    /// total at the start", Kyo); None = absent/unstatable (count-up).
+    /// Only tar/btrfs-send consume it — squashfs keeps the raw estimate
+    /// (its "decoder" is the kernel; rsync bytes are raw units).
+    payload_size: Option<u64>,
     /// True for the ESP source (`/boot/efi`): vfat cannot hold xattrs (the
     /// policy's genfscon synthesizes dosfs_t), so its tar extract keeps the
     /// defaults — `--xattrs-include='*'` there would spam a per-file ENOTSUP
@@ -167,10 +174,27 @@ fn build_steps(day: &NativeDay, opts: &NativeOpts) -> Result<Vec<Step>> {
             archive: m.archive.clone(),
             strip: crate::restore::model::borg_strip_components(&src.kind, m.snapshot.as_deref()),
             raw_total: m.raw_bytes,
+            payload_size: payload_size_of(m),
             esp: src.esp,
         });
     }
     Ok(steps)
+}
+
+/// Kyo 2026-12-19 (total-bar fix): the decoder-input total for a step —
+/// the payload stream file's size (stat'd now = "at the start"), the unit
+/// the tar/btrfs restore counters moved to ("the data read is our progress
+/// indication itself"). Only the stream engines consume it; squashfs keeps
+/// the manifest raw estimate (kernel decoder — rsync bytes are raw units),
+/// borg/plain have no payload stream (count-up).
+fn payload_size_of(m: &NativeMethod) -> Option<u64> {
+    if !matches!(m.engine.as_str(), "tar" | "btrfs-send") {
+        return None;
+    }
+    m.payload
+        .as_ref()
+        .and_then(|p| std::fs::metadata(p).ok())
+        .map(|md| md.len())
 }
 
 /// The selection branch of `build_steps` (8e.2): one step per selection
@@ -240,6 +264,7 @@ fn build_steps_selected(day: &NativeDay, sel: &[dryrun::SelectedSource]) -> Resu
             archive: m.archive.clone(),
             strip: crate::restore::model::borg_strip_components(&src.kind, m.snapshot.as_deref()),
             raw_total: m.raw_bytes,
+            payload_size: payload_size_of(m),
             esp: src.esp,
         });
     }
