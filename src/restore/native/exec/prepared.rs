@@ -9,8 +9,9 @@ use anyhow::{bail, Result};
 use indicatif::MultiProgress;
 
 use super::runners::{current_uid, run_borg, run_btrfs, run_plain, run_squashfs, run_tar};
-use super::{build_steps, Step};
+use super::{build_steps, Step, StepEvents};
 use crate::detect::which;
+use crate::plan::{emit, EventArc, RunEvent};
 use crate::runlog::hum_dur;
 use crate::restore::native::dryrun::NativeOpts;
 use crate::restore::native::{DEFERRED_ENGINES, NativeDay};
@@ -38,6 +39,11 @@ pub(crate) struct Prepared {
     runnable: Vec<Step>,
     root: bool,
     uid: Option<u32>,
+    /// Increment 2 (Kyo 2026-12-19): JSON event sink — when Some, the run
+    /// reports via `RunEvent`s (the TUI draws the bars, capture parity) and
+    /// stdout stays JSON-clean (no text lines); when None, the human text
+    /// lines print as before. Set via [`Prepared::with_sink`].
+    events: Option<EventArc>,
 }
 
 impl Prepared {
@@ -76,6 +82,33 @@ impl Prepared {
         }
     }
 
+    /// Increment 2 (Kyo 2026-12-19): attach the JSON event sink — the run
+    /// then reports via `RunEvent`s (capture parity: TUI bars) and stdout
+    /// carries NOTHING but those events. No `Done` event fires: the
+    /// consumer resolves completion from the exit code (the TUI's
+    /// `finish_restore` owns the outcome, interruption included).
+    pub(crate) fn with_sink(mut self, ev: EventArc) -> Self {
+        self.events = Some(ev);
+        self
+    }
+
+    /// stdout text line + runlog note — the println is SUPPRESSED in events
+    /// mode (stdout stays JSON-clean; the consumer sees the events instead),
+    /// the runlog note fires either way.
+    fn say(&self, msg: &str) {
+        if self.events.is_none() {
+            println!("{msg}");
+        }
+        crate::runlog::note(msg);
+    }
+
+    /// Emit one event when the sink is attached (no-op in text mode).
+    fn ev_emit(&self, e: &RunEvent) {
+        if let Some(s) = &self.events {
+            emit(s, e);
+        }
+    }
+
     /// Run the prepared steps: deferred lines, skip lines, then each
     /// runnable step (tool check → engine run → status line). Failures and
     /// deferrals never stop the remaining sources; the summary decides the
@@ -83,7 +116,9 @@ impl Prepared {
     /// to via the warning + prompt, or via --yes).
     pub(crate) fn run(self) -> Result<()> {
         if self.runnable.is_empty() && self.deferred.is_empty() && self.skipped.is_empty() {
-            println!("nothing to restore — no source has a restorable method");
+            let msg = "nothing to restore — no source has a restorable method";
+            self.say(msg);
+            self.ev_emit(&RunEvent::Note(msg.to_string()));
             return Ok(());
         }
         let mp = MultiProgress::new();
@@ -100,20 +135,21 @@ impl Prepared {
                 .find(|(e, _)| *e == step.engine)
                 .expect("step classified deferred");
             let msg = format!("✘ {} — {}: native execution lands in {inc}", step.name, step.engine);
-            println!("{msg}");
-            crate::runlog::note(&msg);
+            self.say(&msg);
+            self.ev_emit(&RunEvent::Note(msg.clone()));
             deferred.push(step.name.clone());
         }
         for s in &self.skipped {
             let msg = format!("⊘ {} ({}) — skipped: {}", s.name, s.engine, s.reason);
-            println!("{msg}");
-            crate::runlog::note(&msg);
+            self.say(&msg);
+            self.ev_emit(&RunEvent::Note(msg.clone()));
         }
 
         for (i, step) in self.runnable.iter().enumerate() {
             // b1 (Kyo 2026-12-19): per-step start line — the TUI log panel
             // gets a "now working on X" anchor instead of silence between
-            // status lines (the bars themselves can't draw on a pipe).
+            // status lines. Increment 2: the same anchor travels as
+            // SourceStart (the TUI renders the ▶ line + opens the bar).
             let start_msg = format!(
                 "▶ [{}/{}] {} ({}) → {}",
                 i + 1,
@@ -122,8 +158,26 @@ impl Prepared {
                 step.engine,
                 step.target.display()
             );
-            println!("{start_msg}");
-            crate::runlog::note(&start_msg);
+            self.say(&start_msg);
+            self.ev_emit(&RunEvent::SourceStart {
+                idx: i,
+                label: step.name.clone(),
+                engine: step.engine.clone(),
+                out_rel: step.target.display().to_string(),
+            });
+            // Finite total ONLY when the engine reports bytes (tar /
+            // btrfs-send / squashfs-rsync): a total without Progress would
+            // stall the bar at 0 — borg/plain count up instead.
+            if matches!(step.engine.as_str(), "tar" | "btrfs-send" | "squashfs") {
+                self.ev_emit(&RunEvent::SourceTotal {
+                    idx: i,
+                    total: step.raw_total.filter(|t| *t > 0),
+                });
+            }
+            let ctx = self
+                .events
+                .as_ref()
+                .map(|s| StepEvents { sink: s.clone(), idx: i });
             let t0 = Instant::now();
             let need: &[&str] = match step.engine.as_str() {
                 "tar" => &["zstd", "tar"],
@@ -136,16 +190,16 @@ impl Prepared {
                 other => {
                     let msg =
                         format!("✘ {}: no native command known for engine '{other}'", step.name);
-                    println!("{msg}");
-                    crate::runlog::note(&msg);
+                    self.say(&msg);
+                    self.ev_emit(&RunEvent::SourceFail { idx: i, err: msg.clone() });
                     failed.push(step.name.clone());
                     continue;
                 }
             };
             if let Some(t) = need.iter().find(|t| which(t).is_none()) {
                 let msg = format!("✘ {}: required tool '{t}' not found in PATH", step.name);
-                println!("{msg}");
-                crate::runlog::note(&msg);
+                self.say(&msg);
+                self.ev_emit(&RunEvent::SourceFail { idx: i, err: msg.clone() });
                 failed.push(step.name.clone());
                 continue;
             }
@@ -163,8 +217,8 @@ impl Prepared {
                     "manifest lists no payload for this method"
                 };
                 let msg = format!("✘ {}: {reason}", step.name);
-                println!("{msg}");
-                crate::runlog::note(&msg);
+                self.say(&msg);
+                self.ev_emit(&RunEvent::SourceFail { idx: i, err: msg.clone() });
                 failed.push(step.name.clone());
                 continue;
             }
@@ -172,36 +226,42 @@ impl Prepared {
             // mkdir needed here.
 
             let res = match step.engine.as_str() {
-                "tar" => run_tar(step, root, &mp),
-                "btrfs-send" => run_btrfs(step, &mp),
-                "borg" => run_borg(step, &mp),
-                "squashfs" => run_squashfs(step, root, &mp),
-                "plain" => run_plain(step, &mp),
+                "tar" => run_tar(step, root, &mp, ctx.as_ref()),
+                "btrfs-send" => run_btrfs(step, &mp, ctx.as_ref()),
+                "borg" => run_borg(step, &mp, ctx.as_ref()),
+                "squashfs" => run_squashfs(step, root, &mp, ctx.as_ref()),
+                "plain" => run_plain(step, &mp, ctx.as_ref()),
                 _ => unreachable!("engines filtered above"),
             };
             let took = hum_dur(t0.elapsed());
             match res {
-                Ok(()) => {
+                Ok(bytes) => {
                     let msg = format!(
                         "✔ {} ({}) → {} · {took}",
                         step.name,
                         step.engine,
                         step.target.display()
                     );
-                    println!("{msg}");
-                    crate::runlog::note(&msg);
+                    self.say(&msg);
+                    self.ev_emit(&RunEvent::SourceOk {
+                        idx: i,
+                        engine: step.engine.clone(),
+                        note: took.clone(),
+                    });
+                    // Actual bytes moved → the run-total bar numerator
+                    // (keel #9 parity; borg/plain report 0 — count-up).
+                    self.ev_emit(&RunEvent::SourceDone { idx: i, raw: bytes, written: bytes });
                     done.push(step.name.clone());
                 }
                 Err(e) => {
                     let msg = format!("✘ {}: {e:#} · {took}", step.name);
-                    println!("{msg}");
-                    crate::runlog::note(&msg);
+                    self.say(&msg);
+                    self.ev_emit(&RunEvent::SourceFail { idx: i, err: format!("{e:#}") });
                     failed.push(step.name.clone());
                 }
             }
         }
 
-        println!();
         let summary = format!(
             "restored: {} · deferred: {} · failed: {} · skipped: {}",
             done.len(),
@@ -209,16 +269,25 @@ impl Prepared {
             failed.len(),
             self.skipped.len()
         );
-        println!("{summary}");
+        if self.events.is_none() {
+            println!();
+            println!("{summary}");
+        }
+        self.ev_emit(&RunEvent::Note(summary.clone()));
         crate::runlog::note(&format!(
             "{summary} · RESTORE FINISH — took {}",
             hum_dur(run_start.elapsed())
         ));
         if !self.skipped.is_empty() && failed.is_empty() && deferred.is_empty() {
-            println!(
+            let msg = format!(
                 "hint: the skipped sources need a writable target — re-run as root, \
                  or point --target-dir somewhere you own"
             );
+            if self.events.is_none() {
+                println!("{msg}");
+            } else {
+                self.ev_emit(&RunEvent::Note(msg));
+            }
         }
         if !failed.is_empty() || !deferred.is_empty() {
             bail!(
@@ -276,7 +345,7 @@ pub(crate) fn prepare(day: &NativeDay, opts: &NativeOpts) -> Result<Prepared> {
             }),
         }
     }
-    Ok(Prepared { deferred, skipped, runnable, root, uid })
+    Ok(Prepared { deferred, skipped, runnable, root, uid, events: None })
 }
 
 /// One-shot convenience (tests, `--yes`): prepare → announce → run. The

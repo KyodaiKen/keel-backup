@@ -13,8 +13,9 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Context, Result};
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 
-use super::Step;
+use super::{Step, StepEvents};
 use crate::engine::proc::stderr_text;
+use crate::plan::{emit, EventArc, RunEvent};
 
 /// Spinner frames, same set as `cmd_run`'s bars.
 const TICKS: &str = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏";
@@ -32,6 +33,10 @@ pub(super) struct LineProgress {
     start: Instant,
     last: Option<Instant>,
     interval: Duration,
+    /// Increment 2 (Kyo 2026-12-19): JSON event emitter — when Some, ticks
+    /// become `RunEvent::Progress`/`Note` on the sink (the TUI draws bars,
+    /// capture parity) and NO text lines print (stdout stays JSON-clean).
+    events: Option<(EventArc, usize)>,
 }
 
 impl LineProgress {
@@ -63,11 +68,25 @@ impl LineProgress {
             start: Instant::now(),
             last: None,
             interval,
+            events: None,
         }
+    }
+    /// Attach the JSON event emitter (increment 2): ticks become
+    /// `RunEvent::Progress`/`Note` on the sink instead of ▸ text lines.
+    fn with_events(mut self, ev: &StepEvents) -> Self {
+        self.events = Some((ev.sink.clone(), ev.idx));
+        self
     }
     /// Throttled byte tick (call from the runner's poll loop).
     fn tick(&mut self, raw: u64) {
-        if !self.piped || !self.allow() {
+        if !self.allow() {
+            return;
+        }
+        if let Some((sink, idx)) = &self.events {
+            emit(sink, &RunEvent::Progress { idx: *idx, raw, written: raw });
+            return;
+        }
+        if !self.piped {
             return;
         }
         let line = fmt_tick(raw, self.total, self.start.elapsed());
@@ -76,13 +95,25 @@ impl LineProgress {
     /// Throttled text tick (borg's progress line verbatim).
     fn tick_text(&mut self, text: &str) {
         let t = text.trim();
-        if !self.piped || t.is_empty() || !self.allow() {
+        if t.is_empty() || !self.allow() {
+            return;
+        }
+        if let Some((sink, _)) = &self.events {
+            // borg has no byte counter — its progress line lands in the
+            // log as a Note; the bar counts up (no total, no stall).
+            emit(sink, &RunEvent::Note(t.to_string()));
+            return;
+        }
+        if !self.piped {
             return;
         }
         println!("  ▸ {} — {}", self.label, t);
     }
     /// Final line (always emitted in piped mode): bytes moved + elapsed.
     fn finish(&mut self, raw: Option<u64>) {
+        if self.events.is_some() {
+            return; // SourceDone carries the bytes
+        }
         if !self.piped {
             return;
         }
@@ -123,7 +154,7 @@ fn fmt_tick(raw: u64, total: Option<u64>, took: Duration) -> String {
 /// `zstd -dc <art> | tar -x -C <target> --numeric-owner --xattrs --xattrs-include='*' [--same-owner]`.
 /// The pump thread counts extracted raw bytes (the progress position); both
 /// children's stderr is kept for the error message.
-pub(super) fn run_tar(step: &Step, root: bool, mp: &MultiProgress) -> Result<()> {
+pub(super) fn run_tar(step: &Step, root: bool, mp: &MultiProgress, ev: Option<&StepEvents>) -> Result<u64> {
     let art = step.payload.as_deref().context("no payload for tar step")?;
     let finite = step.raw_total.filter(|t| *t > 0);
     let bar = mp.add(ProgressBar::new(finite.unwrap_or(u64::MAX)));
@@ -202,8 +233,12 @@ pub(super) fn run_tar(step: &Step, root: bool, mp: &MultiProgress) -> Result<()>
     });
 
     // Progress: poll until the decompressor finishes. Piped stdout (TUI
-    // child) draws no bar — LineProgress emits throttled text lines (b1).
+    // child) draws no bar — LineProgress emits throttled text lines (b1),
+    // or JSON Progress events when the event emitter is attached (incr. 2).
     let mut lp = LineProgress::bytes(&step.name, "tar", finite);
+    if let Some(e) = ev {
+        lp = lp.with_events(e);
+    }
     loop {
         if zstd.try_wait().ok().flatten().is_some() {
             break;
@@ -239,7 +274,7 @@ pub(super) fn run_tar(step: &Step, root: bool, mp: &MultiProgress) -> Result<()>
     if !z_status.success() {
         bail!("zstd decompression failed: {}", z_err.trim());
     }
-    Ok(())
+    Ok(raw.load(Ordering::Relaxed))
 }
 
 /// `zstd -dc <art> | btrfs receive <target>`, then the received-subvol
@@ -251,7 +286,7 @@ pub(super) fn run_tar(step: &Step, root: bool, mp: &MultiProgress) -> Result<()>
 /// Multi-level target names (mnt/data) get their parent dirs created.
 /// A received copy whose delete fails is kept as leftover with a WARN —
 /// never abort the restore over it.
-pub(super) fn run_btrfs(step: &Step, mp: &MultiProgress) -> Result<()> {
+pub(super) fn run_btrfs(step: &Step, mp: &MultiProgress, ev: Option<&StepEvents>) -> Result<u64> {
     let art = step.payload.as_deref().context("no payload for btrfs-send step")?;
     let finite = step.raw_total.filter(|t| *t > 0);
     let bar = mp.add(ProgressBar::new(finite.unwrap_or(u64::MAX)));
@@ -310,8 +345,11 @@ pub(super) fn run_btrfs(step: &Step, mp: &MultiProgress) -> Result<()> {
     });
 
     // Piped stdout (TUI child) draws no bar — LineProgress emits throttled
-    // text lines (b1).
+    // text lines (b1), or JSON Progress events when attached (incr. 2).
     let mut lp = LineProgress::bytes(&step.name, "btrfs-send", finite);
+    if let Some(e) = ev {
+        lp = lp.with_events(e);
+    }
     loop {
         if zstd.try_wait().ok().flatten().is_some() {
             break;
@@ -322,6 +360,7 @@ pub(super) fn run_btrfs(step: &Step, mp: &MultiProgress) -> Result<()> {
         std::thread::sleep(Duration::from_millis(120));
     }
     lp.finish(Some(raw.load(Ordering::Relaxed)));
+    let moved = raw.load(Ordering::Relaxed);
 
     let r_err_h = recv.stderr.take();
     let r_status = recv.wait().context("waiting for btrfs receive")?;
@@ -356,7 +395,7 @@ pub(super) fn run_btrfs(step: &Step, mp: &MultiProgress) -> Result<()> {
             "  WARN: {} has no subvol name in the manifest — the received subvolume keeps its captured name; place it manually",
             step.name
         );
-        return Ok(());
+        return Ok(moved);
     };
     let after = subvol_list(&step.target);
     let Some(new) = pick_received_subvol(&before, &after) else {
@@ -364,7 +403,7 @@ pub(super) fn run_btrfs(step: &Step, mp: &MultiProgress) -> Result<()> {
             "  WARN: could not identify the received subvolume for '{}' — place it manually (btrfs subvolume list {})",
             sv, step.target.display()
         );
-        return Ok(());
+        return Ok(moved);
     };
     // Multi-level target names (mnt/data) need their parent to exist.
     let dest = step.target.join(sv);
@@ -397,7 +436,7 @@ pub(super) fn run_btrfs(step: &Step, mp: &MultiProgress) -> Result<()> {
             String::from_utf8_lossy(&del.stderr).trim()
         );
     }
-    Ok(())
+    Ok(moved)
 }
 
 /// `btrfs subvolume list <path>` → the subvolume paths (last field of each
@@ -443,7 +482,7 @@ fn pick_received_subvol(before: &[String], after: &[String]) -> Option<String> {
 /// must already be in keel's environment — the child inherits them; keel
 /// never prompts and never injects. Gated BEFORE the bar — a missing source
 /// fails with a help message on the same stderr surface indicatif draws on.
-pub(super) fn run_borg(step: &Step, mp: &MultiProgress) -> Result<()> {
+pub(super) fn run_borg(step: &Step, mp: &MultiProgress, ev: Option<&StepEvents>) -> Result<u64> {
     let repo = step.repo.as_deref().context("no repo for borg step")?;
     let archive = step.archive.as_deref().context("no archive for borg step")?;
 
@@ -523,8 +562,12 @@ pub(super) fn run_borg(step: &Step, mp: &MultiProgress) -> Result<()> {
         }
     });
     // Piped stdout (TUI child) draws no spinner — LineProgress relays
-    // borg's own progress lines as throttled text (b1).
+    // borg's own progress lines as throttled text (b1), or Notes when the
+    // event emitter is attached (incr. 2 — borg has no byte counter).
     let mut lp = LineProgress::text(&step.name, "borg");
+    if let Some(e) = ev {
+        lp = lp.with_events(e);
+    }
     loop {
         if b.try_wait().ok().flatten().is_some() {
             break;
@@ -553,7 +596,7 @@ pub(super) fn run_borg(step: &Step, mp: &MultiProgress) -> Result<()> {
                  data extracted; attributes the target filesystem cannot hold were skipped{}",
                 if err.trim().is_empty() { String::new() } else { format!(": {}", err.trim()) }
             );
-            return Ok(());
+            return Ok(0);
         }
         bail!(
             "`borg extract {repo}::{archive}` failed ({}): {}",
@@ -561,7 +604,7 @@ pub(super) fn run_borg(step: &Step, mp: &MultiProgress) -> Result<()> {
             err.trim()
         );
     }
-    Ok(())
+    Ok(0)
 }
 
 /// One borg progress update (\r/\n-delimited): record it as the latest
@@ -597,7 +640,7 @@ fn borg_progress_note(
 /// progress (unsquashfs only ever had a spinner). Non-root: the mount fails
 /// (needs root/loop perms) → the unsquashfs `-no-xattrs` fallback runs
 /// instead, same shape as the generated script.
-pub(super) fn run_squashfs(step: &Step, root: bool, mp: &MultiProgress) -> Result<()> {
+pub(super) fn run_squashfs(step: &Step, root: bool, mp: &MultiProgress, ev: Option<&StepEvents>) -> Result<u64> {
     let art = step.payload.as_deref().context("no payload for squashfs step")?;
     let bar = mp.add(ProgressBar::new_spinner());
     bar.set_style(ProgressStyle::default_spinner().tick_chars(TICKS));
@@ -631,7 +674,7 @@ pub(super) fn run_squashfs(step: &Step, root: bool, mp: &MultiProgress) -> Resul
             // two return paths and leaked on panic/SIGINT (handler + next
             // run's sweep cover those — see crate::mounts).
             let guard = crate::mounts::MountGuard::new(mnt.clone(), true);
-            let res = run_rsync_into(step, &mnt, &bar);
+            let res = run_rsync_into(step, &mnt, &bar, ev);
             drop(guard);
             bar.finish_and_clear();
             return res;
@@ -671,7 +714,7 @@ pub(super) fn run_squashfs(step: &Step, root: bool, mp: &MultiProgress) -> Resul
             err.trim()
         );
     }
-    Ok(())
+    Ok(0)
 }
 
 /// `rsync -aHAX --numeric-ids --no-i-r --whole-file --info=progress2 <mnt>/ <target>/` with a
@@ -681,7 +724,7 @@ pub(super) fn run_squashfs(step: &Step, root: bool, mp: &MultiProgress) -> Resul
 /// has no SELinux LSM: security.selinux → EOPNOTSUPP, Kyo field report
 /// 2026-12-17 — must not abort the restore; the first pass copied the data,
 /// the retry is quick and only drops labels).
-fn run_rsync_into(step: &Step, mnt: &Path, bar: &ProgressBar) -> Result<()> {
+fn run_rsync_into(step: &Step, mnt: &Path, bar: &ProgressBar, ev: Option<&StepEvents>) -> Result<u64> {
     let finite = step.raw_total.filter(|t| *t > 0);
     bar.set_style(
         ProgressStyle::with_template(match finite {
@@ -708,13 +751,17 @@ fn run_rsync_into(step: &Step, mnt: &Path, bar: &ProgressBar) -> Result<()> {
     // is happening while the bar shows no progress yet.
     bar.set_message(format!("building restore index for {} …", step.name));
     // Piped stdout (TUI child) draws no bar — LineProgress emits throttled
-    // text lines fed from rsync's own --info=progress2 bytes (b1).
+    // text lines fed from rsync's own --info=progress2 bytes (b1), or JSON
+    // Progress events when attached (incr. 2).
     let mut lp = LineProgress::bytes(&step.name, "squashfs", finite);
+    if let Some(e) = ev {
+        lp = lp.with_events(e);
+    }
     let (ok1, _err1, n1) = rsync_pass(bar, &mut lp, &src, &dst, &full)?;
     bar.set_message(format!("restoring {} (squashfs)", step.name));
     if ok1 {
         lp.finish(Some(n1));
-        return Ok(());
+        return Ok(n1);
     }
     eprintln!(
         "  note: rsync failed — retrying WITHOUT extended attributes (filesystem may not support SELinux labels; first-boot relabel will fix the root)"
@@ -724,8 +771,9 @@ fn run_rsync_into(step: &Step, mnt: &Path, bar: &ProgressBar) -> Result<()> {
     if !ok2 {
         bail!("`rsync` from the mounted image failed: {err2}");
     }
-    lp.finish(Some(n2));
-    Ok(())
+    // The failed first pass still moved n1 bytes — the run total counts both.
+    lp.finish(Some(n1 + n2));
+    Ok(n1 + n2)
 }
 
 /// One rsync pass; drains the progress lines into the bar (and the piped
@@ -859,7 +907,9 @@ fn parse_rsync_progress(line: &str) -> Option<u64> {
 /// may fail to preserve ownership of root-owned files (exit 1 with a
 /// warning) even though the copy landed; the stderr goes into the error so
 /// the user sees exactly what happened.
-pub(super) fn run_plain(step: &Step, mp: &MultiProgress) -> Result<()> {
+// `_ev`: cp reports no progress — the events mode gets SourceStart/Ok/Done
+// around it (count-up, no total); nothing to emit mid-copy.
+pub(super) fn run_plain(step: &Step, mp: &MultiProgress, _ev: Option<&StepEvents>) -> Result<u64> {
     let dir = step.payload.as_deref().context("no payload for plain step")?;
     let bar = mp.add(ProgressBar::new_spinner());
     bar.set_style(ProgressStyle::default_spinner().tick_chars(TICKS));
@@ -889,7 +939,7 @@ pub(super) fn run_plain(step: &Step, mp: &MultiProgress) -> Result<()> {
             err.trim()
         );
     }
-    Ok(())
+    Ok(0)
 }
 
 /// Effective uid via `id -u` — keel already shells out to date/find/df for
@@ -962,6 +1012,34 @@ mod tests {
         // multiple new: first in sorted order wins (deterministic)
         let after = v(&["zz-new", "aa-new", "home", "root"]);
         assert_eq!(pick_received_subvol(&before, &after).as_deref(), Some("aa-new"));
+    }
+
+    // Increment 2 (2026-12-19): events mode — ticks become Progress/Note
+    // on the sink, text lines are suppressed, finish() stays silent
+    // (SourceDone carries the bytes).
+    #[test]
+    fn line_progress_events_mode_emits_and_suppresses_text() {
+        use crate::plan::{EventArc, RunEvent};
+        use super::StepEvents;
+        let events: std::sync::Arc<std::sync::Mutex<Vec<RunEvent>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink: EventArc = {
+            let ev = events.clone();
+            std::sync::Arc::new(std::sync::Mutex::new(move |e: &RunEvent| {
+                ev.lock().unwrap().push(e.clone())
+            }))
+        };
+        let ctx = StepEvents { sink, idx: 2 };
+        let mut lp =
+            LineProgress::with_interval("rootfs (tar)".into(), Some(100), true, Duration::from_secs(0));
+        lp = lp.with_events(&ctx);
+        lp.tick(40);
+        lp.tick_text("borg: working");
+        lp.finish(Some(40));
+        let ev = events.lock().unwrap();
+        assert_eq!(ev.len(), 2, "{ev:?}");
+        assert!(matches!(&ev[0], RunEvent::Progress { idx: 2, raw: 40, written: 40 }), "{:?}", ev[0]);
+        assert!(matches!(&ev[1], RunEvent::Note(s) if s == "borg: working"), "{:?}", ev[1]);
     }
 
     // b1 (2026-12-19): piped-mode progress lines — format + throttle.

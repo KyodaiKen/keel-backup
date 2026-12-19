@@ -7,12 +7,12 @@ use std::io::{BufRead, BufReader, Read};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Line;
 use crate::tui::state::State;
 // Shared with `interrupt_run` in the parent module (raw FFI — no libc dep).
-use super::{kill, SIGINT, SIGKILL};
+use super::{apply_event, kill, parse_run_event, reset_run_view, SIGINT, SIGKILL};
 
 // ---- P8 8e.2: the restore child ---------------------------------------------
 
@@ -73,6 +73,12 @@ pub(crate) fn start_restore(
         .arg("--native");
     if let Some(disk) = &baremetal {
         cmd.arg("--baremetal").arg(disk);
+    } else {
+        // Increment 2 (Kyo 2026-12-19): the plain restore child speaks the
+        // JSON RunEvent protocol — its stdout drives the bars (capture
+        // parity). Baremetal still streams text; its event wiring is a
+        // later increment (the child REJECTS --json-events there).
+        cmd.arg("--json-events");
     }
     cmd.arg("--yes")
         .arg("--selection")
@@ -122,6 +128,13 @@ pub(crate) fn start_restore(
         st.restore_interrupt = false;
         // The child's output lands in the backup tab — take the user there.
         st.tab = 2;
+        // Capture parity (Kyo 2026-12-19): a fresh restore starts from a
+        // clean backup tab — old log lines/bars never haunt the new run —
+        // and the run-total accounting restarts (keel #9).
+        reset_run_view(&mut st);
+        st.run_total = 0;
+        st.run_done_raw = 0;
+        st.run_start = Some(Instant::now());
         st.msg = if elevated {
             "elevated restore started — streaming…".into()
         } else {
@@ -129,10 +142,11 @@ pub(crate) fn start_restore(
         };
     }
 
-    // stdout/stderr pumps: every line becomes a styled log line (EOF ends
-    // the thread — the child closed its output or died).
+    // stdout = the JSON RunEvent protocol (increment 2) → the bars; stderr
+    // = the human text stream (announce warnings, diagnostics). EOF ends
+    // each thread (the child closed its output or died).
     let s2 = shared.clone();
-    let out_join = std::thread::spawn(move || pump_child_output(s2, stdout));
+    let out_join = std::thread::spawn(move || pump_restore_events(s2, stdout));
     let s3 = shared.clone();
     let err_join = std::thread::spawn(move || pump_child_output(s3, stderr));
 
@@ -152,8 +166,39 @@ pub(crate) fn start_restore(
     });
 }
 
-/// One pipe of the restore child → the backup tab. Empty lines are dropped;
-/// everything else becomes a styled line (see [`style_restore_line`]).
+/// The restore child's stdout = one JSON RunEvent per line (increment 2,
+/// capture parity): parse → [`apply_event`] drives the bars + log lines
+/// exactly like the capture child. A non-JSON line is a protocol violation
+/// — red log line, the run CONTINUES (unlike the capture pump, a mid-
+/// restore protocol error must not kill the child: whatever landed stays,
+/// Kyo's exit-code principle).
+fn pump_restore_events(shared: Arc<Mutex<State>>, pipe: impl Read) {
+    for line in BufReader::new(pipe).lines() {
+        let Ok(line) = line else { break };
+        if line.trim().is_empty() {
+            continue;
+        }
+        match parse_run_event(&line) {
+            Ok(e) => {
+                if let Ok(mut st) = shared.lock() {
+                    apply_event(&mut st, &e);
+                }
+            }
+            Err(_) => {
+                if let Ok(mut st) = shared.lock() {
+                    st.events.push(Line::styled(
+                        format!("   ✘ restore child emitted a non-JSON line: {line}"),
+                        Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                    ));
+                }
+            }
+        }
+    }
+}
+
+/// One pipe of the restore child → the backup tab (the STDERR stream: the
+/// announce warnings + diagnostics). Empty lines are dropped; everything
+/// else becomes a styled line (see [`style_restore_line`]).
 fn pump_child_output(shared: Arc<Mutex<State>>, pipe: impl Read) {
     for line in BufReader::new(pipe).lines() {
         let Ok(line) = line else { break };
@@ -362,6 +407,32 @@ mod tests {
         finish_restore(&mut st, Err(std::io::Error::new(std::io::ErrorKind::Other, "wait broke")), false);
         assert_eq!(st.run_done, Some(false));
         assert!(events_text(&st).contains("waiting for the child failed"));
+    }
+
+    /// Increment 2: the restore child's stdout is the JSON RunEvent
+    /// protocol — events drive the bars/log; garbage is flagged red but
+    /// never kills the run (mid-restore safety, Kyo's exit-code principle).
+    #[test]
+    fn pump_restore_events_parses_protocol_and_flags_garbage() {
+        use crate::plan::RunEvent;
+        let st = Arc::new(Mutex::new(State::new(None)));
+        let start = serde_json::to_string(&RunEvent::SourceStart {
+            idx: 0,
+            label: "rootfs".into(),
+            engine: "squashfs".into(),
+            out_rel: "/mnt/target".into(),
+        })
+        .unwrap();
+        let prog =
+            serde_json::to_string(&RunEvent::Progress { idx: 0, raw: 100, written: 100 }).unwrap();
+        let data = format!("{start}\n{prog}\nnot json\n\n");
+        pump_restore_events(st.clone(), std::io::Cursor::new(data));
+        let st = st.lock().unwrap();
+        // SourceStart opened the bar; Progress moved it.
+        assert_eq!(st.bars.get(&0), Some(&(100, 100)));
+        let text = events_text(&st);
+        assert!(text.contains("rootfs"), "{text}");
+        assert!(text.contains("non-JSON line"), "{text}");
     }
 
     /// Log styling by prefix: the child's status lines get their colours,

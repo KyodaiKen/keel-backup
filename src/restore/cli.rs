@@ -34,6 +34,11 @@ pub(crate) struct RestoreArgs<'a> {
     /// step-by-step work.
     pub(crate) baremetal: Option<&'a std::path::Path>,
     pub(crate) yes: bool,
+    /// Increment 2 (Kyo 2026-12-19): machine mode — ONE JSON RunEvent per
+    /// line on stdout (same protocol as `keel run --json-events`), the TUI
+    /// restore child's bar source. Plain native restores only; implies
+    /// --yes.
+    pub(crate) json_events: bool,
 }
 
 /// Resolve a user-supplied path to the day dir: accepts the day dir
@@ -63,9 +68,40 @@ fn resolve_day_dir(day: &std::path::Path) -> Result<std::path::PathBuf> {
 }
 
 pub(crate) fn cmd_restore(a: &RestoreArgs) -> Result<()> {
-    // Flag validation: the two modes are mutually exclusive, and the
-    // native-only flags mean nothing without --native (never silently
-    // ignored).
+    // Flag validation first (pure — see [`validate_restore_flags`]): the
+    // modes are mutually exclusive and the native-only flags mean nothing
+    // without --native (never silently ignored).
+    validate_restore_flags(a)?;
+
+    if let Some(root) = a.scan {
+        return cmd_restore_scan(root);
+    }
+    if a.native {
+        return cmd_restore_native(a);
+    }
+
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let day = match a.day {
+        Some(d) => resolve_day_dir(d)?,
+        None => resolve_day_dir(&std::env::current_dir().context("no --day given and no cwd")?)?,
+    };
+
+    let script = restore::generate(&day)?;
+    let out: std::path::PathBuf = a.out.map(std::path::Path::to_path_buf).unwrap_or_else(|| day.join("RESTORE.sh"));
+    std::fs::write(&out, &script).with_context(|| format!("writing {}", out.display()))?;
+    std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o755)).ok();
+
+    println!("wrote {}", out.display());
+    println!();
+    println!("  sanity check:  bash -n {}", out.display());
+    println!("  on the live image (as root):\n    cd {}\n    ./RESTORE.sh --disk /dev/<target-disk> [--yes]", day.display());
+    Ok(())
+}
+
+/// Pure flag validation (no IO) — extracted so the unit tests can pin the
+/// flag combinations without touching the filesystem.
+fn validate_restore_flags(a: &RestoreArgs) -> Result<()> {
     if a.scan.is_some() {
         // --scan lists day dirs and exits — it is not a restore mode, so
         // no other restore flag may ride along (never silently ignored).
@@ -83,12 +119,13 @@ pub(crate) fn cmd_restore(a: &RestoreArgs) -> Result<()> {
             ("--finalize", a.finalize.is_some()),
             ("--baremetal", a.baremetal.is_some()),
             ("--yes", a.yes),
+            ("--json-events", a.json_events),
         ] {
             if given {
                 bail!("{flag} cannot be combined with --scan — --scan only lists day dirs");
             }
         }
-        return cmd_restore_scan(a.scan.expect("checked above"));
+        return Ok(());
     }
     if a.native && a.emit_script {
         bail!("--native and --emit-script are mutually exclusive — pick one mode");
@@ -102,6 +139,7 @@ pub(crate) fn cmd_restore(a: &RestoreArgs) -> Result<()> {
         ("--finalize", a.finalize.is_some()),
         ("--baremetal", a.baremetal.is_some()),
         ("--yes", a.yes),
+        ("--json-events", a.json_events),
     ] {
         if given && !a.native {
             bail!("{flag} needs --native (script mode just writes RESTORE.sh)");
@@ -141,27 +179,15 @@ pub(crate) fn cmd_restore(a: &RestoreArgs) -> Result<()> {
     if a.out.is_some() && a.native {
         bail!("--out is script-mode only (where to write RESTORE.sh)");
     }
-
-    if a.native {
-        return cmd_restore_native(a);
+    // Increment 2 scope: the JSON event protocol covers the PLAIN native
+    // restore (target-dir/selection). The bare-metal stages stream text
+    // for now — event wiring there is a later increment (the TUI only
+    // passes --json-events for the plain path).
+    if a.json_events
+        && (a.baremetal.is_some() || a.disk.is_some() || a.content.is_some() || a.finalize.is_some())
+    {
+        bail!("--json-events covers the plain native restore — the bare-metal stages stream text for now");
     }
-
-    use std::os::unix::fs::PermissionsExt as _;
-
-    let day = match a.day {
-        Some(d) => resolve_day_dir(d)?,
-        None => resolve_day_dir(&std::env::current_dir().context("no --day given and no cwd")?)?,
-    };
-
-    let script = restore::generate(&day)?;
-    let out: std::path::PathBuf = a.out.map(std::path::Path::to_path_buf).unwrap_or_else(|| day.join("RESTORE.sh"));
-    std::fs::write(&out, &script).with_context(|| format!("writing {}", out.display()))?;
-    std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o755)).ok();
-
-    println!("wrote {}", out.display());
-    println!();
-    println!("  sanity check:  bash -n {}", out.display());
-    println!("  on the live image (as root):\n    cd {}\n    ./RESTORE.sh --disk /dev/<target-disk> [--yes]", day.display());
     Ok(())
 }
 
@@ -379,7 +405,7 @@ fn cmd_restore_native(a: &RestoreArgs) -> Result<()> {
     // left NO log anywhere and the TUI's stream was the only record
     // (uncopyable). Same two files as capture: /var/log/keel +
     // <day>/keel-run.log. Best effort — never fails a run.
-    let runlog = runlog::begin(a.profile.map(std::path::Path::new), false, false);
+    let runlog = runlog::begin(a.profile.map(std::path::Path::new), false, a.json_events);
     {
         let mode = if a.baremetal.is_some() {
             "baremetal"
@@ -397,7 +423,7 @@ fn cmd_restore_native(a: &RestoreArgs) -> Result<()> {
             l.open_dest(&day);
         }
     }
-    let r = cmd_restore_native_inner(a, day);
+    let r = cmd_restore_native_inner(a, day, &runlog);
     if let Err(e) = &r {
         if let Ok(mut l) = runlog.lock() {
             l.note(&format!("RUN FAILED: {e:#}"));
@@ -406,11 +432,16 @@ fn cmd_restore_native(a: &RestoreArgs) -> Result<()> {
     r
 }
 
-fn cmd_restore_native_inner(a: &RestoreArgs, day: std::path::PathBuf) -> Result<()> {
+fn cmd_restore_native_inner(
+    a: &RestoreArgs,
+    day: std::path::PathBuf,
+    runlog: &std::sync::Arc<std::sync::Mutex<runlog::RunLog>>,
+) -> Result<()> {
     // Stage (g): the WHOLE bare-metal pipeline in one invocation — the
     // TUI/ISO front door. Provision (a–c) → content (d) → finalize (e+f).
     // The selection is validated against the day BEFORE anything
-    // destructive runs.
+    // destructive runs. (--json-events is rejected up front by
+    // `validate_restore_flags` — the bare-metal stages stream text.)
     if let Some(disk) = a.baremetal {
         return cmd_restore_baremetal(&day, disk, a);
     }
@@ -460,6 +491,29 @@ fn cmd_restore_native_inner(a: &RestoreArgs, day: std::path::PathBuf) -> Result<
         method: a.method.map(str::to_string),
         selection,
     };
+    // Increment 2 (Kyo 2026-12-19): machine mode — ONE JSON RunEvent per
+    // line on stdout, exactly like `keel run --json-events`; the TUI
+    // restore child consumes it and draws the bars (capture parity). The
+    // plan render + status lines become events; announce/diagnostics stay
+    // on stderr. Implies --yes (a machine consumer already confirmed).
+    // No Done event fires — completion rides the exit code (the TUI's
+    // finish_restore owns the outcome, interruption included).
+    if a.json_events {
+        let sink: crate::plan::EventArc = std::sync::Arc::new(std::sync::Mutex::new(
+            |e: &crate::plan::RunEvent| {
+                let mut out = std::io::stdout();
+                if let Ok(s) = serde_json::to_string(e) {
+                    let _ = writeln!(out, "{s}");
+                    let _ = out.flush();
+                }
+            },
+        ));
+        let sink = runlog::wrap(sink, runlog.clone());
+        crate::plan::emit(&sink, &crate::plan::RunEvent::DayDir(day.display().to_string()));
+        let prepared = restore::native::exec::prepare(&d, &opts)?;
+        prepared.announce();
+        return prepared.with_sink(sink).run();
+    }
     let text = restore::native::dryrun::render(&d, &opts)?;
     println!("{text}");
     if !a.yes {
@@ -530,6 +584,83 @@ mod tests {
 
     fn sel(name: &str, method: &str) -> SelectedSource {
         SelectedSource { name: name.into(), method: method.into(), target: None }
+    }
+
+    /// All-empty RestoreArgs — the flag-validation tests flip single fields.
+    fn ra() -> RestoreArgs<'static> {
+        RestoreArgs {
+            profile: None,
+            scan: None,
+            day: None,
+            out: None,
+            emit_script: false,
+            native: false,
+            target_dir: None,
+            source: None,
+            method: None,
+            selection: None,
+            disk: None,
+            content: None,
+            finalize: None,
+            baremetal: None,
+            yes: false,
+            json_events: false,
+        }
+    }
+
+    // Increment 2 (2026-12-19): --json-events flag validation (pure — no IO).
+    #[test]
+    fn json_events_requires_native() {
+        let mut a = ra();
+        a.json_events = true;
+        let e = validate_restore_flags(&a).unwrap_err();
+        let t = format!("{e:#}");
+        assert!(t.contains("--json-events") && t.contains("--native"), "{t}");
+    }
+
+    #[test]
+    fn json_events_rejects_baremetal_stages() {
+        // --baremetal: rejected up front (the stages stream text for now)
+        let mut a = ra();
+        a.native = true;
+        a.json_events = true;
+        a.baremetal = Some(std::path::Path::new("/dev/null"));
+        let e = validate_restore_flags(&a).unwrap_err();
+        assert!(format!("{e:#}").contains("--json-events"), "{e:#}");
+        // …and every step flag
+        for set in [
+            "disk",
+            "content",
+            "finalize",
+        ] {
+            let mut b = ra();
+            b.native = true;
+            b.json_events = true;
+            match set {
+                "disk" => b.disk = Some(std::path::Path::new("/dev/null")),
+                "content" => b.content = Some(std::path::Path::new("/dev/null")),
+                _ => b.finalize = Some(std::path::Path::new("/dev/null")),
+            }
+            assert!(validate_restore_flags(&b).is_err(), "--json-events + --{set} must bail");
+        }
+    }
+
+    #[test]
+    fn json_events_rejects_scan() {
+        let mut a = ra();
+        a.scan = Some(std::path::Path::new("/tmp"));
+        a.json_events = true;
+        let e = validate_restore_flags(&a).unwrap_err();
+        assert!(format!("{e:#}").contains("--scan"), "{e:#}");
+    }
+
+    #[test]
+    fn json_events_with_native_passes() {
+        let mut a = ra();
+        a.native = true;
+        a.json_events = true;
+        a.day = Some(std::path::Path::new("/tmp/day"));
+        assert!(validate_restore_flags(&a).is_ok());
     }
 
     #[test]

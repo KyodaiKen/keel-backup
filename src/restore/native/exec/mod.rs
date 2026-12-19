@@ -69,6 +69,17 @@ struct Step {
     esp: bool,
 }
 
+/// Increment 2 (Kyo 2026-12-19): JSON event context for ONE step — the
+/// sink + this step's index. When Some, the runner reports progress as
+/// `RunEvent::Progress` (the TUI draws the bars, capture parity) instead of
+/// the ▸ text lines, and stdout stays JSON-clean; the runner also RETURNS
+/// the bytes moved so `Prepared` can emit `SourceDone` (the run-total bar's
+/// numerator). None = the b1 text-line mode or the TTY bars.
+pub(crate) struct StepEvents {
+    pub sink: crate::plan::EventArc,
+    pub idx: usize,
+}
+
 /// Resolve the selection into concrete steps. Pure — no binaries run, no
 /// dirs are created; the selection tests live here.
 ///
@@ -571,6 +582,72 @@ entries:
         let dest = base.join("dest");
         execute(&d, &NativeOpts { target_dir: Some(dest.clone()), ..Default::default() }).expect("plain restore failed");
         assert_tree_eq(&cap, &dest);
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// Increment 2 (Kyo 2026-12-19): events mode — a plain restore with a
+    /// sink attached emits the protocol sequence SourceStart → SourceOk →
+    /// SourceDone + the summary Note. NO SourceTotal (plain counts up — a
+    /// total without Progress would stall the bar at 0) and NO Done
+    /// (completion rides the exit code). The content still lands.
+    #[test]
+    fn events_mode_emits_protocol_sequence() {
+        use crate::plan::{EventArc, RunEvent};
+        let base = std::env::temp_dir().join(format!("keel-exec-events-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let cap = base.join("day/extra/creds");
+        std::fs::create_dir_all(cap.join("sub")).unwrap();
+        std::fs::write(cap.join("f.txt"), b"payload").unwrap();
+        std::fs::write(cap.join("sub/g.txt"), b"g").unwrap();
+        let day = base.join("day");
+        let manifest = "\
+host: testbox
+completed_utc: 2026-12-14T22:00:00Z
+complete: true
+entries:
+- name: creds
+  source: creds
+  category: extra
+  kind: creds
+  methods:
+  - engine: plain
+    ok: true
+    extra:
+      capture_rel: extra/creds
+";
+        std::fs::write(day.join("manifest.yaml"), manifest).unwrap();
+        let d = load_day(&day).unwrap();
+        let dest = base.join("dest");
+        let events: std::sync::Arc<std::sync::Mutex<Vec<RunEvent>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink: EventArc = {
+            let ev = events.clone();
+            std::sync::Arc::new(std::sync::Mutex::new(move |e: &RunEvent| {
+                ev.lock().unwrap().push(e.clone())
+            }))
+        };
+        let opts = NativeOpts { target_dir: Some(dest.clone()), ..Default::default() };
+        prepare(&d, &opts).expect("prepare").with_sink(sink).run().expect("run");
+        // the content actually landed
+        assert!(dest.join("f.txt").is_file(), "payload missing");
+        assert!(dest.join("sub/g.txt").is_file(), "nested payload missing");
+        let ev = events.lock().unwrap();
+        let kinds: Vec<&str> = ev
+            .iter()
+            .map(|e| match e {
+                RunEvent::Note(_) => "Note",
+                RunEvent::SourceStart { .. } => "SourceStart",
+                RunEvent::SourceTotal { .. } => "SourceTotal",
+                RunEvent::SourceOk { .. } => "SourceOk",
+                RunEvent::SourceFail { .. } => "SourceFail",
+                RunEvent::SourceDone { .. } => "SourceDone",
+                _ => "other",
+            })
+            .collect();
+        assert_eq!(kinds, vec!["SourceStart", "SourceOk", "SourceDone", "Note"], "{kinds:?}");
+        assert!(matches!(&ev[0], RunEvent::SourceStart { idx: 0, engine, .. } if engine == "plain"), "{:#?}", ev[0]);
+        assert!(matches!(&ev[2], RunEvent::SourceDone { idx: 0, .. }), "{:#?}", ev[2]);
+        assert!(matches!(&ev[3], RunEvent::Note(s) if s.contains("restored: 1")), "{:#?}", ev[3]);
         std::fs::remove_dir_all(&base).ok();
     }
 

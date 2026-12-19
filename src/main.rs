@@ -166,6 +166,13 @@ enum Cmd {
         /// Native: skip the confirmation prompt and execute immediately
         #[arg(short = 'y', long)]
         yes: bool,
+        /// Native machine mode (increment 2): one JSON RunEvent per line on
+        /// stdout and nothing else — same protocol as `keel run
+        /// --json-events`; the TUI's restore child consumes this and draws
+        /// the progress bars (capture parity). Implies --yes. Plain native
+        /// restores only — the bare-metal stages still stream text.
+        #[arg(long)]
+        json_events: bool,
     },
 }
 
@@ -179,7 +186,7 @@ fn main() -> Result<()> {
         Some(Cmd::Run { dry_run, yes, json_events }) => {
             cmd_run(cli.profile.as_deref(), dry_run, yes, json_events)
         }
-        Some(Cmd::Restore { scan, day, out, emit_script, native, target_dir, source, method, selection, disk, content, finalize, baremetal, yes }) => {
+        Some(Cmd::Restore { scan, day, out, emit_script, native, target_dir, source, method, selection, disk, content, finalize, baremetal, yes, json_events }) => {
             restore::cli::cmd_restore(&restore::cli::RestoreArgs {
                 profile: cli.profile.as_deref(),
                 scan: scan.as_deref(),
@@ -196,6 +203,7 @@ fn main() -> Result<()> {
                 finalize: finalize.as_deref(),
                 baremetal: baremetal.as_deref(),
                 yes,
+                json_events,
             })
         }
     }
