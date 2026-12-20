@@ -278,7 +278,12 @@ pub(crate) fn run_nvram_replay(day_dir: &Path, disk: &Path, spec: &ProvisionSpec
         let part = loader_part(gpt, spec);
         let part_s = part.to_string();
         // CREATE FIRST — only a successful create may drop stale entries.
-        let created = efibootmgr(&["-c", "-d", &disk_s, "-p", &part_s, "-l", l, "--file-dev-path"]).is_some();
+        // NO --file-dev-path here (field-verified 2026-12-20): that flag
+        // creates a locator-less File()-only device path; the firmware
+        // cannot resolve it at boot, drops the entry on the next reboot and
+        // falls back to \EFI\BOOT. The default form carries the HD(GPT)
+        // partition GUID the firmware needs — identical to its own entries.
+        let created = efibootmgr(&["-c", "-d", &disk_s, "-p", &part_s, "-l", l]).is_some();
         if created {
             println!("  + boot entry created: {l} (p{part})");
             created_any = true;

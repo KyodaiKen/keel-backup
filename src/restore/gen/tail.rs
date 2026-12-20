@@ -133,7 +133,7 @@ pub(crate) fn bash_nvram(ctx: &GenCtx) -> String {
             // "Reboot and Select proper Boot device" brick. efibootmgr
             // errors are shown, not hidden.
             creates.push_str(&format!(
-                "    if efibootmgr -c -d \"$DISK\" -p {part} -l \"{l}\" --file-dev-path; then\n        echo \"  + boot entry: {l}\"\n        keel_nvram_drop_loader \"{l}\"\n    else\n        echo \"  WARN: could not create a boot entry for {l} — firmware may need the fallback path \\EFI\\BOOT\\BOOTX64.EFI\" >&2\n    fi\n",
+                "    if efibootmgr -c -d \"$DISK\" -p {part} -l \"{l}\"; then\n        echo \"  + boot entry: {l}\"\n        keel_nvram_drop_loader \"{l}\"\n    else\n        echo \"  WARN: could not create a boot entry for {l} — firmware may need the fallback path \\EFI\\BOOT\\BOOTX64.EFI\" >&2\n    fi\n",
                 part = part,
             ));
         }
@@ -159,7 +159,7 @@ if [ -d /sys/firmware/efi ] && command -v efibootmgr >/dev/null 2>&1; then
     #   File(\EFI\...\shim.efi)                  — File() node form
     #   HD(1,GPT,uuid,...)/\EFI\...\efi          — HD-prefixed bare path
     #   EFI\...\shimx64.efi                      — abbreviated File()
-    #     (efibootmgr --file-dev-path; NO wrapper at all)
+    #     (a legacy keel's create form; NO wrapper at all)
     # The old File(...)-only matcher saw NOTHING on a firmware displaying
     # the other shapes (field round 4). Now the whole description is
     # normalized (backslash/tab → slash/space, lowercased — FAT is
@@ -396,17 +396,20 @@ mod tests {
         // firmware when the create failed (no boot entry left at all — Kyo
         // field report 2026-12-17, "Reboot and Select proper Boot device").
         let create1 = s
-            .find("efibootmgr -c -d \"$DISK\" -p 1 -l \"EFI/fedora/shimx64.efi\" --file-dev-path")
+            .find("efibootmgr -c -d \"$DISK\" -p 1 -l \"EFI/fedora/shimx64.efi\"")
             .expect("create fedora entry");
         let drop1 = s
             .find("keel_nvram_drop_loader \"EFI/fedora/shimx64.efi\"")
             .expect("drop fedora loader");
         assert!(create1 < drop1, "stale registration dropped only after a successful create");
         assert!(s.contains("keel_nvram_drop_loader \"EFI/BOOT/BOOTX64.EFI\""));
-        // efibootmgr errors must be visible, not hidden behind 2>/dev/null
+        // NO --file-dev-path (field-verified 2026-12-20): it creates
+        // locator-less File()-only entries the firmware cannot boot from —
+        // it drops them on the next reboot and falls back. The default
+        // HD(GPT)/file form carries the partition GUID the firmware needs.
         assert!(
-            !s.contains("--file-dev-path 2>/dev/null"),
-            "NVRAM create errors must not be silenced"
+            !s.contains("--file-dev-path"),
+            "NVRAM create must keep the device locator (default HD/GPT form)"
         );
         // the GPT partition uuid AAAA-1111 maps to partition 1
         assert!(s.contains("-p 1 -l \"EFI/BOOT/BOOTX64.EFI\""));
