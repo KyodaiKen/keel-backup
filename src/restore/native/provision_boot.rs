@@ -305,7 +305,7 @@ pub(crate) fn run_finalize(day_dir: &Path, disk: &Path, yes: bool) -> Result<()>
     // other bare-metal steps (--yes skips).
     println!();
     println!("===============================================================");
-    println!("  post-provisioning (stage e) at  {disk:?}");
+    println!("  post-provisioning at  {disk:?}");
     println!("  day: {} — host {}", day_dir.display(), manifest.host);
     println!("===============================================================");
     let sv_desc = root_subvol
@@ -505,7 +505,6 @@ pub(crate) fn run_finalize(day_dir: &Path, disk: &Path, yes: bool) -> Result<()>
     } else {
         println!("post-provisioning finished WITH WARNINGS — the chroot rebuild did NOT complete; the system may not boot until initramfs/boot config are fixed by hand.");
     }
-    println!("next bare-metal stage: (g) TUI flow.");
     Ok(())
 }
 

@@ -499,6 +499,24 @@ pub(super) fn run_btrfs(step: &Step, mp: &MultiProgress, ev: Option<&StepEvents>
     if let Some(parent) = dest.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
+    // A plain directory already sitting at `dest` makes `btrfs subvolume
+    // snapshot` silently create the snapshot INSIDE it under the source's
+    // basename (exit 0!) — the restore then "succeeds" with the data hidden
+    // one level down (`.keel-*` nested under the layout dir; field report
+    // 2026-12-20: the rootfs extraction recreates subvolume mount points
+    // from the captured live tree, and the placeholder-delete pass ran
+    // before the pipeline). Clear empty plain dirs first; refuse anything
+    // that holds data or is itself a subvolume — never nest, never destroy.
+    if dest.symlink_metadata().is_ok() {
+        std::fs::remove_dir(&dest).with_context(|| {
+            format!(
+                "destination {} already exists and is not an empty directory — refusing to \
+                 nest the received subvolume '{new}' inside it (clear it manually or \
+                 re-provision the disk)",
+                dest.display()
+            )
+        })?;
+    }
     let snap = Command::new("btrfs")
         .args(["subvolume", "snapshot"])
         .arg(step.target.join(&new))
@@ -510,6 +528,24 @@ pub(super) fn run_btrfs(step: &Step, mp: &MultiProgress, ev: Option<&StepEvents>
         bail!(
             "rename of received subvolume '{new}' → '{sv}' failed: {}",
             String::from_utf8_lossy(&snap.stderr).trim()
+        );
+    }
+    // Defense in depth: the snapshot MUST have landed AT dest — a nested
+    // landing means the destination appeared between the clear and the
+    // snapshot; keep the received copy for manual placement instead of
+    // pretending success.
+    let verify = Command::new("btrfs")
+        .args(["subvolume", "show"])
+        .arg(&dest)
+        .stderr(Stdio::piped())
+        .output()
+        .context("failed to spawn `btrfs subvolume show`")?;
+    if !verify.status.success() {
+        bail!(
+            "the received subvolume '{new}' did not land at {} — it is kept at {} for \
+             manual placement",
+            dest.display(),
+            step.target.join(&new).display()
         );
     }
     // A leftover received copy is harmless; never abort the restore over it.

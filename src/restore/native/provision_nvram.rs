@@ -244,7 +244,7 @@ pub(crate) fn run_nvram_replay(day_dir: &Path, disk: &Path, spec: &ProvisionSpec
 
     println!();
     println!("===============================================================");
-    println!("  EFI NVRAM replay (stage f) — best effort, firmware-dependent");
+    println!("  EFI NVRAM replay — best effort, firmware-dependent");
     println!("===============================================================");
     for (gpt, l) in &loaders {
         let part = loader_part(gpt, spec);

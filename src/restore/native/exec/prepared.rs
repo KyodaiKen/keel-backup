@@ -300,7 +300,7 @@ impl Prepared {
         }
         if !failed.is_empty() || !deferred.is_empty() {
             bail!(
-                "restore incomplete — {} failed, {} deferred to a later increment (see above)",
+                "restore incomplete — {} failed, {} deferred (see above)",
                 failed.len(),
                 deferred.len()
             );

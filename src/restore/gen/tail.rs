@@ -244,15 +244,12 @@ sync
 if [ -e "$MROOT/.keel-autorelabel-queued" ]; then
     echo "SELinux relabels on first boot (/.autorelabel) — that boot is slow, wait it out."
 fi
-# Unmount with VISIBLE errors and a retry for busy mounts. Field report
-# 2026-12-17: /boot and /boot/efi stayed mounted through this point; the
-# old `umount -R … 2>/dev/null || true` hid why — and then the cleanup
-# rm -rf descended INTO the still-mounted filesystems and deleted their
-# contents, wiping the restored ESP (the "Reboot and Select proper Boot
-# device" brick). The findmnt guard below now makes that impossible.
-# Judged by STATE, not exit code (field round 4): $MROOT itself may not
-# be a mount point — only its children are — and `umount -R` exits
-# non-zero for that even after unmounting everything underneath.
+# Unmount with VISIBLE errors and a retry for busy mounts. A still-mounted
+# child (/boot, /boot/efi) once let the cleanup rm -rf descend INTO it and
+# wipe the restored ESP — the findmnt guard below makes that impossible.
+# Judged by STATE, not exit code: $MROOT itself may not be a mount point —
+# only its children are — and `umount -R` exits non-zero for that even
+# after unmounting everything underneath.
 keel_finish_umount() {
     local i out left
     for i in 1 2 3 4 5; do

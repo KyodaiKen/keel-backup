@@ -178,7 +178,7 @@ fn validate_restore_flags(a: &RestoreArgs) -> Result<()> {
     if a.disk.is_some()
         && (a.target_dir.is_some() || a.source.is_some() || a.method.is_some() || a.selection.is_some() || a.content.is_some() || a.finalize.is_some())
     {
-        bail!("--disk (provisioning mode) recreates the layout only — run `--native --content <disk>` afterwards for the content (stage d)");
+        bail!("--disk (provisioning mode) recreates the layout only — run `--native --content <disk>` afterwards for the content");
     }
     // The step flags run in order — --disk (a–c), then --content (d),
     // then --finalize (e) — never together (the confirm prompts differ
@@ -203,7 +203,7 @@ fn validate_restore_flags(a: &RestoreArgs) -> Result<()> {
     // The single-stage modes (--disk/--content/--finalize) still reject
     // it: they are CLI stepping stones, the TUI never spawns them.
     if a.json_events && (a.disk.is_some() || a.content.is_some() || a.finalize.is_some()) {
-        bail!("--json-events covers the plain native restore and --baremetal — not the single-stage modes (--disk/--content/--finalize)");
+        bail!("--json-events covers the plain native restore and --baremetal — not the per-step modes (--disk/--content/--finalize)");
     }
     Ok(())
 }

@@ -22,7 +22,22 @@ keel_recv_rename() {
     if [ -n "$new" ]; then
         # multi-level target names (mnt/data) need their parent to exist
         mkdir -p "$(dirname "$topmnt/$target")"
-        btrfs subvolume snapshot "$topmnt/$new" "$topmnt/$target"
+        # A plain directory already at the target makes `btrfs subvolume
+        # snapshot` silently NEST the snapshot inside it under the source's
+        # basename (exit 0!) — the restore then "succeeds" with the data
+        # hidden one level down. Clear an empty
+        # plain dir first; refuse anything non-empty or itself a subvolume.
+        if [ -e "$topmnt/$target" ]; then
+            if btrfs subvolume show "$topmnt/$target" >/dev/null 2>&1; then
+                echo "  FATAL: $topmnt/$target is already a subvolume — refusing to nest '$new' inside it" >&2
+                return 1
+            fi
+            rmdir "$topmnt/$target" 2>/dev/null || {
+                echo "  FATAL: $topmnt/$target exists and is not an empty directory — refusing to nest '$new' inside it" >&2
+                return 1
+            }
+        fi
+        btrfs subvolume snapshot "$topmnt/$new" "$topmnt/$target" || return 1
         # a leftover received copy is harmless; never abort the restore over it
         btrfs subvolume delete "$topmnt/$new" || echo "  WARN: received subvolume '$new' kept as leftover" >&2
         step "received $(basename "$art") -> subvolume '$target'"
