@@ -894,6 +894,15 @@ fn apply_cands_csv(st: &mut State, raw: &str) {
 /// — but not before the unsaved-changes guard has been answered. Clean
 /// profile: straight back. Edits pending: the save/discard/cancel modal.
 pub(crate) fn pv_back(st: &mut State) {
+    // Inc ⑥: a running process guards the way back too — the Back
+    // (ESC) button and the idle ESC both route through here. The abort
+    // modal comes before the unsaved-changes guard (the run is the more
+    // dangerous thing to lose).
+    let restore = st.restore_running;
+    if st.running || restore {
+        crate::tui::dialogs::open_running_guard(st, restore);
+        return;
+    }
     if st.profile_dirty && st.profile_edited {
         pv_esc_guard(st, "menu");
         return;
@@ -2546,6 +2555,30 @@ sources:
         st.menu = None;
         crate::tui::mouse::fire_command(&mut st, "pv:back");
         assert!(st.menu.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Inc ⑥: while a run is active, Back (ESC) raises the abort modal
+    /// instead of going back — the run is the more dangerous thing to
+    /// lose, so the guard comes before the unsaved-changes one.
+    #[test]
+    fn back_during_a_run_raises_the_abort_modal() {
+        let dir = tmp_dir("backrun");
+        let pp = fixture(&dir);
+        let mut st = State::new(Some(pp.display().to_string()));
+        st.menu = None; // the greeting menu opens at startup — close it first
+        st.running = true;
+        crate::tui::mouse::fire_command(&mut st, "pv:back");
+        assert!(st.menu.is_none(), "no way back while the run is live");
+        let d = st.dialog.as_ref().expect("abort modal");
+        assert_eq!(d.title, "Backup running");
+        assert_eq!(d.choices[0].cmd, "run:abort");
+
+        // The restore variant names the restore child.
+        let mut st2 = State::new(Some(pp.display().to_string()));
+        st2.restore_running = true;
+        crate::tui::planview::pv_back(&mut st2);
+        assert_eq!(st2.dialog.as_ref().unwrap().title, "Restore running");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

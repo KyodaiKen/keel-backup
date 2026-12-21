@@ -199,6 +199,44 @@ pub(crate) fn run_loop(
             continue;
         }
 
+        // Inc ⑥: the abort modal's Abort button fired — interrupt the
+        // running process (same semantics as the old double-press, now
+        // button-driven). Restore: the child gets the interrupt and the
+        // TUI STAYS (P8 8e.2: a running restore is interrupted, never
+        // abandoned — quitting would SIGPIPE it). Backup: elevated child
+        // → SIGINT (its handler deletes in-flight snapshots, exits 130);
+        // in-process → kill the tracked engine children FIRST (they hold
+        // the snapshots open — deleting under them fails EBUSY), delete
+        // the tracked snapshots, then QUIT (the run thread lives in this
+        // process — there is no staying after an in-process abort).
+        let abort = {
+            let st = shared.lock().expect("state lock");
+            st.pending_abort
+        };
+        if abort {
+            let restore_running = shared.lock().expect("state lock").restore_running;
+            let backup_running = shared.lock().expect("state lock").running;
+            if restore_running {
+                interrupt_restore(shared);
+                continue;
+            }
+            if backup_running {
+                let elevated = shared.lock().expect("state lock").run_pid.is_some();
+                if elevated {
+                    interrupt_run(shared);
+                    continue;
+                }
+                crate::engine::cleanup::kill_tracked_children();
+                let _ = crate::engine::cleanup::delete_all_tracked();
+                return Ok(LoopAction::Quit);
+            }
+            // The run finished between the modal and the click — nothing
+            // to abort; say so instead of failing silently.
+            let mut st = shared.lock().expect("state lock");
+            st.msg = "the run already finished — nothing to abort".into();
+            continue;
+        }
+
         // #11: `sudo -v` succeeded and run_app re-entered the loop — start
         // the elevated run now (no second confirmation).
         let want_elevated = {
@@ -303,11 +341,16 @@ pub(crate) fn run_loop(
                 KeyCode::Enter | KeyCode::Char('\r') | KeyCode::Char('\n') => {
                     menu::activate_current(&mut st)
                 }
-                // q/Esc at the root = the Quit entry (nothing runs behind
-                // the menu yet — the ESC-guard dialog lands with the
-                // ESC-semantics increment).
+                // q/Esc at the root = the Quit entry — but while a run is
+                // active the abort modal comes first (inc ⑥: quitting
+                // from the menu would SIGPIPE the child mid-run).
                 KeyCode::Char('q') | KeyCode::Char('Q') | KeyCode::Esc => {
-                    menu::activate_quit(&mut st)
+                    let restore = st.restore_running;
+                    if st.running || restore {
+                        dialogs::open_running_guard(&mut st, restore);
+                    } else {
+                        menu::activate_quit(&mut st)
+                    }
                 }
                 _ => {}
             }
@@ -953,10 +996,16 @@ pub(crate) fn run_loop(
         // fall through to the global match.
         if st.tab == 3 {
             // P8 8e.2: while a restore child runs the tab is a spectator —
-            // its output streams to the backup tab; the interrupt is
-            // Ctrl+C/q twice (the global arms handle that).
-            if st.restore_running {
-                st.msg = "restore running — Ctrl+C (or q) twice to interrupt".into();
+            // its output streams to the backup tab. Inc ⑥: q/Esc fall
+            // through to the global abort modal; every other key stays
+            // swallowed.
+            if st.restore_running
+                && !matches!(
+                    ev.code,
+                    KeyCode::Char('q') | KeyCode::Char('Q') | KeyCode::Esc
+                )
+            {
+                st.msg = "restore running — q/Esc opens the abort dialog".into();
                 continue;
             }
             let handled = match ev.code {
@@ -1029,64 +1078,26 @@ pub(crate) fn run_loop(
         // TUI rework 2026-12-21: ESC from an idle mode screen returns to
         // the greeting menu (concept: wrong-entry recovery) — through
         // pv_back, so unsaved profile changes raise the save/discard/
-        // cancel modal first (Kyo 15:32, inc ⑥). `q` keeps the existing
-        // quit-guard flow. Running/restore states keep the abort-confirm
-        // flow below.
+        // cancel modal first (Kyo 15:32) and a running process raises the
+        // abort modal (inc ⑥). `q` keeps the existing quit-guard flow.
         if ev.code == KeyCode::Esc && !st.running && !st.restore_running {
             crate::tui::planview::pv_back(&mut st);
             continue;
         }
 
-        // quit handling (double-press guard while running)
+        // quit handling
         if ev.code == KeyCode::Char('q') || ev.code == KeyCode::Esc {
-            // P8 8e.2: a running RESTORE is interrupted, not abandoned —
-            // quitting would SIGPIPE the child mid-restore (its pipes die
-            // with the UI). First q/Esc arms, second interrupts the child
-            // and STAYS in the TUI.
-            if st.restore_running {
-                if !st.quit_confirm {
-                    st.quit_confirm = true;
-                    st.msg = "interrupt the running restore? press q again to confirm".into();
-                    continue;
-                }
-                st.quit_confirm = false;
-                drop(st);
-                interrupt_restore(shared);
+            // Inc ⑥ (concept: "running process → small modal pops up until
+            // dismissed"): EVERY exit path while a run is active raises the
+            // abort modal — real buttons replace the old double-press status
+            // message; the interrupt itself happens at the top of the loop
+            // (`pending_abort`), keeping the P8 8e.2 lessons (a running
+            // child is interrupted, never abandoned; in-process aborts
+            // clean up the tracked snapshots before quitting).
+            let restore = st.restore_running;
+            if st.restore_running || st.running {
+                dialogs::open_running_guard(&mut st, restore);
                 continue;
-            }
-            if st.running && !st.quit_confirm {
-                st.quit_confirm = true;
-                st.msg = "abort the running backup? press q again to confirm, any key to cancel".into();
-                continue;
-            }
-            // Confirmed abort of a running backup (#13): an elevated child
-            // gets a real SIGINT — its handler deletes in-flight snapshots,
-            // then exits 130. We STAY in the TUI so the outcome lands in the
-            // log (restore pattern). An in-process run (already-root TUI)
-            // has no child to signal — and it does NOT keep running either:
-            // the run thread dies with the process, so we delete the tracked
-            // in-flight snapshots ourselves before quitting (#6, Kyo
-            // 2026-12-17: `sudo keel` + double Ctrl+C left the snapshot in /
-            // — raw-mode TUI means Ctrl+C is a KEY, the SIGINT handler never
-            // fires, and nothing else cleaned up).
-            if st.running && st.quit_confirm {
-                let elevated = st.run_pid.is_some();
-                st.quit_confirm = false;
-                drop(st);
-                if elevated {
-                    // #13: the child's SIGINT handler deletes in-flight
-                    // snapshots, then exits 130 — the finalizer logs it.
-                    interrupt_run(shared);
-                    continue;
-                }
-                // In-process abort (Bug 20a7115:3): kill the tracked engine
-                // children FIRST — they hold open references to the
-                // snapshots, deleting under them fails EBUSY. Delete-result
-                // reporting is skipped here (no reliable channel mid-TUI
-                // exit); the NEXT run's startup sweep reports leftovers.
-                crate::engine::cleanup::kill_tracked_children();
-                let _ = crate::engine::cleanup::delete_all_tracked();
-                return Ok(LoopAction::Quit);
             }
             // Unsaved-profile guard (Kyo 2026-12-19): reachable whenever the
             // user made a real EDIT (destination stamp, source toggle,
@@ -1110,9 +1121,10 @@ pub(crate) fn run_loop(
             continue;
         }
         // Any key cancels a pending arm — EXCEPT Ctrl+C itself: the
-        // double-press interrupt guard (restore AND backup) must survive
-        // its own arming key, or the second Ctrl+C re-arms instead of
-        // firing (8e.2 smoke caught exactly that).
+        // unsaved-changes arming must survive Ctrl+C, or the second
+        // Ctrl+C re-arms instead of firing (8e.2 smoke caught exactly
+        // that). (Inc ⑥: the running-process double-press is gone — the
+        // abort modal owns that flow now.)
         let is_ctrl_c = ev.code == KeyCode::Char('c')
             && ev.modifiers.contains(crossterm::event::KeyModifiers::CONTROL);
         if !is_ctrl_c {

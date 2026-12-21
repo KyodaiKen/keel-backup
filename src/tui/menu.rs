@@ -267,6 +267,13 @@ pub(crate) fn activate_index(st: &mut State, idx: usize) {
             crate::tui::restoretab::scanpicker::restore_enter_mode(st);
         }
         "quit" => {
+            // Inc ⑥: while a run is active the abort modal guards the
+            // menu's Quit too (quitting would SIGPIPE the child mid-run).
+            let restore = st.restore_running;
+            if st.running || restore {
+                crate::tui::dialogs::open_running_guard(st, restore);
+                return;
+            }
             // Unsaved-changes guard (Kyo 15:32): the menu's Quit must not
             // bypass the same modal the ESC path shows — quitting used to
             // drop unsaved edits silently (quit_requested skipped every
@@ -699,6 +706,28 @@ mod tests {
         activate_current(&mut st);
         assert!(st.msg.contains("live environment"), "got: {}", st.msg);
         assert!(!st.quit_requested);
+    }
+
+    /// Inc ⑥: the menu's Quit entry raises the abort modal while a run
+    /// is active — quitting from the menu would SIGPIPE the child.
+    #[test]
+    fn quit_entry_raises_the_abort_modal_during_a_run() {
+        let mut st = State::new(None);
+        open(&mut st);
+        st.running = true;
+        let idx = st
+            .menu
+            .as_ref()
+            .unwrap()
+            .entries
+            .iter()
+            .position(|e| e.cmd == "quit")
+            .unwrap();
+        activate_index(&mut st, idx);
+        assert!(!st.quit_requested, "quit must not fire while running");
+        let d = st.dialog.as_ref().expect("abort modal");
+        assert_eq!(d.title, "Backup running");
+        assert_eq!(d.choices[0].cmd, "run:abort");
     }
 }
 

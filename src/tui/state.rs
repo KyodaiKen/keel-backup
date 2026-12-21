@@ -431,6 +431,10 @@ pub(crate) struct State {
     // auth succeeded (never while a backup/restore run is pending).
     pub(crate) pending_install: Option<crate::tui::install::InstallOp>,
     pub(crate) install_elevate: bool,
+    // Inc ⑥ (abort-while-running modal): the dialog's Abort button sets
+    // this; run_loop interrupts the running process at the top of the
+    // next iteration (it holds the Arc the interrupt functions need).
+    pub(crate) pending_abort: bool,
     // TUI rework 2026-12-21: the greeting menu (root screen — open at
     // startup in ALL environments, re-openable via ESC from idle mode
     // screens) and the generic modal dialog (confirmations + the future
@@ -523,6 +527,7 @@ impl State {
             pending_restore_elevated: None,
             pending_install: None,
             install_elevate: false,
+            pending_abort: false,
         };
         st.reload();
         st

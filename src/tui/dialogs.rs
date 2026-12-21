@@ -67,6 +67,51 @@ pub(crate) fn open(st: &mut State, d: DialogState) {
     st.dialog = Some(d);
 }
 
+/// Inc ⑥ (concept: "running process → small modal pops up until
+/// dismissed"): the abort guard every exit path raises while a run is
+/// active (q/Esc on mode screens, the Back buttons, the menu's Quit).
+/// Replaces the old double-press status message with real buttons.
+///
+/// The concept also lists "go back" among the choices — NOT shipped:
+/// the greeting menu would hide the live run strip AND offer a
+/// second-run entry, and truly leaving the TUI kills the child (its
+/// stdout pipe dies with the UI — the restore's SIGPIPE lesson). The
+/// three concept choices are the union of BOTH guards: this one owns
+/// "abort the process", the unsaved-changes guard owns "discard the
+/// changes"; "cancel" stays put.
+pub(crate) fn open_running_guard(st: &mut State, restore: bool) {
+    let (title, body, abort_label) = if restore {
+        (
+            "Restore running",
+            vec![
+                "The restore child is writing to the target disk.".to_string(),
+                "Interrupting stops it — files written so far stay as they are.".to_string(),
+            ],
+            "Interrupt restore",
+        )
+    } else {
+        (
+            "Backup running",
+            vec![
+                "The backup run is in flight.".to_string(),
+                "Aborting signals it to clean up the in-flight snapshots (the elevated child does this itself; an in-process run exits keel).".to_string(),
+            ],
+            "Abort backup",
+        )
+    };
+    open(
+        st,
+        DialogState::confirm(
+            &title,
+            &body,
+            &[
+                (abort_label, "run:abort"),
+                ("Cancel — keep the run going", "close"),
+            ],
+        ),
+    );
+}
+
 /// Click-to-select / keyboard cursor move on the choice rows.
 pub(crate) fn choice_select(st: &mut State, idx: usize) {
     if let Some(d) = st.dialog.as_mut() {
@@ -112,6 +157,14 @@ pub(crate) fn choice_activate_index(st: &mut State, idx: usize) {
         // ③: the Remove-profile confirm's destructive choice (the dialog
         // closes itself inside pv_remove_yes).
         "pv:rm-yes" => crate::tui::planview::pv_remove_yes(st),
+        // Inc ⑥: the abort modal's Abort button. run_loop picks the flag
+        // up at the top of the loop — the interrupt functions need the
+        // Arc<Mutex<State>>, which only run.rs holds (the mouse path has
+        // no access to it).
+        "run:abort" => {
+            st.dialog = None;
+            st.pending_abort = true;
+        }
         // Inc ⑤: the install/uninstall/repair confirms arm the op; the
         // elevation happens via LoopAction::Elevate at the top of
         // run_loop, the op itself after `sudo -v` succeeded.
@@ -322,6 +375,34 @@ mod tests {
         choice_activate_index(&mut st, 1); // "Go back" → close
         assert!(st.dialog.is_none());
         assert!(!st.quit_requested);
+    }
+
+    /// Inc ⑥: the abort modal — right title/labels per run kind, and
+    /// `run:abort` arms `pending_abort` + closes; Cancel closes, no flag.
+    #[test]
+    fn running_guard_offers_abort_and_cancel() {
+        let mut st = State::new(None);
+        open_running_guard(&mut st, false);
+        let d = st.dialog.as_ref().unwrap();
+        assert_eq!(d.title, "Backup running");
+        let cmds: Vec<&str> = d.choices.iter().map(|c| c.cmd.as_str()).collect();
+        assert_eq!(cmds, vec!["run:abort", "close"]);
+        assert_eq!(d.choices[0].label, "Abort backup");
+
+        open_running_guard(&mut st, true);
+        let d = st.dialog.as_ref().unwrap();
+        assert_eq!(d.title, "Restore running");
+        assert_eq!(d.choices[0].label, "Interrupt restore");
+
+        choice_activate_index(&mut st, 0);
+        assert!(st.pending_abort);
+        assert!(st.dialog.is_none());
+
+        let mut st2 = State::new(None);
+        open_running_guard(&mut st2, false);
+        choice_activate_index(&mut st2, 1);
+        assert!(st2.dialog.is_none());
+        assert!(!st2.pending_abort);
     }
 
     #[test]
