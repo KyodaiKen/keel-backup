@@ -269,8 +269,9 @@ fn render_tab_bar(f: &mut Frame, st: &mut State, area: Rect, labels: &[&str], se
 }
 
 /// True while any modal/overlay owns the screen — the tab bar's mouse hits
-/// must not exist then (clicking through a dialog must not switch tabs).
-fn overlays_open(st: &State) -> bool {
+/// must not exist then (clicking through a dialog must not switch tabs),
+/// and `rst:` button commands must not fire underneath (Kyo 17:05).
+pub(crate) fn overlays_open(st: &State) -> bool {
     st.dialog.is_some()
         || st.picker.is_some()
         || st.switcher.is_some()

@@ -125,6 +125,49 @@ pub(crate) fn fire_command(st: &mut State, cmd: &str) {
         crate::tui::dialogs::choice_activate_index(st, i.parse().unwrap_or(usize::MAX));
         return;
     }
+    // Restore tab (inc ④ + Kyo 17:05 "buttons everywhere") — the `rst:`
+    // vocabulary mirrors the restore tab's keyboard arms; row-level keys
+    // (↑↓/space/t) stay keyboard-only. Buttons UNDER an open overlay must
+    // never fire (the overlay owns the screen).
+    if let Some(verb) = cmd.strip_prefix("rst:") {
+        if crate::tui::render::overlays_open(st) {
+            return;
+        }
+        match verb {
+            "back" => crate::tui::planview::pv_back(st),
+            "find" => {
+                if !st.restore_running {
+                    crate::tui::restoretab::scanpicker::restore_find_backups(st);
+                }
+            }
+            "day" | "another" => {
+                if !st.restore_running {
+                    crate::tui::restoretab::open_restore_day_prompt(st);
+                }
+            }
+            "browse" => {
+                if !st.restore_running {
+                    crate::tui::restoretab::browse::restore_begin_browse(st);
+                }
+            }
+            "bm" => {
+                if !st.restore_running {
+                    crate::tui::restoretab::restore_toggle_baremetal(st);
+                }
+            }
+            "start" => {
+                if !st.restore_running {
+                    if st.restore_baremetal && st.restore_baremetal_disk.is_none() {
+                        crate::tui::restoretab::disks::open_disk_picker(st);
+                    } else {
+                        crate::tui::restoretab::restore_begin_confirm(st);
+                    }
+                }
+            }
+            _ => {}
+        }
+        return;
+    }
     // The consolidated plan+options view (planview.rs) — the same verbs
     // the keyboard arms in run.rs own; the !running guards mirror them.
     match cmd {

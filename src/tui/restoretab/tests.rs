@@ -814,8 +814,9 @@ fn enter_mode_without_a_day_runs_discovery() {
 }
 
 /// The friendly "connect + mount the backup source" screen (Kyo 12-21):
-/// title, the two steps, and BOTH retry paths ([r] search again, [d]
-/// manual path).
+/// title, the steps (Kyo 17:05: [d] at the SAME indent as [r] — numbered
+/// 2./3.), and the panel's actions as REAL BUTTONS (Kyo 17:05: "where are
+/// the buttons though?").
 #[test]
 fn no_source_panel_renders_the_connect_prompt() {
     let mut s = st();
@@ -834,6 +835,20 @@ fn no_source_panel_renders_the_connect_prompt() {
     );
     assert!(all.contains("[r]"), "retry key missing:\n{all}");
     assert!(all.contains("[d]"), "manual-path key missing:\n{all}");
+    // The indent fix: [d] sits on its own numbered step, not one level
+    // deeper than [r].
+    assert!(
+        all.contains("3.  [d]"),
+        "[d] step not de-indented:\n{all}"
+    );
+    // The buttons (Kyo 17:05).
+    assert!(all.contains("Search again (r)"), "search button missing:\n{all}");
+    assert!(all.contains("Type a path (d)"), "manual-path button missing:\n{all}");
+    assert!(all.contains("Back (ESC)"), "back button missing:\n{all}");
+    let cmds: Vec<&str> = s.hits.btns.iter().map(|b| b.cmd.as_str()).collect();
+    for want in ["rst:back", "rst:find", "rst:day"] {
+        assert!(cmds.contains(&want), "button hit `{want}` not registered: {cmds:?}");
+    }
 }
 
 /// The resume face (picker closed without a selection, no day loaded):
@@ -853,10 +868,12 @@ fn resume_panel_offers_r_and_d() {
     assert!(!all.contains("no backup source found"), "not the no-source face:\n{all}");
 }
 
-/// With a day loaded, the bottom hint must make "pick ANOTHER day" obvious
-/// (Kyo 12-21) and drop the retired keys (`f` find roots, `m` method).
+/// With a day loaded, the bottom of the tab is a BUTTON BAR (Kyo 17:05:
+/// "replace everything with buttons … everywhere") — "Another day" is a
+/// first-class button, and the retired keys (`f` find roots, `m` method)
+/// are gone from every surface.
 #[test]
-fn day_loaded_hint_shows_another_day_and_no_retired_keys() {
+fn day_loaded_view_has_a_button_bar() {
     let day = synth("hintday", MANIFEST, FILES);
     let mut s = st();
     loaded(&mut s, &day);
@@ -864,9 +881,41 @@ fn day_loaded_hint_shows_another_day_and_no_retired_keys() {
     s.tab = 3;
     let rows = screen_rows(&mut s, 120, 40);
     let all = rows.join("\n");
-    assert!(all.contains("d another day"), "another-day hint missing:\n{all}");
-    assert!(all.contains("b browse"), "browse hint missing:\n{all}");
+    assert!(all.contains("Another day"), "another-day button missing:\n{all}");
+    assert!(all.contains("Browse (b)"), "browse button missing:\n{all}");
+    assert!(all.contains("Start restore"), "start button missing:\n{all}");
+    assert!(all.contains("Back (ESC)"), "back button missing:\n{all}");
+    assert!(all.contains("restorable"), "restorable count moved into the title:\n{all}");
     assert!(!all.contains("f find roots"), "retired f key gone:\n{all}");
     assert!(!all.contains("m method"), "retired m key gone:\n{all}");
+    let cmds: Vec<&str> = s.hits.btns.iter().map(|b| b.cmd.as_str()).collect();
+    for want in ["rst:back", "rst:another", "rst:browse", "rst:bm", "rst:start"] {
+        assert!(cmds.contains(&want), "button hit `{want}` not registered: {cmds:?}");
+    }
+    std::fs::remove_dir_all(&day).ok();
+}
+
+/// The `rst:` button commands mirror the keyboard (Kyo 17:05): `rst:day`
+/// opens the day-dir prompt; while an overlay owns the screen the buttons
+/// underneath must NOT fire.
+#[test]
+fn rst_button_commands_mirror_the_keyboard() {
+    let day = synth("rstbtn", MANIFEST, FILES);
+    let mut s = st();
+    loaded(&mut s, &day);
+    s.tab_scope = crate::tui::state::TabScope::Restore;
+    s.tab = 3;
+    // rst:another opens the day-dir prompt (same as `d`).
+    crate::tui::mouse::fire_command(&mut s, "rst:another");
+    assert!(s.restore_prompt.is_some(), "rst:another must open the day prompt");
+    // With the prompt open (an overlay), the buttons underneath are dead.
+    crate::tui::mouse::fire_command(&mut s, "rst:browse");
+    assert!(s.browse.is_none(), "rst:browse must not fire under an overlay");
+    crate::tui::mouse::fire_command(&mut s, "rst:start");
+    assert!(s.restore_confirm.is_none(), "rst:start must not fire under an overlay");
+    // Closing the prompt re-arms them.
+    s.restore_prompt = None;
+    crate::tui::mouse::fire_command(&mut s, "rst:bm");
+    assert!(s.restore_baremetal, "rst:bm toggles bare-metal");
     std::fs::remove_dir_all(&day).ok();
 }

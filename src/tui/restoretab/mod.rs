@@ -43,6 +43,7 @@ use ratatui::widgets::{Block, Paragraph};
 use ratatui::Frame;
 use crate::engine::human;
 use crate::restore::native::{dryrun::{NativeOpts, SelectionFile, SelectedSource}, exec, load_day, NativeDay};
+use crate::tui::buttons;
 use crate::tui::modals::overlay;
 use crate::tui::state::State;
 
@@ -541,7 +542,7 @@ fn expand_tilde(s: &str) -> String {
 
 // ---- rendering ---------------------------------------------------------------
 
-pub(crate) fn render_restore(f: &mut Frame, st: &State, area: ratatui::layout::Rect) {
+pub(crate) fn render_restore(f: &mut Frame, st: &mut State, area: ratatui::layout::Rect) {
     // Kyo 16:30: restore mode is SELF-CONTAINED — the shared log tab is
     // out of the restore scope, so a live restore run grows an output
     // strip at the bottom of THIS tab. The full log still lands in
@@ -582,12 +583,13 @@ pub(crate) fn render_restore(f: &mut Frame, st: &State, area: ratatui::layout::R
         String::new()
     };
     let title = format!(
-        " restore — {}  ·  {}  ·  {}{}{} ",
+        " restore — {}  ·  {}  ·  {}{}{}  ·  {} restorable ",
         d.day_dir.display(),
         d.host,
         d.completed_utc,
         if d.complete { "" } else { "  ·  INCOMPLETE DAY " },
         bm_badge,
+        restorable,
     );
     let dim = Style::default().fg(Color::DarkGray);
     let sel_bg = Style::default().bg(Color::Blue).fg(Color::White);
@@ -696,10 +698,24 @@ pub(crate) fn render_restore(f: &mut Frame, st: &State, area: ratatui::layout::R
         lines.push(Line::from(spans));
     }
 
-    let inner_h = (main_area.height as usize).saturating_sub(4);
+    // Capture the scroll offset BEFORE the mutable bar-split borrow.
+    let scroll = rd.scroll;
+    // Kyo 17:05: BUTTONS EVERYWHERE — the old text hint line becomes a
+    // real button bar (the keys keep working in parallel; "Another day"
+    // is a first-class button now). Row-level keys (↑↓/space/t) stay
+    // keyboard-only, like every other list in the app.
+    let btns = vec![
+        buttons::BtnSpec::new("rst:back", "Back (ESC)", None),
+        buttons::BtnSpec::new("rst:another", "Another day", Some('d')),
+        buttons::BtnSpec::new("rst:browse", "Browse", Some('b')),
+        buttons::BtnSpec::new("rst:bm", "Bare-metal", Some('E')),
+        buttons::BtnSpec::new("rst:start", "Start restore", None),
+    ];
+    let (rows_area, _bar_area) = split_off_button_bar(f, st, main_area, &btns);
+
+    let inner_h = (rows_area.height as usize).saturating_sub(4);
     let n = lines.len();
-    let offset = rd
-        .scroll
+    let offset = scroll
         .min(n.saturating_sub(1))
         .min(inner_h.saturating_sub(1));
     f.render_widget(
@@ -707,24 +723,7 @@ pub(crate) fn render_restore(f: &mut Frame, st: &State, area: ratatui::layout::R
             .block(Block::default().borders(ratatui::widgets::Borders::ALL).title(title))
             .wrap(ratatui::widgets::Wrap { trim: false })
             .scroll((offset as u16, 0)),
-        main_area,
-    );
-
-    // Key hint pinned to the bottom line of the tab area (inc ④: `f`
-    // retired, `m` retired in ③, `b` browse + "d another day" added —
-    // picking another day has to be OBVIOUS).
-    let hint = format!(
-        " {restorable} restorable · d another day · E bare-metal{} · b browse · ↑↓ move · space include · t target · r reload · Enter start ",
-        if st.restore_baremetal { " (ON)" } else { "" },
-    );
-    let hint_area = ratatui::layout::Rect {
-        y: main_area.y + main_area.height.saturating_sub(1),
-        height: 1,
-        ..main_area
-    };
-    f.render_widget(
-        Paragraph::new(Line::styled(hint, dim)),
-        hint_area,
+        rows_area,
     );
 
     // The live tail (Kyo 16:30): the same event lines the log tab would
@@ -751,11 +750,46 @@ pub(crate) fn render_restore(f: &mut Frame, st: &State, area: ratatui::layout::R
     }
 }
 
+/// Split `area` into [content][button bar]: computes the bar's wrapped
+/// height from the button widths (the planview idiom), carves the bar off
+/// the bottom (clamped so at least 4 rows stay for content), draws the
+/// bar and registers its hits. Returns (content_area, bar_area) — the bar
+/// area is empty when the terminal is too short for one.
+fn split_off_button_bar(
+    f: &mut Frame,
+    st: &mut State,
+    area: ratatui::layout::Rect,
+    btns: &[buttons::BtnSpec],
+) -> (ratatui::layout::Rect, ratatui::layout::Rect) {
+    let widths: Vec<u16> = btns
+        .iter()
+        .map(|b| buttons::button_width(&buttons::button_text(&b.label, b.key)))
+        .collect();
+    let bar_rows = buttons::wrap_buttons(&widths, area.width).len().max(1);
+    let bar_h = ((bar_rows as u16) * 3 + bar_rows.saturating_sub(1) as u16)
+        .min(area.height.saturating_sub(4));
+    if bar_h < 3 {
+        return (area, ratatui::layout::Rect::default());
+    }
+    let c = ratatui::layout::Layout::default()
+        .direction(ratatui::layout::Direction::Vertical)
+        .constraints([
+            ratatui::layout::Constraint::Min(0),
+            ratatui::layout::Constraint::Length(bar_h),
+        ])
+        .split(area);
+    let pressed = st.hits.pressed.clone();
+    let hover = st.hits.hover.clone();
+    buttons::draw_button_bar(f, &mut st.hits, c[1], btns, pressed.as_deref(), hover.as_deref());
+    (c[0], c[1])
+}
+
 /// Guidance panel — no day loaded yet (inc ④: day-first restore). Two
 /// faces: the friendly "connect + mount the backup source" screen when
 /// discovery ran and found nothing, and the resume screen when the picker
-/// or prompt was closed without a selection.
-fn render_restore_guidance(f: &mut Frame, st: &State, area: ratatui::layout::Rect) {
+/// or prompt was closed without a selection. Kyo 17:05: the panel's
+/// actions ([r]/[d]) are REAL BUTTONS below it, not just text.
+fn render_restore_guidance(f: &mut Frame, st: &mut State, area: ratatui::layout::Rect) {
     let title = if st.restore_no_source {
         " restore — no backup source found "
     } else {
@@ -786,7 +820,7 @@ fn render_restore_guidance(f: &mut Frame, st: &State, area: ratatui::layout::Rec
             Style::default().fg(Color::Green),
         )));
         lines.push(Line::from(Span::styled(
-            "          [d]  or type a day dir / backup root manually",
+            "     3.  [d]  or type a day dir / backup root manually",
             Style::default().fg(Color::Green),
         )));
         lines.push(Line::from(Span::raw("")));
@@ -831,11 +865,19 @@ fn render_restore_guidance(f: &mut Frame, st: &State, area: ratatui::layout::Rec
         "   CLI equivalent: keel restore --discover · keel restore --day <dir> --native",
         Style::default().fg(Color::DarkGray),
     ));
+    // The panel's actions as buttons (Kyo 17:05) — below the panel,
+    // planview idiom.
+    let btns = vec![
+        buttons::BtnSpec::new("rst:back", "Back (ESC)", None),
+        buttons::BtnSpec::new("rst:find", "Search again", Some('r')),
+        buttons::BtnSpec::new("rst:day", "Type a path", Some('d')),
+    ];
+    let (panel_area, _bar) = split_off_button_bar(f, st, area, &btns);
     f.render_widget(
         Paragraph::new(lines)
             .block(Block::default().borders(ratatui::widgets::Borders::ALL).title(title))
             .wrap(ratatui::widgets::Wrap { trim: false }),
-        area,
+        panel_area,
     );
 }
 
