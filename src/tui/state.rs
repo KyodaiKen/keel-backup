@@ -10,7 +10,9 @@ use crate::detect::{self, Capability};
 use crate::plan::{self, Plan};
 use crate::profile;
 use crate::tui::buttons::FrameHits;
+use crate::tui::dialogs::DialogState;
 use crate::tui::fields::FieldId;
+use crate::tui::menu::MenuState;
 use crate::tui::restoretab::{RestoreConfirm, RestoreDay, RestorePrompt};
 use crate::tui::restoretab::disks::RestoreDiskPicker;
 use crate::tui::restoretab::scanpicker::RestoreScanPicker;
@@ -363,13 +365,26 @@ pub(crate) struct State {
     // P8 8e.3 — the borg browse overlay (None = closed). The overlay layer
     // in `run.rs` consumes all its keys; closing always unmounts.
     pub(crate) browse: Option<crate::tui::restoretab::browse::BrowseState>,
-    pub(crate) pending_restore_elevated: Option<(PathBuf, PathBuf, Option<PathBuf>)> // (day dir, selection file, bare-metal disk)
+    pub(crate) pending_restore_elevated: Option<(PathBuf, PathBuf, Option<PathBuf>)>, // (day dir, selection file, bare-metal disk)
+    // TUI rework 2026-12-21: the greeting menu (root screen — open at
+    // startup in ALL environments, re-openable via ESC from idle mode
+    // screens) and the generic modal dialog (confirmations + the future
+    // ESC guard). `quit_requested` is the deferred exit flag the menu /
+    // dialog set — run_loop checks it at the top of every iteration.
+    pub(crate) menu: Option<MenuState>,
+    pub(crate) dialog: Option<DialogState>,
+    pub(crate) quit_requested: bool
 }
 
 impl State {
     pub(crate) fn new(profile_ref: Option<String>) -> Self {
         let mut st = State {
             hits: FrameHits::default(),
+            // The greeting menu is the root screen: open at startup
+            // (concept 2026-12-21 — ALL environments).
+            menu: Some(MenuState::new()),
+            dialog: None,
+            quit_requested: false,
             // Plan tab first (Kyo, 2026-12-14): the plan is what users came
             // to see — capabilities stay one keypress away.
             tab: 1,

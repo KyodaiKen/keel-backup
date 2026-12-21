@@ -11,7 +11,9 @@ use crossterm::terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScree
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 use crate::profile;
+use crate::tui::dialogs;
 use crate::tui::events::{elevate_auth, finish_run, interrupt_restore, interrupt_run, spawn_elevated_run, spawn_run, start_restore};
+use crate::tui::menu;
 use crate::tui::mouse::{mouse_down, mouse_up};
 use crate::tui::field_editor::{apply_field_edit, open_field_editor};
 use crate::tui::fields::{FieldId, field_value, visible_fields};
@@ -155,6 +157,14 @@ pub(crate) fn run_loop(
             continue;
         }
 
+        // Deferred exit flag — checked EVERY iteration, not just on events:
+        // a poll-timeout `continue` skips the event dispatch below, so a
+        // menu/dialog "Quit" with an idle terminal would otherwise hang the
+        // loop drawing forever (the pty smoke test caught exactly that).
+        if shared.lock().expect("state lock").quit_requested {
+            return Ok(LoopAction::Quit);
+        }
+
         term.draw(|f| render(f, &mut shared.lock().expect("state lock")))?;
 
         if !event::poll(Duration::from_millis(60))? {
@@ -188,6 +198,10 @@ pub(crate) fn run_loop(
                         if st.hits.pressed.is_some() && !st.hits.press_contains(col, row) {
                             st.hits.release();
                         }
+                        // Hover highlight follows the cursor (button_at
+                        // only hit-tests ENABLED buttons — greyed ones
+                        // never highlight).
+                        st.hits.hover = st.hits.button_at(col, row).map(str::to_string);
                         continue;
                     }
                     _ => continue,
@@ -197,6 +211,47 @@ pub(crate) fn run_loop(
         };
 
         let mut st = shared.lock().expect("state lock");
+
+        // Deferred exit flag: the menu/dialog "Quit" (the mouse path can't
+        // return a LoopAction) — honoured here, top of every iteration.
+        if st.quit_requested {
+            return Ok(LoopAction::Quit);
+        }
+
+        // TUI rework 2026-12-21: the greeting menu is the root screen —
+        // it swallows keys while open, ahead of every other layer.
+        if st.menu.is_some() {
+            match ev.code {
+                KeyCode::Up => menu::menu_move(&mut st, -1),
+                KeyCode::Down => menu::menu_move(&mut st, 1),
+                // Some terminals/SSH stacks report Enter as CR/LF.
+                KeyCode::Enter | KeyCode::Char('\r') | KeyCode::Char('\n') => {
+                    menu::activate_current(&mut st)
+                }
+                // q/Esc at the root = the Quit entry (nothing runs behind
+                // the menu yet — the ESC-guard dialog lands with the
+                // ESC-semantics increment).
+                KeyCode::Char('q') | KeyCode::Char('Q') | KeyCode::Esc => {
+                    menu::activate_quit(&mut st)
+                }
+                _ => {}
+            }
+            continue;
+        }
+
+        // The generic dialog layer — same swallow-first pattern.
+        if st.dialog.is_some() {
+            match ev.code {
+                KeyCode::Up => dialogs::choice_move(&mut st, -1),
+                KeyCode::Down => dialogs::choice_move(&mut st, 1),
+                KeyCode::Enter | KeyCode::Char('\r') | KeyCode::Char('\n') => {
+                    dialogs::choice_activate_current(&mut st)
+                }
+                KeyCode::Esc => st.dialog = None,
+                _ => {}
+            }
+            continue;
+        }
 
         // destination picker layer (#5b) — swallows its own keys first, so
         // q/Esc close the picker instead of quitting.
@@ -893,6 +948,16 @@ pub(crate) fn run_loop(
             if handled {
                 continue;
             }
+        }
+
+        // TUI rework 2026-12-21: ESC from an idle mode screen returns to
+        // the greeting menu (concept: wrong-entry recovery). `q` keeps the
+        // existing quit-guard flow. Running/restore states keep the
+        // abort-confirm flow (Esc stays part of the quit guard there
+        // until the ESC-semantics dialog lands).
+        if ev.code == KeyCode::Esc && !st.running && !st.restore_running {
+            menu::open(&mut st);
+            continue;
         }
 
         // quit handling (double-press guard while running)

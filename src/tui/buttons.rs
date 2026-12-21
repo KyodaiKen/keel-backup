@@ -116,6 +116,9 @@ pub(crate) struct FrameHits {
     pub(crate) pressed: Option<String>,
     /// Its rectangle — the mouse-out cancel check.
     pub(crate) press_rect: Option<Rect>,
+    /// The command of the button under the cursor (Moved events) — the
+    /// hover highlight. Input state, survives frame rebuilds.
+    pub(crate) hover: Option<String>,
 }
 
 impl FrameHits {
@@ -248,7 +251,9 @@ fn styles(state: BtnState) -> (Style, Style, Style, Style) {
 /// carries `label` centered. Registers nothing (the caller does — this is
 /// the pure draw primitive; tests use it against a TestBackend).
 pub(crate) fn draw_button(f: &mut Frame, x: u16, y: u16, label: &str, state: BtnState) {
-    let w = label.chars().count() as u16 + 4;
+    // Same width fn the hit registry uses (draw_button_bar registers
+    // `button_width`) — the drawn box and the clickable rect must match.
+    let w = button_width(label);
     let (top_st, bot_st, text_st, bg_st) = styles(state);
     let hbar = "─";
     let top = Line::from(Span::styled(

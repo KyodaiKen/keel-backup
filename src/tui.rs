@@ -19,6 +19,8 @@ mod state;
 mod buttons;
 mod input;
 mod mouse;
+mod menu;
+mod dialogs;
 mod events;
 mod profiles;
 mod profile_save;

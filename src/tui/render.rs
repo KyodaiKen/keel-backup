@@ -25,6 +25,13 @@ pub(crate) fn msg_style(running: bool, run_done: Option<bool>) -> Style {
 }
 
 pub(crate) fn render(f: &mut Frame, st: &mut State) {
+    // Rebuild the per-frame hit registry: buttons + rows are re-registered
+    // by every list/bar renderer below. Pressed/hover survive — they are
+    // INPUT state (the held button must stay sunk across frames), not frame
+    // geometry.
+    st.hits.btns.clear();
+    st.hits.rows.clear();
+
     let tabs = Tabs::new(TABS).select(st.tab).style(
         Style::default()
             .fg(Color::DarkGray)
@@ -124,6 +131,16 @@ pub(crate) fn render(f: &mut Frame, st: &mut State) {
     // skipped for lack of root / y·s·n keys) — on top of the prompt.
     if st.restore_confirm.is_some() {
         crate::tui::restoretab::render_restore_confirm(f, st, chunks[1]);
+    }
+
+    // TUI rework 2026-12-21: the greeting menu + generic dialog sit on
+    // TOP of everything (full-screen-rooted modals — the menu is the root
+    // screen; a dialog may open over it).
+    if st.menu.is_some() {
+        crate::tui::menu::render_menu(f, st, f.area());
+    }
+    if st.dialog.is_some() {
+        crate::tui::dialogs::render_dialog(f, st, f.area());
     }
 
     // P8 8e.3: the borg browse overlay (drillable FUSE-mount listing) —
@@ -620,6 +637,11 @@ mod tests {
         .unwrap();
         let mut st = State::new(Some(pp.display().to_string()));
         assert!(st.profile.is_some(), "profile must load: {:?}", st.profile_err);
+        // TUI rework 2026-12-21: the greeting menu is the root screen and
+        // opens with State::new — close it so this test exercises the
+        // editor/prompt z-order it was written for (the menu now covers
+        // everything by design).
+        st.menu = None;
 
         open_field_editor(&mut st);
         assert!(st.field_editor.is_some(), "editor must open with a profile loaded");

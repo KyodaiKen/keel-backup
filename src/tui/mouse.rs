@@ -57,9 +57,8 @@ pub(crate) fn mouse_up(st: &mut State, col: u16, row: u16) {
 /// with their kind + index; the cursor field is the screen's own.
 pub(crate) fn select_row(st: &mut State, kind: RowKind, idx: usize) {
     match kind {
-        // MenuEntry / DialogChoice land with the greeting menu + dialogs
-        // (next increment) — the variants exist in the registry already.
-        RowKind::MenuEntry | RowKind::DialogChoice => {}
+        RowKind::MenuEntry => crate::tui::menu::menu_select(st, idx),
+        RowKind::DialogChoice => crate::tui::dialogs::choice_select(st, idx),
         RowKind::PickDevice => {
             if let Some(p) = st.picker.as_mut() {
                 if idx < p.devices.len() {
@@ -99,9 +98,25 @@ pub(crate) fn select_row(st: &mut State, kind: RowKind, idx: usize) {
 /// single mouse→action entry point — keyboard paths keep their own handlers
 /// (keys stay working in parallel, per the concept).
 pub(crate) fn fire_command(st: &mut State, cmd: &str) {
-    // The menu/dialog command vocabularies land with the greeting menu +
-    // dialogs (next increment); until then a clicked button that has no
-    // handler says so honestly instead of dying silently.
+    // Greeting menu (menu.rs) + dialogs (dialogs.rs) command vocabularies.
+    if cmd == "menu:quit" {
+        crate::tui::menu::activate_quit(st);
+        return;
+    }
+    if cmd == "menu:enter" {
+        crate::tui::menu::activate_current(st);
+        return;
+    }
+    if let Some(i) = cmd.strip_prefix("menu:") {
+        crate::tui::menu::activate_index(st, i.parse().unwrap_or(usize::MAX));
+        return;
+    }
+    if let Some(i) = cmd.strip_prefix("choice:") {
+        crate::tui::dialogs::choice_activate_index(st, i.parse().unwrap_or(usize::MAX));
+        return;
+    }
+    // Anything else (future screens' commands) says so honestly instead
+    // of dying silently.
     st.msg = format!("button `{cmd}` — not wired yet");
 }
 
