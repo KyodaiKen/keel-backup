@@ -199,9 +199,13 @@ pub(crate) fn disk_down(st: &mut State) {
     }
 }
 
-/// Enter on the open picker: remember the picked disk, close the picker,
-/// and open the ERASE prompt (the explicit warning step — the confirm
-/// overlay only opens once "ERASE" was typed).
+/// Enter on the open picker: remember the picked disk and close the picker.
+///
+/// Kyo df2315e#B5: picking a disk does NOT open the ERASE prompt — the
+/// "Change disk" button (and the first pick) must never look like "start
+/// backup". The ERASE arming moved to the START path (`open_erase_prompt`,
+/// fired by the restore tab's Enter / the rst:start button when
+/// bare-metal + a disk is picked + not yet armed).
 pub(crate) fn disk_enter(st: &mut State) {
     let Some(disk) = st
         .restore_disks
@@ -212,10 +216,23 @@ pub(crate) fn disk_enter(st: &mut State) {
         return;
     };
     st.restore_baremetal_disk = Some(disk.clone());
+    st.restore_baremetal_armed = false;
     st.restore_disks = None;
-    let title = format!(
-        "type ERASE to wipe {disk:?} and bare-metal restore it"
+    st.msg = format!(
+        "{disk:?} is the target — Start restore to continue (the ERASE arming happens there)"
     );
+}
+
+/// Open the ERASE arming prompt (Kyo df2315e#B5 — moved out of
+/// `disk_enter` into the start path): typing the exact word ERASE arms
+/// the wipe, then the confirm overlay opens. Buttons on the prompt
+/// (df2315e#B4) fire the same keys.
+pub(crate) fn open_erase_prompt(st: &mut State) {
+    let Some(disk) = st.restore_baremetal_disk.clone() else {
+        st.msg = "no target disk picked — press Enter to pick one".into();
+        return;
+    };
+    let title = format!("type ERASE to wipe {disk:?} and bare-metal restore it");
     st.restore_prompt = Some(RestorePrompt {
         title,
         chars: vec![],
@@ -514,8 +531,10 @@ mod tests {
         assert_eq!(st.restore_disks.as_ref().unwrap().sel, 0, "clamped at start");
     }
 
+    /// Kyo df2315e#B5: picking a disk does NOT open the ERASE prompt —
+    /// the arming moved to the start path (`open_erase_prompt`).
     #[test]
-    fn picker_enter_picks_disk_and_opens_erase_prompt() {
+    fn picker_enter_picks_disk_without_erase_prompt() {
         let mut st = State::new(None);
         st.restore_disks = Some(RestoreDiskPicker {
             disks: vec![
@@ -527,6 +546,18 @@ mod tests {
         disk_enter(&mut st);
         assert!(st.restore_disks.is_none(), "picker closes");
         assert_eq!(st.restore_baremetal_disk, Some(PathBuf::from("/dev/sdb")));
+        assert!(st.restore_prompt.is_none(), "no ERASE prompt on pick");
+        assert!(!st.restore_baremetal_armed);
+    }
+
+    #[test]
+    fn erase_prompt_opens_from_start_path_only() {
+        let mut st = State::new(None);
+        // No disk picked yet → guidance, no prompt.
+        open_erase_prompt(&mut st);
+        assert!(st.restore_prompt.is_none(), "no disk, no prompt");
+        st.restore_baremetal_disk = Some(PathBuf::from("/dev/sdb"));
+        open_erase_prompt(&mut st);
         let p = st.restore_prompt.as_ref().expect("ERASE prompt open");
         assert!(matches!(p.purpose, RestorePurpose::Erase));
         assert!(p.title.contains("/dev/sdb"), "{}", p.title);

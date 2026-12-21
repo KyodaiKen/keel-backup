@@ -401,6 +401,10 @@ pub(crate) struct State {
     // the open disk picker (None = closed).
     pub(crate) restore_baremetal: bool,
     pub(crate) restore_baremetal_disk: Option<PathBuf>,
+    // Kyo df2315e#B5: ERASE-arming — the start path asks for the exact
+    // word ERASE once per picked disk (disks.rs `open_erase_prompt`);
+    // picking/changing the disk or toggling the mode resets it.
+    pub(crate) restore_baremetal_armed: bool,
     pub(crate) restore_disks: Option<RestoreDiskPicker>,
     // Bug 3b1e608-2 — OFFLINE backup in a live env: the open source
     // picker (unmounted partitions) and, after a successful pick, the
@@ -526,6 +530,9 @@ impl State {
             restore_no_source: false,
             restore_baremetal: false,
             restore_baremetal_disk: None,
+            // Kyo df2315e#B5: ERASE-arming state — the start path asks for
+            // the exact word ERASE once per picked disk (see disks.rs).
+            restore_baremetal_armed: false,
             restore_disks: None,
             offline_picker: None,
             offline_mount: None,

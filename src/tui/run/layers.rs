@@ -793,8 +793,16 @@ pub(crate) fn key_restore_tab(st: &mut State, ev: KeyEvent) -> bool {
         // Stage (g): in bare-metal mode with no disk picked yet,
         // Enter opens the disk picker instead of the confirm.
         KeyCode::Enter | KeyCode::Char('\r') | KeyCode::Char('\n') => {
-            if st.restore_baremetal && st.restore_baremetal_disk.is_none() {
-                open_disk_picker(st);
+            if st.restore_baremetal {
+                if st.restore_baremetal_disk.is_none() {
+                    open_disk_picker(st);
+                } else if !st.restore_baremetal_armed {
+                    // Kyo df2315e#B5: the ERASE arming belongs to the START
+                    // path — picking/changing the disk never opens it.
+                    crate::tui::restoretab::disks::open_erase_prompt(st);
+                } else {
+                    restore_begin_confirm(st);
+                }
             } else {
                 restore_begin_confirm(st);
             }
@@ -809,6 +817,7 @@ pub(crate) fn key_restore_tab(st: &mut State, ev: KeyEvent) -> bool {
         KeyCode::Char('C') => {
             st.restore_baremetal = true;
             st.restore_baremetal_disk = None;
+            st.restore_baremetal_armed = false;
             open_disk_picker(st);
             true
         }

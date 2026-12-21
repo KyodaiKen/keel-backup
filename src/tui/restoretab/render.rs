@@ -398,7 +398,7 @@ fn render_restore_guidance(f: &mut Frame, st: &mut State, area: ratatui::layout:
 /// buffer with a block cursor, title + hint lines. NOT a full-area box —
 /// `Block::style` only restyles cells, it does not erase the symbols under
 /// it, so a full-area overlay would let the day rows bleed through.
-pub(crate) fn render_restore_prompt(f: &mut Frame, st: &State, area: ratatui::layout::Rect) {
+pub(crate) fn render_restore_prompt(f: &mut Frame, st: &mut State, area: ratatui::layout::Rect) {
     let Some(p) = st.restore_prompt.as_ref() else { return; };
     let w = area.width.saturating_sub(4).clamp(40, 100);
     // The hint wraps (Kyo 2026-12-17: nothing gets cut off) and the box
@@ -412,7 +412,9 @@ pub(crate) fn render_restore_prompt(f: &mut Frame, st: &State, area: ratatui::la
         }
     };
     let hint_l = crate::tui::render::hint_lines_white(hint, w);
-    let h = (hint_l.len() as u16 + 5)
+    // Kyo df2315e#B4: the button bar rides INSIDE the box (house pattern).
+    let bar_h = 3u16;
+    let h = (hint_l.len() as u16 + bar_h + 4)
         .min(area.height.saturating_sub(2))
         .max(7);
     let parea = ratatui::layout::Rect {
@@ -422,16 +424,9 @@ pub(crate) fn render_restore_prompt(f: &mut Frame, st: &State, area: ratatui::la
         height: h,
     };
 
-    let verb = match p.purpose {
-        RestorePurpose::Target(_) => "Enter sets the override · empty resets · Esc keeps",
-        RestorePurpose::Erase => "Enter arms the wipe (exact word ERASE) · Esc cancels",
-    };
+    // Kyo df2315e#B4: the old verb line is gone — the buttons below carry
+    // the key hints (house convention).
     let mut lines: Vec<Line> = Vec::new();
-    lines.push(Line::styled(
-        format!(" {verb} "),
-        Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
-    ));
-    lines.push(Line::from(Span::raw("")));
 
     // Buffer with an inverted block at the cursor; long buffers window so
     // the cursor stays visible (same idiom as the name prompt).
@@ -454,15 +449,46 @@ pub(crate) fn render_restore_prompt(f: &mut Frame, st: &State, area: ratatui::la
 
     lines.extend(hint_l);
 
+    let title = format!(" {} ", p.title);
     overlay(
         f,
         parea,
         Block::default()
             .borders(ratatui::widgets::Borders::ALL)
-            .title(format!(" {} ", p.title))
+            .title(title)
             .border_style(Style::default().fg(Color::Yellow)),
         lines,
         true,
         (0, 0),
+    );
+
+    // Buttons (Kyo df2315e#B4): Arm/Apply + Cancel — clicks fire the same
+    // state functions the keys use (rp: block in mouse.rs).
+    let mut btns: Vec<buttons::BtnSpec> = Vec::new();
+    match p.purpose {
+        RestorePurpose::Target(_) => btns.push(
+            buttons::BtnSpec::new("rp:enter", "Apply", None).with_hint(" (enter)"),
+        ),
+        RestorePurpose::Erase => btns.push(
+            buttons::BtnSpec::new("rp:enter", "Arm", None).with_hint(" (enter)"),
+        ),
+    }
+    btns.push(
+        buttons::BtnSpec::new("rp:cancel", "Cancel", None).with_hint(" (esc)"),
+    );
+    let pressed = st.hits.pressed.clone();
+    let hover = st.hits.hover.clone();
+    buttons::draw_button_bar(
+        f,
+        &mut st.hits,
+        ratatui::layout::Rect {
+            x: parea.x + 1,
+            y: parea.y + parea.height - 1 - bar_h,
+            width: w.saturating_sub(2),
+            height: bar_h + 1,
+        },
+        &btns,
+        pressed.as_deref(),
+        hover.as_deref(),
     );
 }

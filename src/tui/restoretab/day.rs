@@ -169,6 +169,10 @@ pub(crate) fn restore_prompt_submit(st: &mut State) {
                 return;
             }
             st.restore_prompt = None;
+            // Kyo df2315e#B5: armed for THIS target — the start path goes
+            // straight to the confirm overlay from here on (re-armed on
+            // every disk pick / mode toggle).
+            st.restore_baremetal_armed = true;
             st.msg = format!("ERASE accepted — target {disk:?}; confirm the wipe below");
             restore_begin_confirm(st);
         }
@@ -212,11 +216,13 @@ pub(crate) fn restore_toggle_baremetal(st: &mut State) {
     if st.restore_baremetal {
         st.restore_baremetal = false;
         st.restore_baremetal_disk = None;
+        st.restore_baremetal_armed = false;
         st.msg = "bare-metal mode OFF — normal restore (targets = live paths)".into();
         return;
     }
     st.restore_baremetal = true;
     st.restore_baremetal_disk = None;
+    st.restore_baremetal_armed = false;
     if let Some(reason) = disks::live_env_reason() {
         st.msg = format!(
             "bare-metal mode ON — live environment ({reason}); press Enter to pick the target disk"

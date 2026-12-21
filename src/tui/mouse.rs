@@ -291,6 +291,23 @@ pub(crate) fn fire_command(st: &mut State, cmd: &str) {
         }
         return;
     }
+    // Kyo df2315e#B4: the restore text prompt's OWN buttons (ERASE arming
+    // + target override). Unlike the confirm overlay these need no
+    // stashed keys — submit/close are plain state functions.
+    if let Some(verb) = cmd.strip_prefix("rp:") {
+        if st.restore_prompt.is_none() {
+            return;
+        }
+        match verb {
+            "enter" => crate::tui::restoretab::restore_prompt_submit(st),
+            "cancel" => {
+                st.restore_prompt = None;
+                st.msg = "prompt closed".into();
+            }
+            _ => {}
+        }
+        return;
+    }
     // Kyo 1aaca6d#B3: the confirm overlay's OWN buttons. They stash the
     // key they mirror — the run loop feeds it through the existing
     // confirm decision path (spawning/elevation needs `shared` +
@@ -351,6 +368,7 @@ pub(crate) fn fire_command(st: &mut State, cmd: &str) {
                 if !st.restore_running {
                     st.restore_baremetal = true;
                     st.restore_baremetal_disk = None;
+                    st.restore_baremetal_armed = false;
                     crate::tui::restoretab::disks::open_disk_picker(st);
                 }
             }
@@ -358,6 +376,9 @@ pub(crate) fn fire_command(st: &mut State, cmd: &str) {
                 if !st.restore_running {
                     if st.restore_baremetal && st.restore_baremetal_disk.is_none() {
                         crate::tui::restoretab::disks::open_disk_picker(st);
+                    } else if st.restore_baremetal && !st.restore_baremetal_armed {
+                        // Kyo df2315e#B5: ERASE arming on the START path.
+                        crate::tui::restoretab::disks::open_erase_prompt(st);
                     } else {
                         crate::tui::restoretab::restore_begin_confirm(st);
                     }
