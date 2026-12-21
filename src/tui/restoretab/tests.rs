@@ -307,6 +307,42 @@ fn day_load_rejects_and_accepts() {
     std::fs::remove_dir_all(&day).ok();
 }
 
+/// Bug 3b1e608-3: the mouse click helpers — `restore_select` moves the
+/// cursor (out-of-range clicks no-op); `restore_click_toggle` selects
+/// AND flips the include (the planview's click-toggle contract).
+#[test]
+fn click_select_and_toggle_helpers() {
+    let day = synth("rstclick", MANIFEST, FILES);
+    let mut s = st();
+    loaded(&mut s, &day);
+    let n = restore_row_count(s.restore.as_ref().unwrap());
+    // Select a row far from the cursor.
+    let target = if s.restore.as_ref().unwrap().sel == n - 1 { 0 } else { n - 1 };
+    restore_select(&mut s, target);
+    assert_eq!(s.restore.as_ref().unwrap().sel, target);
+    // Out-of-range clicks no-op.
+    restore_select(&mut s, n + 5);
+    assert_eq!(s.restore.as_ref().unwrap().sel, target);
+    // Toggle the FIRST source row: cursor lands on it, include flips.
+    let rows = restore_rows(s.restore.as_ref().unwrap());
+    let src_idx = rows
+        .iter()
+        .position(|r| matches!(r, RestoreRow::Source { .. }))
+        .expect("a source row exists");
+    let was_included = match &rows[src_idx] {
+        RestoreRow::Source { included, .. } => *included,
+        _ => unreachable!(),
+    };
+    restore_click_toggle(&mut s, src_idx);
+    assert_eq!(s.restore.as_ref().unwrap().sel, src_idx);
+    let rows2 = restore_rows(s.restore.as_ref().unwrap());
+    match &rows2[src_idx] {
+        RestoreRow::Source { included, .. } => assert_ne!(*included, was_included),
+        _ => unreachable!(),
+    }
+    std::fs::remove_dir_all(&day).ok();
+}
+
 /// Reload (`r`) re-reads the day and RESETS selection + overrides.
 #[test]
 fn reload_resets_selection() {

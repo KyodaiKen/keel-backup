@@ -170,12 +170,13 @@ pub(crate) fn render_restore(f: &mut Frame, st: &mut State, area: ratatui::layou
         lines.push(Line::from(spans));
     }
 
-    // Capture the scroll offset BEFORE the mutable bar-split borrow.
+    // Capture the scroll + cursor BEFORE the mutable bar-split borrow.
     let scroll = rd.scroll;
+    let sel = rd.sel;
     // Kyo 17:05: BUTTONS EVERYWHERE — the old text hint line becomes a
     // real button bar (the keys keep working in parallel; "Another day"
-    // is a first-class button now). Row-level keys (↑↓/space/t) stay
-    // keyboard-only, like every other list in the app.
+    // is a first-class button now). Bug 3b1e608-3: the ROWS are clickable
+    // too (click selects; the checkbox sub-rect selects AND flips).
     let btns = vec![
         buttons::BtnSpec::new("rst:back", "Back (ESC)", None),
         buttons::BtnSpec::new("rst:another", "Another day", Some('d')),
@@ -187,11 +188,21 @@ pub(crate) fn render_restore(f: &mut Frame, st: &mut State, area: ratatui::layou
     ];
     let (rows_area, _bar_area) = split_off_button_bar(f, st, main_area, &btns);
 
-    let inner_h = (rows_area.height as usize).saturating_sub(4);
-    let n = lines.len();
-    let offset = scroll
-        .min(n.saturating_sub(1))
-        .min(inner_h.saturating_sub(1));
+    // ---- geometry: wrapped display rows (planview idiom) — the scroll
+    // and the hit rects must agree on where each row sits, even when a
+    // row wraps at a narrow width.
+    let inner_w = (rows_area.width as usize).saturating_sub(2);
+    let inner_h = (rows_area.height as usize).saturating_sub(2);
+    let heights: Vec<usize> = lines
+        .iter()
+        .map(|l| crate::tui::render::wrapped_rows(l, inner_w))
+        .collect();
+    let total: usize = heights.iter().sum();
+    let row_line = heights
+        .iter()
+        .take(sel.min(heights.len()))
+        .sum::<usize>();
+    let offset = crate::tui::plantab::plan_view_offset(scroll, row_line, total, inner_h);
     f.render_widget(
         Paragraph::new(lines)
             .block(Block::default().borders(ratatui::widgets::Borders::ALL).title(title))
@@ -199,6 +210,42 @@ pub(crate) fn render_restore(f: &mut Frame, st: &mut State, area: ratatui::layou
             .scroll((offset as u16, 0)),
         rows_area,
     );
+
+    // ---- mouse hit rects (bug 3b1e608-3): every visible row selects on
+    // click; the checkbox sub-rect (registered after the row — row_at
+    // scans in reverse, so it wins inside its area) selects AND flips.
+    // Source rows carry the ` [x] ` span (5 cols), method rows the
+    // `    [x] ` span (7 cols).
+    let mut cum = 0usize;
+    for (li, row) in rows.iter().enumerate() {
+        let visible = if cum >= offset {
+            let y = rows_area.y + 1 + (cum - offset) as u16;
+            y >= rows_area.y + 1
+                && y.saturating_add(2) <= rows_area.y.saturating_add(rows_area.height)
+        } else {
+            false // scrolled above the viewport
+        };
+        if visible {
+            let y = rows_area.y + 1 + (cum - offset) as u16;
+            crate::tui::mouse::register(
+                &mut st.hits,
+                buttons::RowKind::RestoreRow,
+                li,
+                ratatui::layout::Rect::new(rows_area.x + 1, y, rows_area.width - 2, 1),
+            );
+            let box_w = match row {
+                RestoreRow::Source { .. } => 5u16,
+                RestoreRow::Method { .. } => 7,
+            };
+            crate::tui::mouse::register(
+                &mut st.hits,
+                buttons::RowKind::RestoreToggle,
+                li,
+                ratatui::layout::Rect::new(rows_area.x + 1, y, box_w, 1),
+            );
+        }
+        cum += heights[li];
+    }
 
     // The live tail (Kyo 16:30): the same event lines the log tab would
     // show, titled for the restore run + the log file that keeps

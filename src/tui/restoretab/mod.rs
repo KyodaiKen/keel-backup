@@ -49,9 +49,9 @@ pub(crate) use confirm::{
     write_selection_file, ConfirmKeyResult, RestoreConfirm,
 };
 pub(crate) use day::{
-    restore_begin_target_edit, restore_down, restore_load_day, restore_prompt_submit,
-    restore_reload_day, restore_rows, restore_row_count, restore_toggle,
-    restore_toggle_baremetal, restore_up,
+    restore_begin_target_edit, restore_click_toggle, restore_down, restore_load_day,
+    restore_prompt_submit, restore_reload_day, restore_rows, restore_row_count, restore_select,
+    restore_toggle, restore_toggle_baremetal, restore_up,
 };
 pub(crate) use render::{render_restore, render_restore_prompt};
 

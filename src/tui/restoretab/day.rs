@@ -226,6 +226,23 @@ pub(crate) fn restore_toggle_baremetal(st: &mut State) {
     }
 }
 
+/// Bug 3b1e608-3 (Kyo): click-to-select on the restore list — the row
+/// click moves the cursor; the render's scroll math keeps it visible.
+pub(crate) fn restore_select(st: &mut State, idx: usize) {
+    let Some(rd) = st.restore.as_mut() else { return };
+    let n = restore_row_count(rd);
+    if idx < n {
+        rd.sel = idx;
+    }
+}
+
+/// The checkbox sub-rect click: select + flip — the same contract as the
+/// planview's PlanToggle (Kyo 15:13 idiom).
+pub(crate) fn restore_click_toggle(st: &mut State, idx: usize) {
+    restore_select(st, idx);
+    restore_toggle(st);
+}
+
 /// `t`: open the target-path prompt for the source under the cursor,
 /// prefilled with the effective target (override else captured path).
 pub(crate) fn restore_begin_target_edit(st: &mut State) {

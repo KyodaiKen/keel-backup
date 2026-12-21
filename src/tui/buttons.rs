@@ -130,6 +130,11 @@ pub(crate) enum RowKind {
     /// The CHECKBOX sub-area of a planview source/method row — a click
     /// there selects AND flips the checkbox (Kyo 15:13).
     PlanToggle,
+    /// A restore-tab list row (bug 3b1e608-3) — click selects.
+    RestoreRow,
+    /// The CHECKBOX sub-area of a restore-tab source/method row — a click
+    /// there selects AND flips the checkbox (planview idiom).
+    RestoreToggle,
     /// The tab bar (render.rs) — click switches tab (Kyo 15:57). The idx is
     /// the position WITHIN the scoped bar; the handler maps it back through
     /// `scope_tabs`.
