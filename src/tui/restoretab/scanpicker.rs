@@ -16,6 +16,7 @@ use ratatui::widgets::Block;
 use ratatui::Frame;
 
 use crate::restore::scan::{scan_backups, FoundDay};
+use crate::tui::buttons;
 use crate::tui::modals::overlay;
 use crate::tui::state::State;
 
@@ -237,11 +238,9 @@ pub(crate) fn scan_close(st: &mut State) {
 /// what is underneath). Each day gets two lines: the metadata line and a
 /// dim full path (nothing gets cut off — Kyo, 2026-12-17). A list taller
 /// than the window scrolls around the cursor.
-pub(crate) fn render_scan_picker(f: &mut Frame, st: &State, area: ratatui::layout::Rect) {
+pub(crate) fn render_scan_picker(f: &mut Frame, st: &mut State, area: ratatui::layout::Rect) {
     let Some(p) = st.restore_scan.as_ref() else { return; };
     let w = area.width.saturating_sub(4).clamp(60, 110);
-    let hint = "↑↓ move · Enter loads the day · r rescans · Esc/q closes";
-    let hint_l = crate::tui::render::hint_lines_white(hint, w);
 
     let mut lines: Vec<Line> = Vec::new();
     lines.push(Line::styled(
@@ -283,19 +282,34 @@ pub(crate) fn render_scan_picker(f: &mut Frame, st: &State, area: ratatui::layou
         lines.push(Line::styled(format!("     {}", d.day_dir.display()), base));
     }
     lines.push(Line::from(Span::raw("")));
-    lines.extend(hint_l);
+    lines.push(Line::styled(
+        " ↑↓ move · click a day to select",
+        dim,
+    ));
+
+    // Bug 3b1e608-5 (Kyo): buttons, not just a hint line — the picker's
+    // actions get real buttons (keys keep working in parallel). One row
+    // fits the minimum width: 20 + 14 + 17 + 2×2 gaps = 55 ≤ 60.
+    let btns = vec![
+        buttons::BtnSpec::new("scan:load", "Load day", None).with_hint(" (enter)"),
+        buttons::BtnSpec::new("scan:rescan", "Rescan", Some('r')),
+        buttons::BtnSpec::new("scan:close", "Close", None).with_hint(" (esc/q)"),
+    ];
+    let bar_h = 3u16;
 
     // Window around the cursor when the list is taller than the box.
-    let h = (lines.len() as u16).min(area.height.saturating_sub(2)).max(7);
+    let h = (lines.len() as u16 + bar_h + 2)
+        .min(area.height.saturating_sub(2))
+        .max(7);
     let parea = ratatui::layout::Rect {
         x: area.x + area.width.saturating_sub(w) / 2,
         y: area.y + area.height.saturating_sub(h) / 2,
         width: w,
         height: h,
     };
-    // +2 lines: border + title row. Scroll so the selected day stays
-    // visible (the selection sits at 2 + sel*2 within the content).
-    let content_h = h.saturating_sub(2) as usize;
+    // Border (2) + button bar; scroll so the selected day stays visible
+    // (the selection sits at 2 + sel*2 within the content).
+    let content_h = h.saturating_sub(2 + bar_h) as usize;
     let sel_line = 2 + p.sel.saturating_mul(2); // header line + blank + 2/day
     let start = sel_line
         .saturating_sub(content_h.saturating_sub(2))
@@ -317,6 +331,41 @@ pub(crate) fn render_scan_picker(f: &mut Frame, st: &State, area: ratatui::layou
         visible,
         true,
         (0, 0),
+    );
+
+    // Day rows register as ScanDay (click-to-select — the contract's
+    // SELECT half; both lines of a day hit-test together)…
+    for i in 0..p.days.len() {
+        let vis_idx = (1 + i * 2).saturating_sub(start);
+        if vis_idx < content_h {
+            crate::tui::mouse::register(
+                &mut st.hits,
+                buttons::RowKind::ScanDay,
+                i,
+                ratatui::layout::Rect {
+                    x: parea.x + 1,
+                    y: parea.y + 1 + vis_idx as u16,
+                    width: w.saturating_sub(2),
+                    height: 2,
+                },
+            );
+        }
+    }
+    // …and the buttons below fire them (click-release inside).
+    let pressed = st.hits.pressed.clone();
+    let hover = st.hits.hover.clone();
+    buttons::draw_button_bar(
+        f,
+        &mut st.hits,
+        ratatui::layout::Rect {
+            x: parea.x + 1,
+            y: parea.y + parea.height - 1 - bar_h,
+            width: w.saturating_sub(2),
+            height: bar_h + 1,
+        },
+        &btns,
+        pressed.as_deref(),
+        hover.as_deref(),
     );
 }
 
@@ -342,6 +391,24 @@ mod tests {
         )
         .unwrap();
         d
+    }
+
+    /// Bug 3b1e608-5: the `scan:` button vocabulary — inert while the
+    /// picker is closed, closes it when open (scan_close is hermetic;
+    /// the load/rescan paths are covered by their own tests + field).
+    #[test]
+    fn scan_button_commands_are_guarded() {
+        let root = fixture("btn");
+        day(&root, "backups/2026-12-01/box", "box", "2026-12-01T10:00:00Z");
+        let mut st = State::new(None);
+        // Inert when the picker is closed.
+        crate::tui::mouse::fire_command(&mut st, "scan:close");
+        assert!(st.restore_scan.is_none());
+        scan_and_offer(&mut st, &root);
+        assert!(st.restore_scan.is_some());
+        crate::tui::mouse::fire_command(&mut st, "scan:close");
+        assert!(st.restore_scan.is_none(), "scan:close closes the picker");
+        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]

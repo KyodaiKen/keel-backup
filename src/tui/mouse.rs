@@ -125,6 +125,21 @@ pub(crate) fn fire_command(st: &mut State, cmd: &str) {
         crate::tui::dialogs::choice_activate_index(st, i.parse().unwrap_or(usize::MAX));
         return;
     }
+    // Bug 3b1e608-5: the scan picker's OWN buttons fire while the
+    // picker (an overlay) owns the screen — the `rst:` block below would
+    // block them. Guarded by the picker being open.
+    if let Some(verb) = cmd.strip_prefix("scan:") {
+        if st.restore_scan.is_none() {
+            return;
+        }
+        match verb {
+            "load" => crate::tui::restoretab::scanpicker::scan_enter(st),
+            "rescan" => crate::tui::restoretab::scanpicker::scan_rescan(st),
+            "close" => crate::tui::restoretab::scanpicker::scan_close(st),
+            _ => {}
+        }
+        return;
+    }
     // Restore tab (inc ④ + Kyo 17:05 "buttons everywhere") — the `rst:`
     // vocabulary mirrors the restore tab's keyboard arms; row-level keys
     // (↑↓/space/t) stay keyboard-only. Buttons UNDER an open overlay must
