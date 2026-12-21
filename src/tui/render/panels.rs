@@ -1,0 +1,218 @@
+//! Capability picker + progress bars (split from the old monolithic
+//! render.rs — pure code movement).
+
+use ratatui::layout::{Constraint, Direction, Layout};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Paragraph};
+use ratatui::Frame;
+use crate::engine::human;
+use crate::progress;
+use crate::tui::state::State;
+use super::helpers::wrap;
+
+/// Two-tier progress bars (keel #9): per-source bars (byte-weighted by the
+/// preflight estimate) + the run-total bar as the LAST line. Rendered on
+/// every tab from the shared `State`, so switching tabs mid-run never hides
+/// progress.
+pub(crate) fn render_bars(f: &mut Frame, st: &State, area: ratatui::layout::Rect) {
+    if area.height == 0 {
+        return;
+    }
+    let w = area.width as usize;
+    // Label column fixed, bytes+ETA right-ish; the bar itself flexes.
+    // 84 reserved for label + live text (`%`, raw/total, written, ETA).
+    let bar_w = w.saturating_sub(84).clamp(8, 48);
+    let mut lines: Vec<Line> = Vec::new();
+
+    for (idx, (raw, written)) in &st.bars {
+        let name = st
+            .plan
+            .as_ref()
+            .and_then(|p| p.items.iter().find(|it| it.idx == *idx).map(|it| it.name.as_str()))
+            .unwrap_or("?");
+        let total = st.totals.get(idx).copied();
+        // Indeterminate when there is no finite total (borg/plain) or the
+        // engine produces no live byte signal (squashfs without stdbuf) —
+        // an honest ▒ bar beats a dead 0% one.
+        let live_pct = if st.live.contains(idx) {
+            progress::pct(*raw, total.unwrap_or(0))
+        } else {
+            None
+        };
+        let bar = progress::bar_glyphs(live_pct, bar_w);
+        // C#2: fixed-width label column (21 chars) so every bar starts at
+        // the same column — names truncate to 16, then space-pad.
+        let mut label = format!(" ▸ {} ", crate::engine::trunc(name, 16));
+        let pad = 21usize.saturating_sub(label.chars().count());
+        label.push_str(&" ".repeat(pad));
+        let stats = match live_pct {
+            Some(p) => {
+                let eta_s = st
+                    .starts
+                    .get(idx)
+                    .map(|s| {
+                        progress::eta(*raw, total.unwrap_or(0), s.elapsed())
+                            .map(progress::fmt_duration)
+                            .unwrap_or_else(|| "—".into())
+                    })
+                    .unwrap_or_else(|| "—".into());
+                // `written` = image bytes so far (compressed — NOT on the
+                // same scale as raw/total, so it is never a %): shown as the
+                // liveness signal while the counter-driven bar lags
+                // (field-test bug #3 heartbeat).
+                format!(
+                    "  {p:>3.0}%  {} / {}  written {}  ETA {eta_s}",
+                    human(*raw),
+                    total.map(human).unwrap_or_else(|| "?".into()),
+                    human(*written)
+                )
+            }
+            None => {
+                format!("  {} streamed  (no byte signal)", human(u64::max(*written, *raw)))
+            }
+        };
+        // Field-test [m:3784]: the bar track is a dark-grey BACKGROUND span
+        // (empty cells = spaces, not `░` fg half-tones) so the fine fill
+        // glyphs sit on grey without a black gap.
+        let base = Style::default().fg(Color::Green);
+        lines.push(Line::from(vec![
+            Span::styled(label, base),
+            Span::styled(bar, base.bg(Color::DarkGray)),
+            Span::styled(stats, base),
+        ]));
+    }
+
+    // ---- run total: Σ estimates vs Σ actual raw moved -----------------------
+    // Kyo 2026-12-19 (total-bar fix): only bars of sources that were
+    // WEIGHTED into the denominator (a finite total) contribute their
+    // in-flight bytes — a count-up source's bar must not overshoot the
+    // run-total numerator (mirrors the SourceDone gate in apply_event).
+    let in_flight: u64 = st
+        .bars
+        .iter()
+        .filter(|(idx, _)| st.totals.contains_key(*idx))
+        .map(|(_, (raw, _))| *raw)
+        .sum();
+    let done = st.run_done_raw.saturating_add(in_flight);
+    let run_pct = progress::pct(done, st.run_total);
+    let bar = progress::bar_glyphs(run_pct, bar_w);
+    // C#2: same fixed label column as the per-source bars.
+    let mut label = " ▸ RUN TOTAL ".to_string();
+    let pad = 21usize.saturating_sub(label.chars().count());
+    label.push_str(&" ".repeat(pad));
+    let stats = match run_pct {
+        Some(p) => {
+            let eta_s = st
+                .run_start
+                .map(|s| {
+                    progress::eta(done, st.run_total, s.elapsed())
+                        .map(progress::fmt_duration)
+                        .unwrap_or_else(|| "—".into())
+                })
+                .unwrap_or_else(|| "—".into());
+            format!(
+                "  {p:>3.0}%  {} / {}  ETA {eta_s}",
+                human(done),
+                human(st.run_total)
+            )
+        }
+        None => {
+            format!("  {} moved  (no finite estimate)", human(done))
+        }
+    };
+    // Same dark-grey background track as the per-source bars ([m:3784]).
+    let base = Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD);
+    lines.push(Line::from(vec![
+        Span::styled(label, base),
+        Span::styled(bar, base.bg(Color::DarkGray)),
+        Span::styled(stats, base),
+    ]));
+
+    // Top-align inside the (possibly taller than needed) bar area.
+    let inner = ratatui::layout::Rect {
+        height: lines.len().min(area.height as usize) as u16,
+        ..area
+    };
+    f.render_widget(Paragraph::new(lines), inner);
+}
+
+pub(crate) fn render_caps(f: &mut Frame, st: &State, area: ratatui::layout::Rect) {
+    let cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(58), Constraint::Percentage(42)])
+        .split(area);
+
+    let vis = st.visible_cap_idx();
+    let mut lines: Vec<Line> = Vec::new();
+    for (row, idx) in vis.iter().enumerate() {
+        let c = &st.caps[*idx];
+        let mark = if c.applicable { "✓" } else { "✗" };
+        let hidden = if c.applicable { "" } else { "   (hidden)" };
+        let text = format!("{mark}  {}{}", c.title, hidden);
+        let style = if row == st.cap_sel {
+            Style::default().bg(Color::Blue).fg(Color::White)
+        } else if c.applicable {
+            Style::default().fg(Color::Green)
+        } else {
+            Style::default().fg(Color::DarkGray)
+        };
+        lines.push(Line::styled(text, style));
+    }
+    let title = format!(
+        "capabilities — {} visible {} · [i] {}",
+        vis.len(),
+        if st.cap_show_hidden { "(incl. hidden)" } else { "(applicable only)" },
+        if st.cap_show_hidden { "hide hidden" } else { "show hidden + why" },
+    );
+    let inner_h = (cols[0].height as usize).saturating_sub(4);
+    let offset = st
+        .cap_scroll
+        .min(vis.len().saturating_sub(1))
+        .min(inner_h.saturating_sub(1));
+    f.render_widget(
+        Paragraph::new(lines)
+            .block(Block::default().borders(ratatui::widgets::Borders::ALL).title(title))
+            .wrap(ratatui::widgets::Wrap { trim: false })
+            .scroll((offset as u16, 0)),
+        cols[0],
+    );
+
+    // Right: details + "why" panel for the selected capability.
+    let sel_idx = *vis.get(st.cap_sel).unwrap_or_else(|| vis.first().unwrap_or(&0));
+    let c = &st.caps[sel_idx];
+    let mut lines = Vec::new();
+    lines.push(Line::from(vec![
+        Span::styled(c.id.to_string(), Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+    ]));
+    lines.push(Line::from(c.title.clone()));
+    lines.push(Line::from(Span::raw(" ")));
+    let (verdict, vcol) = if c.applicable {
+        ("APPLICABLE", Color::Green)
+    } else {
+        ("HIDDEN", Color::Red)
+    };
+    lines.push(Line::styled(format!("status : {verdict}"), Style::default().fg(vcol)));
+    lines.push(Line::styled(
+        format!("engine : {}", if c.implemented { "implemented" } else { "planned — no engine yet" }),
+        Style::default().fg(Color::Yellow),
+    ));
+    lines.push(Line::from(Span::raw(" ")));
+    lines.push(Line::styled("why:".to_string(), Style::default().add_modifier(Modifier::BOLD)));
+    for w in wrap(&c.reason, 30) {
+        lines.push(Line::from(format!("  {w}")));
+    }
+    lines.push(Line::from(Span::raw(" ")));
+    lines.push(Line::styled("evidence:".to_string(), Style::default().add_modifier(Modifier::BOLD)));
+    for e in &c.evidence {
+        for w in wrap(e, 30) {
+            lines.push(Line::styled(format!("  · {w}"), Style::default().fg(Color::DarkGray)));
+        }
+    }
+    f.render_widget(
+        Paragraph::new(lines)
+            .block(Block::default().borders(ratatui::widgets::Borders::ALL).title("details — why applicable / hidden"))
+            .wrap(ratatui::widgets::Wrap { trim: false }),
+        cols[1],
+    );
+}
