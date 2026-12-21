@@ -15,6 +15,7 @@ use crate::plan::{self, MethodKind};
 use crate::tui::buttons::{self, button_width, wrap_buttons, BtnSpec};
 use crate::tui::cands::cand_summary;
 use crate::tui::fields::{field_value, FIELDS, FieldId};
+use crate::tui::input::LineEditor;
 use crate::tui::plantab::{canonical_kind, method_tag};
 use crate::tui::srcfields::{source_label, src_def, src_field_value};
 use crate::tui::state::State;
@@ -83,27 +84,15 @@ pub(crate) fn render_plan_view(f: &mut Frame, st: &mut State, area: Rect) {
     let widths: Vec<u16> = btns.iter().map(|b| button_width(&b.text())).collect();
     let bar_rows = wrap_buttons(&widths, area.width).len().max(1);
     let bar_h = (bar_rows as u16) * 3 + bar_rows.saturating_sub(1) as u16;
-    let prompt_h = if st.pv_edit.is_some() { 1 } else { 0 };
+    // eb158ad#C1: the edit renders INSIDE its row now — no bottom prompt
+    // line (Kyo: "put the cursor into the list item itself … doesn't need
+    // to search where the feedback goes").
     let chunks = Layout::default()
         .direction(ratatui::layout::Direction::Vertical)
-        .constraints([Constraint::Min(6), Constraint::Length(prompt_h), Constraint::Length(bar_h)])
+        .constraints([Constraint::Min(6), Constraint::Length(bar_h)])
         .split(area);
 
     render_view_content(f, st, chunks[0]);
-
-    // The inline prompt: one line — label + the hand-rolled editor spans
-    // (inverted block cursor, windowed for long values).
-    if let Some(pe) = st.pv_edit.as_ref() {
-        let maxw = (chunks[1].width as usize)
-            .saturating_sub(pe.label.chars().count() + 8)
-            .clamp(8, 64);
-        let mut spans = vec![Span::styled(
-            format!(" {} › ", pe.label),
-            Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
-        )];
-        spans.extend(pe.ed.spans(maxw));
-        f.render_widget(Paragraph::new(Line::from(spans)), chunks[1]);
-    }
 
     if bar_h > 0 {
         let pressed = st.hits.pressed.clone();
@@ -111,7 +100,7 @@ pub(crate) fn render_plan_view(f: &mut Frame, st: &mut State, area: Rect) {
         buttons::draw_button_bar(
             f,
             &mut st.hits,
-            chunks[2],
+            chunks[1],
             &btns,
             pressed.as_deref(),
             hover.as_deref(),
@@ -313,7 +302,14 @@ fn render_pv_panel(
     let header_len = lines.len();
     for &i in idxs {
         let sel = i == st.plan_sel;
-        lines.push(pv_row_line(st, &rows[i], sel, label_w, tag_w));
+        // eb158ad#C1: the open inline edit renders INSIDE its row — the
+        // row is the edit field now (the bottom prompt line is retired).
+        let ed = st
+            .pv_edit
+            .as_ref()
+            .filter(|pe| row_is_edited(&rows[i], &pe.target))
+            .map(|pe| &pe.ed);
+        lines.push(pv_row_line(st, &rows[i], sel, label_w, tag_w, ed, area.width));
     }
     if with_context {
         lines.push(Line::from(Span::raw("")));
@@ -326,15 +322,25 @@ fn render_pv_panel(
                 lines.push(Line::from(Span::raw("")));
             }
         }
-        match st.pv_mode {
-            PvMode::Run => lines.push(Line::styled(
-                "   ↑↓ rows · Enter edits · space toggles · Tab switches panels · [b / Run] starts the backup (confirm on the log)",
-                Style::default().fg(Color::DarkGray),
-            )),
-            PvMode::Manage => lines.push(Line::styled(
-                "   ↑↓ rows · Enter edits · space toggles · Tab switches panels · s saves · r reloads · ESC back to the menu",
-                Style::default().fg(Color::DarkGray),
-            )),
+        if st.pv_edit.is_some() {
+            // eb158ad#C1: while the buffer is open it owns EVERY key —
+            // `s` would type into the value instead of saving, so the mode
+            // hint becomes the editing hint.
+            lines.push(Line::styled(
+                "   editing — ←/→ move · Enter applies · Esc cancels",
+                Style::default().fg(Color::Cyan),
+            ));
+        } else {
+            match st.pv_mode {
+                PvMode::Run => lines.push(Line::styled(
+                    "   ↑↓ rows · Enter edits · space toggles · Tab switches panels · [b / Run] starts the backup (confirm on the log)",
+                    Style::default().fg(Color::DarkGray),
+                )),
+                PvMode::Manage => lines.push(Line::styled(
+                    "   ↑↓ rows · Enter edits · space toggles · Tab switches panels · s saves · r reloads · ESC back to the menu",
+                    Style::default().fg(Color::DarkGray),
+                )),
+            }
         }
     }
 
@@ -419,14 +425,33 @@ fn render_pv_panel(
     );
 }
 
+/// eb158ad#C1: does `row` own the open inline edit? Field rows match
+/// their FieldId, source sub-fields their (idx, id), source rows their
+/// idx (the MAIN field target).
+fn row_is_edited(row: &PvRow, t: &PvTarget) -> bool {
+    match (row, t) {
+        (PvRow::Field { id }, PvTarget::Field(tid)) => id == tid,
+        (PvRow::SrcField { idx, id }, PvTarget::SrcField { idx: j, id: jid }) => {
+            idx == j && id == jid
+        }
+        (PvRow::Source { idx, .. }, PvTarget::SourceMain { idx: j }) => idx == j,
+        _ => false,
+    }
+}
+
 /// One row's display line (the old flat-list match, now panel-aware):
 /// the cursor highlight is the BLUE row background (house idiom).
+/// eb158ad#C1: `edit` = the open inline editor when THIS row owns it —
+/// the buffer (with its block cursor) renders in the value area; `panel_w`
+/// windows the buffer to the panel.
 fn pv_row_line(
     st: &State,
     row: &PvRow,
     sel: bool,
     label_w: usize,
     tag_w: usize,
+    edit: Option<&LineEditor>,
+    panel_w: u16,
 ) -> Line<'static> {
     let prof = st.profile.as_ref().map(|(_, p)| p);
     match (row, prof) {
@@ -439,6 +464,24 @@ fn pv_row_line(
         )),
         (PvRow::Field { id }, Some(prof)) => {
             let def = FIELDS.iter().find(|f| f.id == *id).expect("def");
+            // eb158ad#C1: the row IS the edit field — the buffer with its
+            // block cursor renders right here, no bottom prompt to find.
+            if let Some(ed) = edit {
+                let maxw = (panel_w as usize).saturating_sub(label_w + 7).max(8);
+                let mut spans = vec![
+                    marker_span(sel),
+                    Span::styled(
+                        format!("{:<label_w$}  ", def.label),
+                        Style::default().fg(Color::White),
+                    ),
+                ];
+                spans.extend(ed.spans(maxw));
+                let mut l = Line::from(spans);
+                if sel {
+                    l = l.style(Style::default().bg(Color::Blue));
+                }
+                return l;
+            }
             let value = if *id == FieldId::Candidates {
                 cand_summary(&prof.destination.candidates)
             } else {
@@ -468,6 +511,24 @@ fn pv_row_line(
                     Style::default().add_modifier(Modifier::BOLD),
                 )
             };
+            // eb158ad#C1: editing the source's MAIN field renders inline
+            // after the label — the buffer owns the rest of the row.
+            if let Some(ed) = edit {
+                let maxw = (panel_w as usize)
+                    .saturating_sub(3 + 4 + label.chars().count() + 4)
+                    .max(8);
+                let mut spans = vec![
+                    marker_span(sel),
+                    Span::styled(if *active { "[x] " } else { "[ ] " }, box_st),
+                    Span::styled(label, text_st),
+                ];
+                spans.extend(ed.spans(maxw));
+                let mut l = Line::from(spans);
+                if sel {
+                    l = l.style(Style::default().bg(Color::Blue));
+                }
+                return l;
+            }
             let spans = vec![
                 marker_span(sel),
                 Span::styled(if *active { "[x] " } else { "[ ] " }, box_st),
@@ -481,6 +542,23 @@ fn pv_row_line(
         }
         (PvRow::SrcField { idx, id }, Some(prof)) => {
             let def = src_def(*id);
+            // eb158ad#C1: inline edit — the buffer replaces the value.
+            if let Some(ed) = edit {
+                let maxw = (panel_w as usize).saturating_sub(8 + label_w + 4).max(8);
+                let mut spans = vec![
+                    Span::raw("        "),
+                    Span::styled(
+                        format!("{:<label_w$}  ", def.label),
+                        Style::default().fg(Color::White),
+                    ),
+                ];
+                spans.extend(ed.spans(maxw));
+                let mut l = Line::from(spans);
+                if sel {
+                    l = l.style(Style::default().bg(Color::Blue));
+                }
+                return l;
+            }
             let value = prof
                 .sources
                 .get(*idx)

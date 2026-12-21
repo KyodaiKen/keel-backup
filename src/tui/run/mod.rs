@@ -17,7 +17,7 @@ use ratatui::Terminal;
 use crate::profile;
 use crate::tui::dialogs;
 use crate::tui::events::{elevate_auth, finish_run, interrupt_restore, interrupt_run, spawn_elevated_run, spawn_run, start_restore};
-use crate::tui::mouse::{mouse_down, mouse_up};
+use crate::tui::mouse::{mouse_double_click, mouse_down, mouse_up};
 use crate::tui::planview::{pv_back, pv_key, PvMode};
 use crate::tui::profile_save::save_profile;
 use crate::tui::profiles::{open_picker, open_switcher, seed_suggested};
@@ -149,6 +149,10 @@ pub(crate) fn run_loop(
     term: &mut Terminal<CrosstermBackend<Stdout>>,
     shared: &Arc<Mutex<State>>,
 ) -> Result<LoopAction> {
+    // eb158ad#C2: double-click detection — the last press's spot + time.
+    // crossterm has no DoubleClick event kind on Unix; every press
+    // arrives individually, so the second one is synthesized here.
+    let mut last_click: Option<(u16, u16, std::time::Instant)> = None;
     loop {
         // Inc ⑤: the menu armed an install/uninstall/repair — hand the
         // terminal back to run_app for a clean `sudo -v` prompt (no raw
@@ -288,7 +292,24 @@ pub(crate) fn run_loop(
                     MouseEventKind::ScrollUp => KeyEvent::new(KeyCode::Up, KeyModifiers::NONE),
                     MouseEventKind::ScrollDown => KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
                     MouseEventKind::Down(_) => {
+                        // eb158ad#C2: a second press on the SAME spot within
+                        // the double-click window = double-click — the row
+                        // then opens its edit (the row BODY only; the
+                        // checkbox sub-rect already toggled on the first
+                        // press and must not cancel itself out).
+                        let now = std::time::Instant::now();
+                        let double = last_click
+                            .map(|(c, r, t)| {
+                                c == col
+                                    && r == row
+                                    && now.duration_since(t) <= std::time::Duration::from_millis(500)
+                            })
+                            .unwrap_or(false);
+                        last_click = Some((col, row, now));
                         mouse_down(&mut st, col, row);
+                        if double {
+                            mouse_double_click(&mut st, col, row);
+                        }
                         continue;
                     }
                     MouseEventKind::Up(_) => {

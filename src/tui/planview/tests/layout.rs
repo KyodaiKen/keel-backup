@@ -46,16 +46,50 @@ fn run_mode_shows_the_run_button_manage_does_not() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// eb158ad#C1: the inline edit renders INSIDE its row — the buffer with
+/// its block cursor sits at the row, the old bottom prompt line is gone,
+/// and the mode hint becomes the editing hint while the buffer is open.
 #[test]
-fn inline_prompt_renders_the_editor_line() {
+fn inline_edit_renders_inside_the_row() {
     let dir = tmp_dir("prompt");
     let pp = fixture(&dir);
     let mut st = State::new(Some(pp.display().to_string()));
     st.plan_sel = row_idx(&st, |r| matches!(r, PvRow::Field { id: FieldId::Name })).unwrap();
     pv_enter(&mut st);
-    let all = render_text(&mut st, 100, 30);
-    assert!(all.contains("name ›"), "the prompt label renders, got:\n{all}");
-    assert!(all.contains("pvtest"), "the prefilled value renders");
+    // Tall enough that the whole panel (incl. the hint line) is visible —
+    // at 30 rows the panel scrolls and the hint sits below the viewport.
+    let all = render_text(&mut st, 100, 60);
+    assert!(all.contains("pvtest"), "the prefilled value renders inline, got:\n{all}");
+    assert!(
+        !all.contains("name ›"),
+        "the bottom prompt line is retired, got:\n{all}"
+    );
+    assert!(all.contains("editing"), "the editing hint shows, got:\n{all}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// eb158ad#C2: a double-click on a plan row fires that row's Enter —
+/// the row opens its edit. The checkbox sub-rect (PlanToggle) must NOT
+/// re-fire (the first click already toggled it).
+#[test]
+fn double_click_opens_the_row_edit() {
+    let dir = tmp_dir("dblclick");
+    let pp = fixture(&dir);
+    let mut st = State::new(Some(pp.display().to_string()));
+    let all = render_text(&mut st, 120, 40); // registers the hit rects
+    assert!(all.contains("SOURCES"), "render failed, got:\n{all}");
+    let idx = row_idx(&st, |r| matches!(r, PvRow::Field { id: FieldId::Name })).unwrap();
+    let hit = st
+        .hits
+        .rows
+        .iter()
+        .rev()
+        .find(|r| r.kind == crate::tui::buttons::RowKind::PlanRow && r.idx == idx)
+        .expect("the Name row registered a hit");
+    let (cx, cy) = (hit.rect.x + 6, hit.rect.y); // row BODY (no checkbox)
+    crate::tui::mouse::mouse_down(&mut st, cx, cy); // first press: select
+    crate::tui::mouse::mouse_double_click(&mut st, cx, cy); // second press
+    assert!(st.pv_edit.is_some(), "double-click opens the row's edit");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

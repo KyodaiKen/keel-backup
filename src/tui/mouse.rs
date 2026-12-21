@@ -39,6 +39,22 @@ pub(crate) fn mouse_down(st: &mut State, col: u16, row: u16) {
     }
 }
 
+/// eb158ad#C2: a double-click on a plan row fires that row's Enter —
+/// the row opens its edit (crossterm reports every press individually on
+/// Unix; the run loop detects the second press and calls this). Only the
+/// row BODY fires: the checkbox sub-rect (PlanToggle) already toggled on
+/// the first click, and re-firing would cancel it out.
+pub(crate) fn mouse_double_click(st: &mut State, col: u16, row: u16) {
+    let plan_row = st
+        .hits
+        .row_at(col, row)
+        .map(|r| r.kind == RowKind::PlanRow)
+        .unwrap_or(false);
+    if plan_row {
+        crate::tui::planview::pv_enter(st);
+    }
+}
+
 /// Mouse button UP at (col, row): a release INSIDE the pressed button fires
 /// its command; anywhere else just cancels the press (raise).
 pub(crate) fn mouse_up(st: &mut State, col: u16, row: u16) {
