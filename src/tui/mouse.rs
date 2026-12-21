@@ -1,0 +1,117 @@
+//! Mouse event dispatch (TUI rework 2026-12-21): the click half of the
+//! "every shortcut becomes a button" directive. Wheel events are already
+//! normalized to arrow keys by the run_loop before it gets here; this
+//! module owns Down/Up/Drag/Moved against the per-frame hit registry
+//! (`State::hits`, rebuilt every frame by `render()`).
+//!
+//! The interaction contract (Kyo 13:14):
+//! * click on a list ROW = SELECT (the screen's cursor moves to it);
+//! * click on a BUTTON = sink while held (Down), FIRE on release inside
+//!   (Up), RAISE + cancel when the mouse leaves (Moved/Drag outside);
+//! * greyed (disabled) buttons are never in the registry — inert.
+//!
+//! Command firing (`fire_command`) and row selection (`select_row`) are
+//! dispatched by command id / row kind — the screens own what they mean.
+
+use ratatui::layout::Rect;
+use crate::tui::buttons::{RowKind, FrameHits};
+use crate::tui::state::State;
+
+/// Mouse button DOWN at (col, row): a button press sinks it; otherwise a
+/// list-row click selects that row.
+pub(crate) fn mouse_down(st: &mut State, col: u16, row: u16) {
+    if let Some(cmd) = st.hits.button_at(col, row) {
+        let rect = st
+            .hits
+            .btns
+            .iter()
+            .rev()
+            .find(|b| b.cmd == cmd)
+            .map(|b| b.rect);
+        st.hits.pressed = Some(cmd.to_string());
+        st.hits.press_rect = rect;
+        return;
+    }
+    if let Some(r) = st.hits.row_at(col, row) {
+        let (kind, idx) = (r.kind, r.idx);
+        select_row(st, kind, idx);
+    }
+}
+
+/// Mouse button UP at (col, row): a release INSIDE the pressed button fires
+/// its command; anywhere else just cancels the press (raise).
+pub(crate) fn mouse_up(st: &mut State, col: u16, row: u16) {
+    let fired = st
+        .hits
+        .pressed
+        .clone()
+        .filter(|_| st.hits.press_contains(col, row));
+    st.hits.release();
+    if let Some(cmd) = fired {
+        fire_command(st, &cmd);
+    }
+}
+
+/// Click-to-SELECT on a registered list row: move the owning screen's
+/// cursor to the clicked row (and keep it visible). Screens register rows
+/// with their kind + index; the cursor field is the screen's own.
+pub(crate) fn select_row(st: &mut State, kind: RowKind, idx: usize) {
+    match kind {
+        // MenuEntry / DialogChoice land with the greeting menu + dialogs
+        // (next increment) — the variants exist in the registry already.
+        RowKind::MenuEntry | RowKind::DialogChoice => {}
+        RowKind::PickDevice => {
+            if let Some(p) = st.picker.as_mut() {
+                if idx < p.devices.len() {
+                    p.sel = idx;
+                    p.scroll = p.sel;
+                }
+            }
+        }
+        RowKind::ProfileEntry => {
+            if let Some(sw) = st.switcher.as_mut() {
+                if idx < sw.entries.len() {
+                    sw.sel = idx;
+                    sw.scroll = sw.sel;
+                }
+            }
+        }
+        RowKind::ScanDay => {
+            if let Some(sp) = st.restore_scan.as_mut() {
+                sp.sel = idx.min(sp.days.len().saturating_sub(1));
+            }
+        }
+        RowKind::DiskEntry => {
+            if let Some(dp) = st.restore_disks.as_mut() {
+                dp.sel = idx.min(dp.disks.len().saturating_sub(1));
+            }
+        }
+        RowKind::BrowseEntry => {
+            if let Some(b) = st.browse.as_mut() {
+                b.sel = idx.min(b.entries.len().saturating_sub(1));
+            }
+        }
+    }
+}
+
+/// Fire a button command. The command vocabulary grows with the screens
+/// (menu entries, plan actions, restore actions, dialogs…); this is the
+/// single mouse→action entry point — keyboard paths keep their own handlers
+/// (keys stay working in parallel, per the concept).
+pub(crate) fn fire_command(st: &mut State, cmd: &str) {
+    // The menu/dialog command vocabularies land with the greeting menu +
+    // dialogs (next increment); until then a clicked button that has no
+    // handler says so honestly instead of dying silently.
+    st.msg = format!("button `{cmd}` — not wired yet");
+}
+
+/// The rect a renderer should register for a full-width list row at
+/// (x, y) — the screens call this per visible row.
+pub(crate) fn row_rect(x: u16, y: u16, w: u16) -> Rect {
+    Rect { x, y, width: w, height: 1 }
+}
+
+/// Convenience for renderers: register a row hit (kind + index at a rect).
+pub(crate) fn register(hits: &mut FrameHits, kind: RowKind, idx: usize, rect: Rect) {
+    hits.rows.push(crate::tui::buttons::HitRow { kind, idx, rect });
+}

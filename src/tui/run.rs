@@ -5,13 +5,14 @@ use std::io::{self, Stdout};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use anyhow::{Context, Result};
-use crossterm::event::{self, Event, KeyCode, KeyEventKind};
+use crossterm::event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind};
 use crossterm::execute;
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen};
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 use crate::profile;
 use crate::tui::events::{elevate_auth, finish_run, interrupt_restore, interrupt_run, spawn_elevated_run, spawn_run, start_restore};
+use crate::tui::mouse::{mouse_down, mouse_up};
 use crate::tui::field_editor::{apply_field_edit, open_field_editor};
 use crate::tui::fields::{FieldId, field_value, visible_fields};
 use crate::tui::profile_save::{save_profile, save_profile_named};
@@ -64,14 +65,17 @@ pub fn run_app(profile_ref: Option<String>) -> Result<()> {
     loop {
         enable_raw_mode().context("enabling raw mode (is this a terminal?)")?;
         let mut stdout: Stdout = io::stdout();
-        execute!(stdout, EnterAlternateScreen)?;
+        // TUI rework 2026-12-21: mouse capture is ON for the whole session
+        // (the concept's big directive — every shortcut becomes a clickable
+        // button). Teardown below releases it with the alternate screen.
+        execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
         let backend = CrosstermBackend::new(stdout);
         let mut term = Terminal::new(backend)?;
 
         let result = run_loop(&mut term, &shared);
 
         let _ = term.show_cursor();
-        execute!(term.backend_mut(), LeaveAlternateScreen)?;
+        execute!(term.backend_mut(), LeaveAlternateScreen, DisableMouseCapture)?;
         disable_raw_mode()?;
         let action = match result {
             Ok(a) => a,
@@ -156,8 +160,39 @@ pub(crate) fn run_loop(
         if !event::poll(Duration::from_millis(60))? {
             continue;
         }
-        let ev = match event::read()? {
+        // TUI rework 2026-12-21 (mouse layer): wheel events become the
+        // arrow keys the dispatch below already handles (the terminal's
+        // own wheel→arrow translation is GONE while mouse capture is on —
+        // this is the only wheel path now). Click/drag/move events drive
+        // the button sink/raise + row-select registry and never reach the
+        // key dispatch.
+        let ev: KeyEvent = match event::read()? {
             Event::Key(k) if k.kind == KeyEventKind::Press => k,
+            Event::Mouse(m) => {
+                let (col, row) = (m.column, m.row);
+                let mut st = shared.lock().expect("state lock");
+                match m.kind {
+                    MouseEventKind::ScrollUp => KeyEvent::new(KeyCode::Up, KeyModifiers::NONE),
+                    MouseEventKind::ScrollDown => KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+                    MouseEventKind::Down(_) => {
+                        mouse_down(&mut st, col, row);
+                        continue;
+                    }
+                    MouseEventKind::Up(_) => {
+                        mouse_up(&mut st, col, row);
+                        continue;
+                    }
+                    MouseEventKind::Drag(_) | MouseEventKind::Moved => {
+                        // Leaving the pressed button cancels the click
+                        // (it raises again) — the contract's mouse-out rule.
+                        if st.hits.pressed.is_some() && !st.hits.press_contains(col, row) {
+                            st.hits.release();
+                        }
+                        continue;
+                    }
+                    _ => continue,
+                }
+            }
             _ => continue,
         };
 

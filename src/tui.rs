@@ -16,6 +16,9 @@
 //! space include, m method, t target — see tui::restoretab.
 
 mod state;
+mod buttons;
+mod input;
+mod mouse;
 mod events;
 mod profiles;
 mod profile_save;

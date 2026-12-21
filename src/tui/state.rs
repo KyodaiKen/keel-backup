@@ -9,6 +9,7 @@ use ratatui::text::Line;
 use crate::detect::{self, Capability};
 use crate::plan::{self, Plan};
 use crate::profile;
+use crate::tui::buttons::FrameHits;
 use crate::tui::fields::FieldId;
 use crate::tui::restoretab::{RestoreConfirm, RestoreDay, RestorePrompt};
 use crate::tui::restoretab::disks::RestoreDiskPicker;
@@ -225,6 +226,10 @@ impl CandKind {
 
 #[derive(Debug, Clone)]
 pub(crate) struct State {
+    // TUI rework 2026-12-21: the per-frame mouse hit registry (buttons +
+    // clickable rows, rebuilt every frame by render(); press tracking lives
+    // here too — input state, not frame state).
+    pub(crate) hits: FrameHits,
     pub(crate) tab: usize,
     // capabilities
     pub(crate) caps: Vec<Capability>,
@@ -364,6 +369,7 @@ pub(crate) struct State {
 impl State {
     pub(crate) fn new(profile_ref: Option<String>) -> Self {
         let mut st = State {
+            hits: FrameHits::default(),
             // Plan tab first (Kyo, 2026-12-14): the plan is what users came
             // to see — capabilities stay one keypress away.
             tab: 1,
