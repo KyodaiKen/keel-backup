@@ -221,8 +221,12 @@ fn excludes_inline_normalizes_to_any_depth_form() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// eb158ad#B5: Enter on the candidates row opens the builder MODAL
+/// (the inline CSV prompt is retired) — seeded with the profile's
+/// current candidates; add + apply update the profile and close the
+/// WHOLE editor.
 #[test]
-fn cands_csv_parses_and_refuses_bad_items() {
+fn cands_row_opens_the_builder_modal() {
     let dir = tmp_dir("cands");
     let pp = fixture(&dir);
     let mut st = State::new(Some(pp.display().to_string()));
@@ -230,27 +234,24 @@ fn cands_csv_parses_and_refuses_bad_items() {
     st.plan_sel =
         row_idx(&st, |r| matches!(r, PvRow::Field { id: FieldId::Candidates })).unwrap();
     pv_enter(&mut st);
-    // The prefill converts the display summary into the CSV form.
-    assert!(
-        st.pv_edit.as_ref().unwrap().ed.text().contains("uuid:DEST-UUID"),
-        "got: {}",
-        st.pv_edit.as_ref().unwrap().ed.text()
-    );
-    // A bad kind refuses — the prompt stays open.
-    st.pv_edit.as_mut().unwrap().ed = LineEditor::seeded("ftp://nope");
-    pv_apply_edit(&mut st);
-    assert!(st.pv_edit.is_some(), "a malformed item keeps the prompt open");
-    assert!(st.msg.contains("unknown kind"), "got: {}", st.msg);
-    // Valid CSV applies.
-    st.pv_edit.as_mut().unwrap().ed =
-        LineEditor::seeded("uuid:AB12, path:/mnt/x, label:BACKUP");
-    pv_apply_edit(&mut st);
-    assert!(st.pv_edit.is_none());
+    assert!(st.pv_edit.is_none(), "the inline CSV prompt is retired");
+    let fe = st.field_editor.as_ref().expect("the builder opened");
+    let ce = fe.cand_edit.as_ref().expect("the builder's edit state");
+    assert_eq!(ce.items.len(), 1, "seeded from the profile");
+    assert_eq!(crate::tui::cands::cand_label(&ce.items[0]), "uuid:DEST-UUID");
+
+    // Add a path candidate via the builder's keys (cycle uuid → path).
+    crate::tui::cands::cand_key(&mut st, KeyCode::Char('a'));
+    crate::tui::cands::cand_key(&mut st, KeyCode::Right);
+    for ch in "/mnt/x".chars() {
+        crate::tui::cands::cand_key(&mut st, KeyCode::Char(ch));
+    }
+    crate::tui::cands::cand_key(&mut st, KeyCode::Enter); // keep
+    crate::tui::cands::cand_key(&mut st, KeyCode::Enter); // apply
+    assert!(st.field_editor.is_none(), "apply closes the whole editor");
     let c = &st.profile.as_ref().unwrap().1.destination.candidates;
-    assert_eq!(c.len(), 3);
-    assert_eq!(crate::tui::cands::cand_label(&c[0]), "uuid:AB12");
+    assert_eq!(c.len(), 2);
     assert_eq!(crate::tui::cands::cand_label(&c[1]), "path:/mnt/x");
-    assert_eq!(crate::tui::cands::cand_label(&c[2]), "label:BACKUP");
     assert!(st.touched.contains("destination"));
     let _ = std::fs::remove_dir_all(&dir);
 }

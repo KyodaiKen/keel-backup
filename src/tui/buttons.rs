@@ -138,6 +138,8 @@ pub(crate) enum RowKind {
     /// An offline source-picker partition row (bug 3b1e608-2) — click
     /// selects (two lines per partition hit-test together).
     OfflineDisk,
+    /// A candidate-builder list row (eb158ad#B5) — click selects.
+    CandRow,
     /// The tab bar (render.rs) — click switches tab (Kyo 15:57). The idx is
     /// the position WITHIN the scoped bar; the handler maps it back through
     /// `scope_tabs`.

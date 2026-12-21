@@ -9,8 +9,6 @@
 
 use crossterm::event::KeyCode;
 use crate::plan;
-use crate::profile;
-use crate::tui::cands::cand_summary;
 use crate::tui::excl::normalize_excludes;
 use crate::tui::fields::{field_apply, field_value, FIELDS, FieldId};
 use crate::tui::profile_save::save_profile;
@@ -20,11 +18,16 @@ use crate::tui::state::{NamePrompt, NamePurpose, State};
 use super::*;
 
 /// Open the inline prompt for `target`, prefilled with the current value.
-/// (Candidates edit as `kind:value, …` CSV — the prefill converts the
-/// ` · `-joined display summary back into that form.)
+/// Candidates are the exception (eb158ad#B5): Enter opens the candidate
+/// builder MODAL (buttons + click-to-select rows) instead of an inline
+/// prompt — the CSV form is retired.
 pub(crate) fn pv_open_edit(st: &mut State, target: PvTarget) {
     if st.running {
         st.msg = "a run is going on — editing resumes after it".into();
+        return;
+    }
+    if matches!(target, PvTarget::Field(FieldId::Candidates)) {
+        crate::tui::cands::open_cand_modal(st);
         return;
     }
     let Some((_, prof)) = st.profile.as_ref() else {
@@ -34,12 +37,7 @@ pub(crate) fn pv_open_edit(st: &mut State, target: PvTarget) {
     let (label, value) = match &target {
         PvTarget::Field(id) => {
             let def = FIELDS.iter().find(|f| f.id == *id).expect("every FieldId has a def");
-            let v = if *id == FieldId::Candidates {
-                cand_summary(&prof.destination.candidates)
-            } else {
-                field_value(*id, prof, st.pv_borg_stage.as_ref())
-            };
-            (def.label.to_string(), v)
+            (def.label.to_string(), field_value(*id, prof, st.pv_borg_stage.as_ref()))
         }
         PvTarget::SourceMain { idx } => {
             let Some(spec) = prof.sources.get(*idx) else {
@@ -65,19 +63,9 @@ pub(crate) fn pv_open_edit(st: &mut State, target: PvTarget) {
             )
         }
     };
-    let prefill = if matches!(target, PvTarget::Field(FieldId::Candidates)) {
-        // "uuid:A · path:B" → "uuid:A, path:B"; "(none)" → empty.
-        if value == "(none)" {
-            String::new()
-        } else {
-            value.replace(" · ", ", ")
-        }
-    } else {
-        value
-    };
     st.pv_edit = Some(PvEdit {
         target,
-        ed: LineEditor::seeded(&prefill),
+        ed: LineEditor::seeded(&value),
         label,
     });
 }
@@ -90,11 +78,6 @@ pub(crate) fn pv_apply_edit(st: &mut State) {
     }) else {
         return;
     };
-    // Candidates: the `kind:value, …` CSV form.
-    if let PvTarget::Field(FieldId::Candidates) = target {
-        apply_cands_csv(st, &raw);
-        return;
-    }
     match target {
         PvTarget::Field(id) => apply_field(st, id, &raw, &label),
         PvTarget::SourceMain { idx } => {
@@ -348,86 +331,3 @@ fn apply_src_field(st: &mut State, idx: usize, field: SrcFieldId, raw: &str, lab
     clamp_sel(st);
 }
 
-/// Candidates apply: parse the `kind:value, …` CSV into
-/// `destination.candidates`. Any malformed item refuses (the prompt stays
-/// open, the message names the item); empty input clears the list.
-fn apply_cands_csv(st: &mut State, raw: &str) {
-    let mut items: Vec<profile::DestinationCandidate> = Vec::new();
-    for (i, part) in raw.split(',').enumerate() {
-        let p = part.trim();
-        if p.is_empty() {
-            continue;
-        }
-        let Some((kind, val)) = p.split_once(':') else {
-            st.msg = format!(
-                "candidate {}: `{p}` — use `kind:value` with kind = uuid, path, device or label",
-                i + 1
-            );
-            return;
-        };
-        let val = val.trim();
-        if val.is_empty() {
-            st.msg = format!("candidate {}: `{p}` — empty value", i + 1);
-            return;
-        }
-        let c = match kind.trim() {
-            "uuid" => profile::DestinationCandidate::Uuid {
-                uuid: val.to_string(),
-            },
-            "path" => {
-                if !val.starts_with('/') {
-                    st.msg = format!("candidate {}: path must be absolute (got {val:?})", i + 1);
-                    return;
-                }
-                profile::DestinationCandidate::Path {
-                    path: val.to_string().into(),
-                }
-            }
-            "device" => {
-                if !val.starts_with('/') {
-                    st.msg = format!(
-                        "candidate {}: device must be absolute (got {val:?})",
-                        i + 1
-                    );
-                    return;
-                }
-                profile::DestinationCandidate::Device {
-                    device: val.to_string().into(),
-                }
-            }
-            "label" => profile::DestinationCandidate::Label {
-                label: val.to_string(),
-            },
-            other => {
-                st.msg = format!(
-                    "candidate {}: unknown kind `{other}` — use uuid, path, device or label",
-                    i + 1
-                );
-                return;
-            }
-        };
-        items.push(c);
-    }
-    let Some((pp, prof)) = st.profile.as_mut() else {
-        st.msg = "no profile loaded".into();
-        st.pv_edit = None;
-        return;
-    };
-    prof.destination.candidates = items.clone();
-    let rebuilt = plan::build_plan(pp, prof);
-    match rebuilt {
-        Ok(p) => {
-            st.plan = Some(p);
-            st.plan_err = None;
-        }
-        Err(e) => st.plan_err = Some(format!("{e:#}")),
-    }
-    st.profile_dirty = true;
-    st.profile_edited = true;
-    st.touched.insert("destination");
-    st.msg = format!(
-        "candidates = {} — [s] saves it, [r] reloads discards",
-        cand_summary(&items)
-    );
-    st.pv_edit = None;
-}

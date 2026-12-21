@@ -13,7 +13,8 @@ use crate::plan;
 use crate::profile;
 use crate::tui::modals::overlay;
 use crate::tui::render::hint_lines_white;
-use crate::tui::state::{CandEdit, CandKind, CandPrompt, FieldEditor, State};
+use crate::tui::state::{CandEdit, CandKind, CandPrompt, State};
+use crate::tui::buttons;
 
 /// Short per-candidate label: `uuid:AB12-…`, `path:/run/media/…`.
 pub(crate) fn cand_label(c: &profile::DestinationCandidate) -> String {
@@ -45,6 +46,33 @@ pub(crate) fn open_cand_builder(st: &mut State) {
     }
 }
 
+/// eb158ad#B5: open the candidate builder modal DIRECTLY (the plan view's
+/// entry point). The field editor opens as the builder's backdrop — the
+/// builder is the window the user asked for; apply/Esc close BOTH and
+/// return to the plan view (the field list is scaffolding nobody opens
+/// on its own anymore).
+pub(crate) fn open_cand_modal(st: &mut State) {
+    if st.profile.is_none() {
+        st.msg = "no profile loaded — nothing to edit (o seeds, n creates)".into();
+        return;
+    }
+    crate::tui::field_editor::open_field_editor(st);
+    if st.field_editor.is_some() {
+        open_cand_builder(st);
+    }
+}
+
+/// Click-to-SELECT on a builder row (the mouse contract's SELECT half —
+/// keys keep working in parallel). Refused while the add/edit prompt is
+/// open (the prompt owns the keys then).
+pub(crate) fn cand_row_select(st: &mut State, idx: usize) {
+    let Some(fe) = st.field_editor.as_mut() else { return };
+    let Some(ce) = &mut fe.cand_edit else { return };
+    if ce.prompt.is_none() && idx < ce.items.len() {
+        ce.sel = idx;
+    }
+}
+
 /// Enter on a builder row: write the working copy to the profile, rebuild
 /// the plan, mark the `destination` node touched + dirty, close the builder
 /// (back to the field list).
@@ -73,9 +101,10 @@ pub(crate) fn apply_cand_builder(st: &mut State) {
     st.touched.insert("destination");
     let shown = cand_summary(&items);
     st.msg = format!("candidates = {shown} — [s] saves it, [r] reloads discards");
-    if let Some(fe) = st.field_editor.as_mut() {
-        fe.cand_edit = None;
-    }
+    // eb158ad#B5: apply closes the WHOLE editor — back to the plan view
+    // (the field list behind the builder is scaffolding; returning to it
+    // would strand the user in a window they never opened).
+    st.field_editor = None;
 }
 
 /// Validate typed candidate input for the current kind. The Err string is
@@ -170,9 +199,10 @@ fn cand_row_key(st: &mut State, code: KeyCode) {
         }
         KeyCode::Enter | KeyCode::Char('\r') | KeyCode::Char('\n') => apply_cand_builder(st),
         KeyCode::Esc => {
-            if let Some(fe) = st.field_editor.as_mut() {
-                fe.cand_edit = None;
-            }
+            // eb158ad#B5: Esc leaves the builder ENTIRELY (back to the
+            // plan view) — same reasoning as apply: the field list behind
+            // is scaffolding, not a place the user asked to land.
+            st.field_editor = None;
             st.msg = "candidates unchanged".into();
         }
         _ => {}
@@ -404,9 +434,10 @@ sources:
             1
         );
 
-        // Enter applies: profile updated, destination touched, dirty, closed.
+        // Enter applies: profile updated, destination touched, dirty, and
+        // the WHOLE editor closes (eb158ad#B5 — back to the plan view).
         cand_key(&mut st, KeyCode::Enter);
-        assert!(st.field_editor.as_ref().unwrap().cand_edit.is_none(), "apply closes the builder");
+        assert!(st.field_editor.is_none(), "apply closes the whole editor");
         assert_eq!(
             st.profile.as_ref().unwrap().1.destination.candidates,
             vec![profile::DestinationCandidate::Uuid { uuid: "AB12-34-CDEF".into() }]
@@ -424,13 +455,14 @@ sources:
             "candidates survive the save, got:\n{text}"
         );
 
-        // Esc discards: reopen, wipe everything, cancel — profile untouched.
+        // Esc discards: reopen, wipe everything, cancel — profile untouched
+        // and the whole editor closes (eb158ad#B5).
         open_field_editor(&mut st);
         open_cand_builder(&mut st);
         cand_key(&mut st, KeyCode::Char('d'));
         assert_eq!(st.field_editor.as_ref().unwrap().cand_edit.as_ref().unwrap().items.len(), 0);
         cand_key(&mut st, KeyCode::Esc);
-        assert!(st.field_editor.as_ref().unwrap().cand_edit.is_none());
+        assert!(st.field_editor.is_none(), "Esc closes the whole editor");
         assert_eq!(
             st.profile.as_ref().unwrap().1.destination.candidates.len(),
             1,
@@ -439,33 +471,127 @@ sources:
 
         std::fs::remove_dir_all(&dir).ok();
     }
+
+    /// eb158ad#B5 render smoke: the modal actually DRAWS — title, row-mode
+    /// verbs, clickable rows — and the prompt mode swaps to the Keep/
+    /// Discard/Kind trio. No panic, no missing labels.
+    #[test]
+    fn cand_modal_renders_buttons_and_rows() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        let dir = std::env::temp_dir().join(format!("keel-tui-cands-render-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pp = dir.join("profile.yaml");
+        std::fs::write(
+            &pp,
+            r#"name: TEST
+destination:
+  mount_point: /mnt/backup
+  candidates:
+    - kind: uuid
+      uuid: SEED-1
+sources:
+  - path: /
+    name: rootfs
+"#,
+        )
+        .unwrap();
+        let mut st = State::new(Some(pp.display().to_string()));
+        st.menu = None;
+        open_cand_modal(&mut st);
+        assert!(st.field_editor.is_some(), "the modal opened");
+        let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        let flat = |term: &Terminal<TestBackend>| -> String {
+            let buf = term.backend().buffer().clone();
+            (0..30)
+                .map(|y| (0..100).map(|x| buf[(x, y)].symbol()).collect::<String>())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        term.draw(|f| crate::tui::render::render(f, &mut st)).unwrap();
+        let all = flat(&term);
+        assert!(all.contains("candidate builder"), "modal title missing:\n{all}");
+        assert!(all.contains("Add"), "Add button missing");
+        assert!(all.contains("Apply"), "Apply button missing");
+        assert!(
+            st.hits.rows.iter().any(|r| r.kind == crate::tui::buttons::RowKind::CandRow),
+            "no CandRow hits registered"
+        );
+
+        // Prompt mode: the row verbs swap to Keep/Discard/Kind.
+        cand_key(&mut st, KeyCode::Char('a'));
+        term.draw(|f| crate::tui::render::render(f, &mut st)).unwrap();
+        let all = flat(&term);
+        assert!(all.contains("Keep") && all.contains("Kind"), "prompt buttons missing:\n{all}");
+        assert!(!all.contains("Apply"), "row verbs must not show in prompt mode");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }
 
 /// The candidate builder box (#5, Kyo 2026-12-17): CRUD list of
 /// `destination.candidates` + add/edit prompt with a kind selector — same
-/// windowing idiom as the excludes builder.
-pub(crate) fn render_cand_builder(f: &mut Frame, fe: &FieldEditor, area: ratatui::layout::Rect) {
-    let Some(ce) = &fe.cand_edit else { return };
+/// windowing idiom as the excludes builder. eb158ad#B5: real buttons for
+/// every verb (row mode: Add/Edit/Remove/Apply/Cancel; prompt mode:
+/// Keep/Discard/Kind) and rows register as [`buttons::RowKind::CandRow`]
+/// (click-to-select — the mouse contract's SELECT half; keys keep working
+/// in parallel).
+pub(crate) fn render_cand_builder(f: &mut Frame, st: &mut State, area: ratatui::layout::Rect) {
     const MAXROWS: usize = 8;
     const MAXW: usize = 56;
-    let w = area.width.saturating_sub(4).clamp(48, 84);
-    // Placeholder counts as one row so the empty list keeps the box height.
-    let rows_shown = ce.items.len().min(MAXROWS).max(1);
-    let prompt_open = ce.prompt.is_some();
-    // Footer hints wrap (Kyo 2026-12-17: nothing gets cut off) and the box
-    // grows with them — title + blank + rows + blank + borders + footer
-    // (row mode: wrapped hints / prompt mode: kind + input + blank + hint).
-    let footer: Vec<Line> = if prompt_open {
-        hint_lines_white("Enter keeps · Esc discards the input", w)
-    } else {
-        let mut v = hint_lines_white("a add · e edit · d delete · Enter applies · Esc cancels", w);
-        v.extend(hint_lines_white(
-            "order = trial order: the first mounted/usable candidate wins",
-            w,
-        ));
-        v
+    // Snapshot the layout state FIRST — the button bar at the end needs
+    // `&mut st.hits`, and the `st.field_editor` borrow must be dead by then.
+    let (n_items, sel, start, rows_shown, prompt_open, prompt, labels) = {
+        let Some(fe) = &st.field_editor else { return };
+        let Some(ce) = &fe.cand_edit else { return };
+        (
+            ce.items.len(),
+            ce.sel,
+            ce.sel.saturating_sub(MAXROWS.saturating_sub(1)),
+            ce.items.len().min(MAXROWS).max(1),
+            ce.prompt.is_some(),
+            ce.prompt
+                .as_ref()
+                .map(|p| (p.kind, p.chars.clone(), p.cursor, p.editing)),
+            ce.items.iter().map(cand_label).collect::<Vec<_>>(),
+        )
     };
-    let h = (rows_shown as u16 + 5 + footer.len() as u16 + if prompt_open { 3 } else { 0 })
+    let w = area.width.saturating_sub(4).clamp(48, 84);
+
+    // ---- buttons (eb158ad#B5) --------------------------------------------
+    let btns: Vec<buttons::BtnSpec> = if prompt_open {
+        vec![
+            buttons::BtnSpec::new("cand:keep", "Keep", None).with_hint(" (enter)"),
+            buttons::BtnSpec::new("cand:discard", "Discard", None).with_hint(" (esc)"),
+            buttons::BtnSpec::new("cand:kind", "Kind", None).with_hint(" (→)"),
+        ]
+    } else {
+        vec![
+            buttons::BtnSpec::new("cand:add", "Add", Some('a')),
+            buttons::BtnSpec::new("cand:edit", "Edit", Some('e')),
+            buttons::BtnSpec::new("cand:remove", "Remove", Some('d')),
+            buttons::BtnSpec::new("cand:apply", "Apply", None).with_hint(" (enter)"),
+            buttons::BtnSpec::new("cand:cancel", "Cancel", None).with_hint(" (esc)"),
+        ]
+    };
+    let widths: Vec<u16> = btns.iter().map(|b| buttons::button_width(&b.text())).collect();
+    let btn_rows = buttons::wrap_buttons(&widths, w.saturating_sub(2)).len().max(1) as u16;
+    let bar_h = btn_rows * 3 + btn_rows.saturating_sub(1);
+
+    // Footer keeps only the non-interactive info line — the verb hints now
+    // live on the buttons (scan-picker idiom, bug 3b1e608-5).
+    let footer: Vec<Line> = if prompt_open {
+        Vec::new()
+    } else {
+        hint_lines_white("order = trial order: the first mounted/usable candidate wins", w)
+    };
+    // Placeholder counts as one row so the empty list keeps the box height.
+    let h = (rows_shown as u16
+        + 5 // title + blank + blank + borders
+        + footer.len() as u16
+        + bar_h
+        + if prompt_open { 3 } else { 0 }) // kind + input + blank
         .clamp(8, 28);
     let parea = ratatui::layout::Rect {
         x: area.x + area.width.saturating_sub(w) / 2,
@@ -480,18 +606,17 @@ pub(crate) fn render_cand_builder(f: &mut Frame, fe: &FieldEditor, area: ratatui
     ));
     lines.push(Line::from(Span::raw("")));
     // Window the rows so the cursor stays visible (same idiom as the others).
-    let start = ce.sel.saturating_sub(MAXROWS.saturating_sub(1));
-    if ce.items.is_empty() {
+    if n_items == 0 {
         lines.push(Line::styled(
             "   (no candidates — a run needs at least one)".to_string(),
             Style::default().fg(Color::DarkGray),
         ));
     }
-    for (ii, item) in ce.items.iter().enumerate().skip(start).take(rows_shown) {
-        let sel = ii == ce.sel && !prompt_open;
+    for ii in start..(start + rows_shown).min(n_items) {
+        let selected = ii == sel && !prompt_open;
         let mut spans: Vec<Span> = Vec::new();
         spans.push(Span::styled(
-            if sel { ">  " } else { "   " },
+            if selected { ">  " } else { "   " },
             Style::default().fg(Color::Yellow),
         ));
         spans.push(Span::styled(
@@ -499,26 +624,30 @@ pub(crate) fn render_cand_builder(f: &mut Frame, fe: &FieldEditor, area: ratatui
             Style::default().fg(Color::DarkGray),
         ));
         spans.push(Span::styled(
-            cand_label(item),
-            Style::default().fg(if sel { Color::White } else { Color::Gray }),
+            labels[ii].as_str(),
+            Style::default().fg(if selected { Color::White } else { Color::Gray }),
         ));
         let mut line = Line::from(spans);
-        if sel {
+        if selected {
             line = line.style(Style::default().bg(Color::Blue));
         }
         lines.push(line);
     }
     lines.push(Line::from(Span::raw("")));
-    if let Some(p) = &ce.prompt {
+    if let Some((kind, chars, cursor, editing)) = &prompt {
         // Kind selector line: the current kind stands out, the cycle hint
         // sits next to it.
         let mut spans: Vec<Span> = Vec::new();
-        spans.push(Span::styled("  kind: ".to_string(), Style::default().fg(Color::DarkGray)));
-        for k in [crate::tui::state::CandKind::Uuid, crate::tui::state::CandKind::Path, crate::tui::state::CandKind::Device, crate::tui::state::CandKind::Label] {
-            let cur = k == p.kind;
+        spans.push(Span::styled(
+            "  kind: ".to_string(),
+            Style::default().fg(Color::DarkGray),
+        ));
+        for k in [CandKind::Uuid, CandKind::Path, CandKind::Device, CandKind::Label] {
+            let cur = k == *kind;
             spans.push(Span::styled(
                 format!("{} ", k.name()),
-                Style::default().fg(if cur { Color::Yellow } else { Color::DarkGray })
+                Style::default()
+                    .fg(if cur { Color::Yellow } else { Color::DarkGray })
                     .add_modifier(if cur { Modifier::BOLD } else { Modifier::empty() }),
             ));
         }
@@ -528,13 +657,13 @@ pub(crate) fn render_cand_builder(f: &mut Frame, fe: &FieldEditor, area: ratatui
         ));
         lines.push(Line::from(spans));
         // Input line: inverted block at the cursor, long buffers windowed.
-        let verb = if p.editing.is_some() { "edit" } else { "add" };
-        let cut = p.cursor.min(p.chars.len());
+        let verb = if editing.is_some() { "edit" } else { "add" };
+        let cut = (*cursor).min(chars.len());
         let istart = cut.saturating_sub(MAXW.saturating_sub(1));
-        let iend = (istart + MAXW).min(p.chars.len());
-        let before: String = p.chars[istart..cut].iter().collect();
-        let block = p.chars.get(cut).copied().unwrap_or(' ');
-        let after: String = p.chars[cut..iend].iter().skip(1).collect();
+        let iend = (istart + MAXW).min(chars.len());
+        let before: String = chars[istart..cut].iter().collect();
+        let block = chars.get(cut).copied().unwrap_or(' ');
+        let after: String = chars[cut..iend].iter().skip(1).collect();
         let mut spans: Vec<Span> = Vec::new();
         spans.push(Span::styled(
             format!("  {verb}: {before}"),
@@ -542,15 +671,16 @@ pub(crate) fn render_cand_builder(f: &mut Frame, fe: &FieldEditor, area: ratatui
         ));
         spans.push(Span::styled(
             block.to_string(),
-            Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
         ));
         spans.push(Span::styled(after, Style::default().fg(Color::White)));
         lines.push(Line::from(spans));
         lines.push(Line::from(Span::raw("")));
-        lines.extend(footer);
-    } else {
-        lines.extend(footer);
     }
+    lines.extend(footer);
     overlay(
         f,
         parea,
@@ -561,5 +691,37 @@ pub(crate) fn render_cand_builder(f: &mut Frame, fe: &FieldEditor, area: ratatui
         lines,
         false,
         (0, 0),
+    );
+
+    // ---- clickable rows + button bar (eb158ad#B5) --------------------------
+    // Rows register as CandRow (click selects — SELECT half of the contract);
+    // the bar fires the verbs (click-release inside — house mouse contract).
+    for ii in start..(start + rows_shown).min(n_items) {
+        buttons::register_row(
+            &mut st.hits,
+            buttons::RowKind::CandRow,
+            ii,
+            ratatui::layout::Rect {
+                x: parea.x + 1,
+                y: parea.y + 3 + (ii - start) as u16,
+                width: w.saturating_sub(2),
+                height: 1,
+            },
+        );
+    }
+    let pressed = st.hits.pressed.clone();
+    let hover = st.hits.hover.clone();
+    buttons::draw_button_bar(
+        f,
+        &mut st.hits,
+        ratatui::layout::Rect {
+            x: parea.x + 1,
+            y: parea.y + parea.height - 1 - bar_h,
+            width: w.saturating_sub(2),
+            height: bar_h + 1,
+        },
+        &btns,
+        pressed.as_deref(),
+        hover.as_deref(),
     );
 }

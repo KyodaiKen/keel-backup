@@ -13,6 +13,7 @@
 //! Command firing (`fire_command`) and row selection (`select_row`) are
 //! dispatched by command id / row kind — the screens own what they mean.
 
+use crossterm::event::KeyCode;
 use ratatui::layout::Rect;
 use crate::tui::buttons::{RowKind, FrameHits};
 use crate::tui::state::State;
@@ -99,6 +100,7 @@ pub(crate) fn select_row(st: &mut State, kind: RowKind, idx: usize) {
                 p.sel = idx.min(p.disks.len().saturating_sub(1));
             }
         }
+        RowKind::CandRow => crate::tui::cands::cand_row_select(st, idx),
         RowKind::Tab => {
             // The bar only shows the SCOPE's tabs — idx is its position
             // within that scope; map back to the absolute tab index.
@@ -157,6 +159,31 @@ pub(crate) fn fire_command(st: &mut State, cmd: &str) {
             "mount" => crate::tui::offline::offline_pick_enter(st),
             "rescan" => crate::tui::offline::offline_rescan(st),
             "cancel" => crate::tui::offline::offline_close(st),
+            _ => {}
+        }
+        return;
+    }
+    // eb158ad#B5: the candidate builder's OWN buttons fire while the
+    // builder modal is open (same guard shape as the scan:/off: blocks) —
+    // they map straight onto the builder's keyboard vocabulary.
+    if let Some(verb) = cmd.strip_prefix("cand:") {
+        let open = st
+            .field_editor
+            .as_ref()
+            .and_then(|fe| fe.cand_edit.as_ref())
+            .is_some();
+        if !open {
+            return;
+        }
+        match verb {
+            "add" => crate::tui::cands::cand_key(st, KeyCode::Char('a')),
+            "edit" => crate::tui::cands::cand_key(st, KeyCode::Char('e')),
+            "remove" => crate::tui::cands::cand_key(st, KeyCode::Char('d')),
+            "apply" => crate::tui::cands::cand_key(st, KeyCode::Enter),
+            "cancel" => crate::tui::cands::cand_key(st, KeyCode::Esc),
+            "keep" => crate::tui::cands::cand_key(st, KeyCode::Enter),
+            "discard" => crate::tui::cands::cand_key(st, KeyCode::Esc),
+            "kind" => crate::tui::cands::cand_key(st, KeyCode::Right),
             _ => {}
         }
         return;

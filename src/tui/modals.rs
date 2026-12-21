@@ -301,7 +301,20 @@ pub(crate) fn render_name_prompt(f: &mut Frame, st: &State, area: ratatui::layou
 /// Settings field editor overlay (#18 Inc 4b): the field list grouped by
 /// section, or — in edit mode — the value input with a block cursor (same
 /// windowing idiom as the name prompt).
-pub(crate) fn render_field_editor(f: &mut Frame, st: &State, area: ratatui::layout::Rect) {
+pub(crate) fn render_field_editor(f: &mut Frame, st: &mut State, area: ratatui::layout::Rect) {
+    // eb158ad#B5: the candidate builder takes over the WHOLE editor box
+    // (it's the window the user asked for; the field list behind it is
+    // scaffolding). Checked FIRST so the `st.field_editor` borrow ends
+    // before `render_cand_builder` needs `&mut st` for the hit registry.
+    if st
+        .field_editor
+        .as_ref()
+        .map(|fe| fe.cand_edit.is_some())
+        .unwrap_or(false)
+    {
+        crate::tui::cands::render_cand_builder(f, st, area);
+        return;
+    }
     let Some(fe) = &st.field_editor else { return };
     let Some((_, prof)) = &st.profile else { return };
 
@@ -393,11 +406,8 @@ pub(crate) fn render_field_editor(f: &mut Frame, st: &State, area: ratatui::layo
         return;
     }
 
-    // ---- candidate builder (#5) ------------------------------------------
-    if fe.cand_edit.is_some() {
-        crate::tui::cands::render_cand_builder(f, fe, area);
-        return;
-    }
+    // (The candidate builder renders from the TOP of this function now —
+    // eb158ad#B5: it takes over the whole editor box.)
 
     // ---- list mode ------------------------------------------------------
     // Either the drilled source's fields (Inc 4c) or the main list: static
