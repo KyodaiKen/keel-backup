@@ -782,3 +782,91 @@ fn restore_run_grows_a_live_output_strip() {
     std::fs::remove_dir_all(&day).ok();
 }
 
+
+// ---- inc ④ (Kyo 12-21): DAY-FIRST restore ------------------------------------
+
+/// Entering restore mode with a day already loaded must NOT re-scan under
+/// the user's feet — the loaded day stays, no picker, no no-source flip.
+#[test]
+fn enter_mode_keeps_a_loaded_day() {
+    let day = synth("enterkeep", MANIFEST, FILES);
+    let mut s = st();
+    loaded(&mut s, &day);
+    scanpicker::restore_enter_mode(&mut s);
+    let rd = s.restore.as_ref().unwrap();
+    assert_eq!(rd.day.day_dir, day, "the loaded day must survive mode entry");
+    assert!(!s.restore_no_source);
+    assert!(s.restore_scan.is_none(), "no picker over a loaded day");
+    std::fs::remove_dir_all(&day).ok();
+}
+
+/// Entering restore mode WITHOUT a day runs the discovery — the outcome is
+/// either the picker (days found on this machine) or the no-source panel.
+/// What must NOT happen is silence (the old guidance-only flow).
+#[test]
+fn enter_mode_without_a_day_runs_discovery() {
+    let mut s = st();
+    scanpicker::restore_enter_mode(&mut s);
+    assert!(
+        s.restore_scan.is_some() || s.restore_no_source,
+        "entering restore mode must surface days or the no-source panel"
+    );
+}
+
+/// The friendly "connect + mount the backup source" screen (Kyo 12-21):
+/// title, the two steps, and BOTH retry paths ([r] search again, [d]
+/// manual path).
+#[test]
+fn no_source_panel_renders_the_connect_prompt() {
+    let mut s = st();
+    s.tab_scope = crate::tui::state::TabScope::Restore;
+    s.tab = 3;
+    s.restore_no_source = true;
+    let rows = screen_rows(&mut s, 120, 40);
+    let all = rows.join("\n");
+    assert!(
+        all.contains("no backup source found"),
+        "panel title missing:\n{all}"
+    );
+    assert!(
+        all.contains("connect the backup drive"),
+        "step 1 (connect) missing:\n{all}"
+    );
+    assert!(all.contains("[r]"), "retry key missing:\n{all}");
+    assert!(all.contains("[d]"), "manual-path key missing:\n{all}");
+}
+
+/// The resume face (picker closed without a selection, no day loaded):
+/// offers the same two paths, no "no source" accusation.
+#[test]
+fn resume_panel_offers_r_and_d() {
+    let mut s = st();
+    s.tab_scope = crate::tui::state::TabScope::Restore;
+    s.tab = 3;
+    let rows = screen_rows(&mut s, 120, 40);
+    let all = rows.join("\n");
+    assert!(
+        all.contains("pick a backup day"),
+        "panel title missing:\n{all}"
+    );
+    assert!(all.contains("[r]"), "retry key missing:\n{all}");
+    assert!(!all.contains("no backup source found"), "not the no-source face:\n{all}");
+}
+
+/// With a day loaded, the bottom hint must make "pick ANOTHER day" obvious
+/// (Kyo 12-21) and drop the retired keys (`f` find roots, `m` method).
+#[test]
+fn day_loaded_hint_shows_another_day_and_no_retired_keys() {
+    let day = synth("hintday", MANIFEST, FILES);
+    let mut s = st();
+    loaded(&mut s, &day);
+    s.tab_scope = crate::tui::state::TabScope::Restore;
+    s.tab = 3;
+    let rows = screen_rows(&mut s, 120, 40);
+    let all = rows.join("\n");
+    assert!(all.contains("d another day"), "another-day hint missing:\n{all}");
+    assert!(all.contains("b browse"), "browse hint missing:\n{all}");
+    assert!(!all.contains("f find roots"), "retired f key gone:\n{all}");
+    assert!(!all.contains("m method"), "retired m key gone:\n{all}");
+    std::fs::remove_dir_all(&day).ok();
+}

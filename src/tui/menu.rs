@@ -254,12 +254,18 @@ pub(crate) fn activate_index(st: &mut State, idx: usize) {
             st.menu = None;
             st.tab_scope = TabScope::Restore;
             st.tab = scope_tabs(TabScope::Restore)[0];
+            // Inc ④ (Kyo 12-21): DAY-FIRST — entering the mode runs the
+            // discovery immediately: days found → picker opens; nothing
+            // found → the friendly "connect + mount" panel on the tab.
+            crate::tui::restoretab::scanpicker::restore_enter_mode(st);
         }
         "browse" => {
             st.menu = None;
             st.tab_scope = TabScope::Restore;
             st.tab = scope_tabs(TabScope::Restore)[0];
             st.msg = "connect the backup media, pick a day — Browse opens the file view".into();
+            // Inc ④: same day-first entry as Restore.
+            crate::tui::restoretab::scanpicker::restore_enter_mode(st);
         }
         "quit" => {
             // Unsaved-changes guard (Kyo 15:32): the menu's Quit must not

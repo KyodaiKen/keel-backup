@@ -24,7 +24,7 @@ use super::restore_load_day;
 /// The open day-scan picker: what was scanned, what was found (newest
 /// first — `scan_backups` sorts), and the cursor. `roots` carries every
 /// scanned backup root (a single root for the prompt path, ALL discovered
-/// roots for the `f`-key discovery — e1); `from_discover` makes `r`
+/// roots for the discovery flow — e1); `from_discover` makes `r`
 /// re-run the FULL discovery (including the auto-mount phase).
 #[derive(Debug, Clone)]
 pub(crate) struct RestoreScanPicker {
@@ -160,8 +160,35 @@ pub(crate) fn restore_find_backups(st: &mut State) {
             crate::restore::discover::hold_guards(guards);
             offer_days(st, roots);
         }
-        Err(e) => st.msg = format!("backup discovery failed: {e:#}"),
+        Err(e) => {
+            // Inc ④: a failed discovery lands on the same friendly
+            // "connect + mount" panel (the reason rides in the msg line).
+            st.restore_no_source = true;
+            st.msg = format!("backup discovery failed: {e:#}");
+        }
     }
+}
+
+/// Inc ④ (Kyo 12-21): restore mode is DAY-FIRST. Entering the mode from
+/// the menu runs the discovery IMMEDIATELY — days found → the picker
+/// opens on top; nothing found → the restore tab renders the friendly
+/// "connect + mount the backup source" panel (`restore_no_source`).
+/// A restore already running, or a day already loaded, keeps its state
+/// untouched (no re-scan under the user's feet).
+pub(crate) fn restore_enter_mode(st: &mut State) {
+    if st.restore_running {
+        return;
+    }
+    let day_loaded = st
+        .restore
+        .as_ref()
+        .map(|rd| !rd.day.day_dir.as_os_str().is_empty())
+        .unwrap_or(false);
+    if day_loaded {
+        st.restore_no_source = false;
+        return;
+    }
+    restore_find_backups(st);
 }
 
 /// Flatten the discovered roots' days into the picker (newest first —
@@ -180,9 +207,12 @@ fn offer_days(st: &mut State, roots: Vec<crate::restore::discover::DiscoveredRoo
         kb.cmp(ka).then_with(|| a.day_dir.cmp(&b.day_dir))
     });
     if days.is_empty() {
-        st.msg = "no keel day dirs found on any backup root — mount the backup drive, or type its root in the day prompt (d)".into();
+        // Inc ④: the friendly "connect + mount" panel takes over the tab.
+        st.restore_no_source = true;
+        st.msg = "no keel day dirs found — connect the backup drive and press r, or type its root with d".into();
         return;
     }
+    st.restore_no_source = false;
     let n = days.len();
     st.restore_scan = Some(RestoreScanPicker {
         roots: root_paths,
@@ -195,10 +225,10 @@ fn offer_days(st: &mut State, roots: Vec<crate::restore::discover::DiscoveredRoo
 }
 
 /// Esc/q on the open picker: close it (the prompt does NOT reopen — the
-/// loaded day, if any, stays; `d` reopens the prompt).
+/// loaded day, if any, stays; `d` reopens the prompt, `r` re-searches).
 pub(crate) fn scan_close(st: &mut State) {
     st.restore_scan = None;
-    st.msg = "day scan closed — press d to search again".into();
+    st.msg = "day scan closed — press r to search again, or d to type a path".into();
 }
 
 // ---- rendering ---------------------------------------------------------------
@@ -418,7 +448,8 @@ mod tests {
         scan_and_offer(&mut st, &root);
         scan_close(&mut st);
         assert!(st.restore_scan.is_none());
-        assert!(st.msg.contains("press d"), "{}", st.msg);
+        // Inc ④: the retry key is now `r` (re-runs discovery).
+        assert!(st.msg.contains("press r"), "{}", st.msg);
         std::fs::remove_dir_all(&root).ok();
     }
 

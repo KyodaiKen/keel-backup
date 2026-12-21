@@ -938,8 +938,21 @@ pub(crate) fn run_loop(
                     open_restore_day_prompt(&mut st);
                     true
                 }
+                // Inc ④: `r` is context-aware — with a day loaded it
+                // reloads it; without one it RE-RUNS the discovery (the
+                // retry key of the "connect + mount" panel, and the
+                // replacement for the retired `f` key).
                 KeyCode::Char('r') | KeyCode::Char('R') => {
-                    restore_reload_day(&mut st);
+                    let day_loaded = st
+                        .restore
+                        .as_ref()
+                        .map(|rd| !rd.day.day_dir.as_os_str().is_empty())
+                        .unwrap_or(false);
+                    if day_loaded {
+                        restore_reload_day(&mut st);
+                    } else {
+                        restore_find_backups(&mut st);
+                    }
                     true
                 }
                 // P8 8e.3: browse the ACTIVE borg archive of the source row
@@ -954,14 +967,9 @@ pub(crate) fn run_loop(
                     restore_toggle_baremetal(&mut st);
                     true
                 }
-                // e1 (Kyo, 2026-12-19): FIND the backup roots — mounted
-                // probe + root-only auto-mount of unmounted backup-device
-                // partitions — then the day-scan picker with every day
-                // found. No path knowledge required (the ISO front door).
-                KeyCode::Char('f') | KeyCode::Char('F') => {
-                    restore_find_backups(&mut st);
-                    true
-                }
+                // Inc ④ (Kyo 12-21): the `f` key is RETIRED — entering
+                // restore mode runs the discovery automatically and `r`
+                // re-runs it (see above); no dedicated find key needed.
                 // Some terminals/SSH stacks report Enter as CR/LF — accept all.
                 // Stage (g): in bare-metal mode with no disk picked yet,
                 // Enter opens the disk picker instead of the confirm.

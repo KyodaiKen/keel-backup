@@ -12,8 +12,9 @@
 //!   y / n       confirm / cancel  r        reload profile
 //!   q or Esc    quit (press twice while a run is going)
 //!
-//! The restore tab (4, P8 8e) has its own key set — d day-dir prompt,
-//! space include, m method, t target — see tui::restoretab.
+//! The restore tab (4, P8 8e) has its own key set — day-first entry,
+//! d another day / manual path, space include, t target — see
+//! tui::restoretab.
 
 mod state;
 mod buttons;

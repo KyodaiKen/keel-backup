@@ -4,11 +4,17 @@
 //! active-method pick — but the input is the day's manifest, not the
 //! profile.
 //!
-//! Keys (restore tab only): `d` day-dir prompt · ↑↓ cursor · space/x
-//! include toggle — on a METHOD row it is a RADIO pick (the active method;
-//! ③ retired the old `m` cycle key) · `t` edit target path (empty = back
-//! to the captured path) · `r` reload the day · `Enter` confirm + start
-//! (8e.2).
+//! DAY-FIRST (inc ④, Kyo 12-21): entering restore/browse mode runs the
+//! backup-root discovery IMMEDIATELY — days found open the scan picker;
+//! nothing found shows the friendly "connect + mount the backup source"
+//! panel (the old `f` find key is retired; `r` re-runs discovery).
+//!
+//! Keys (restore tab only): `d` day-dir prompt / another day · ↑↓ cursor ·
+//! space/x include toggle — on a METHOD row it is a RADIO pick (the active
+//! method; ③ retired the old `m` cycle key) · `t` edit target path (empty =
+//! back to the captured path) · `r` reload the day (no day: re-search) ·
+//! `b` browse the active archive · `E` bare-metal mode · `Enter` confirm +
+//! start (8e.2).
 //!
 //! Execution (8e.2): `Enter` prepares the selection (write-probes every
 //! target as the current uid — same as the CLI), then opens the confirm
@@ -261,11 +267,11 @@ fn restore_load_day_with_probe(
                 )
             } else if let Some(_r) = reason.as_ref() {
                 format!(
-                    "day loaded: {n} source(s), {restorable} restorable — live environment ({_r}) but bare-metal mode already OFF (E override) — space include · m method · t target"
+                    "day loaded: {n} source(s), {restorable} restorable — live environment ({_r}) but bare-metal mode already OFF (E override) — space include · t target"
                 )
             } else {
                 format!(
-                    "day loaded: {n} source(s), {restorable} restorable — space include · m method · t target"
+                    "day loaded: {n} source(s), {restorable} restorable — d another day · space include · t target"
                 )
             };
             true
@@ -558,9 +564,10 @@ pub(crate) fn render_restore(f: &mut Frame, st: &State, area: ratatui::layout::R
         (area, None)
     };
 
-    // No day loaded (or the day-less placeholder) → guidance panel.
+    // No day loaded (or the day-less placeholder) → guidance panel
+    // (inc ④: the "connect + mount" screen when discovery came up empty).
     let Some(rd) = st.restore.as_ref().filter(|rd| !rd.day.day_dir.as_os_str().is_empty()) else {
-        render_restore_guidance(f, main_area);
+        render_restore_guidance(f, st, main_area);
         return;
     };
 
@@ -703,9 +710,11 @@ pub(crate) fn render_restore(f: &mut Frame, st: &State, area: ratatui::layout::R
         main_area,
     );
 
-    // Key hint pinned to the bottom line of the tab area.
+    // Key hint pinned to the bottom line of the tab area (inc ④: `f`
+    // retired, `m` retired in ③, `b` browse + "d another day" added —
+    // picking another day has to be OBVIOUS).
     let hint = format!(
-        " {restorable} restorable · d day · f find roots · E bare-metal{} · ↑↓ move · space include · m method · t target · r reload · Enter start ",
+        " {restorable} restorable · d another day · E bare-metal{} · b browse · ↑↓ move · space include · t target · r reload · Enter start ",
         if st.restore_baremetal { " (ON)" } else { "" },
     );
     let hint_area = ratatui::layout::Rect {
@@ -742,52 +751,89 @@ pub(crate) fn render_restore(f: &mut Frame, st: &State, area: ratatui::layout::R
     }
 }
 
-/// Guidance panel — no day loaded yet.
-fn render_restore_guidance(f: &mut Frame, area: ratatui::layout::Rect) {
+/// Guidance panel — no day loaded yet (inc ④: day-first restore). Two
+/// faces: the friendly "connect + mount the backup source" screen when
+/// discovery ran and found nothing, and the resume screen when the picker
+/// or prompt was closed without a selection.
+fn render_restore_guidance(f: &mut Frame, st: &State, area: ratatui::layout::Rect) {
+    let title = if st.restore_no_source {
+        " restore — no backup source found "
+    } else {
+        " restore — pick a backup day "
+    };
     let mut lines = Vec::new();
-    lines.push(Line::styled(
-        "   No backup day loaded — this tab browses a day dir for a NATIVE restore.",
-        Style::default().add_modifier(Modifier::BOLD),
-    ));
+    if st.restore_no_source {
+        lines.push(Line::styled(
+            "   No backup source found — keel searched every mounted device",
+            Style::default().add_modifier(Modifier::BOLD),
+        ));
+        lines.push(Line::styled(
+            "   (and auto-mounted backup partitions, when root) for keel backup days.",
+            Style::default().add_modifier(Modifier::BOLD),
+        ));
+        lines.push(Line::from(Span::raw("")));
+        lines.push(Line::styled(
+            "   To continue:",
+            Style::default().add_modifier(Modifier::BOLD),
+        ));
+        lines.push(Line::from(Span::raw("")));
+        lines.push(Line::from(Span::styled(
+            "     1.  connect the backup drive (SSD / HDD / USB) or the rescue medium",
+            Style::default(),
+        )));
+        lines.push(Line::from(Span::styled(
+            "     2.  [r]  search again — keel re-runs discovery (auto-mounts as root)",
+            Style::default().fg(Color::Green),
+        )));
+        lines.push(Line::from(Span::styled(
+            "          [d]  or type a day dir / backup root manually",
+            Style::default().fg(Color::Green),
+        )));
+        lines.push(Line::from(Span::raw("")));
+        lines.push(Line::styled(
+            "   (a day dir is what `keel run` wrote under the destination — or a",
+            Style::default().fg(Color::DarkGray),
+        ));
+        lines.push(Line::styled(
+            "    copied one from a rescue medium)",
+            Style::default().fg(Color::DarkGray),
+        ));
+    } else {
+        lines.push(Line::styled(
+            "   No backup day loaded yet — pick a day to browse a day dir for",
+            Style::default().add_modifier(Modifier::BOLD),
+        ));
+        lines.push(Line::styled(
+            "   a NATIVE restore.",
+            Style::default().add_modifier(Modifier::BOLD),
+        ));
+        lines.push(Line::from(Span::raw("")));
+        lines.push(Line::styled(
+            "   [r]  search for backup roots again (mounted probe + auto-mount)",
+            Style::default().fg(Color::Green),
+        ));
+        lines.push(Line::styled(
+            "   [d]  or type a day dir / backup root manually",
+            Style::default().fg(Color::Green),
+        ));
+        lines.push(Line::from(Span::raw("")));
+        lines.push(Line::styled(
+            "   (a day dir is what `keel run` wrote under the destination — or a",
+            Style::default().fg(Color::DarkGray),
+        ));
+        lines.push(Line::styled(
+            "    copied one from a rescue medium)",
+            Style::default().fg(Color::DarkGray),
+        ));
+    }
     lines.push(Line::from(Span::raw("")));
     lines.push(Line::styled(
-        "   [d]  open the day-dir prompt (the folder holding manifest.yaml)",
-        Style::default().fg(Color::Green),
-    ));
-    lines.push(Line::styled(
-        "        (a day dir is what `keel run` wrote under the destination — or a",
-        Style::default().fg(Color::DarkGray),
-    ));
-    lines.push(Line::styled(
-        "         copied one from a rescue medium)",
-        Style::default().fg(Color::DarkGray),
-    ));
-    lines.push(Line::from(Span::raw("")));
-    lines.push(Line::styled(
-        "   [E]  toggle bare-metal mode — restore a WHOLE disk (wipe +",
-        Style::default().fg(Color::Red),
-    ));
-    lines.push(Line::styled(
-        "        provision + content + boot); FORCED on in a live env",
-        Style::default().fg(Color::Red),
-    ));
-    lines.push(Line::from(Span::raw("")));
-    lines.push(Line::styled(
-        "   [Enter] confirm + start the restore (targets that need root are",
-        Style::default().fg(Color::Green),
-    ));
-    lines.push(Line::styled(
-        "        listed before you consent — sudo elevation offered when needed)",
-        Style::default().fg(Color::Green),
-    ));
-    lines.push(Line::from(Span::raw("")));
-    lines.push(Line::styled(
-        "   CLI equivalent: keel restore --day <dir> --native",
+        "   CLI equivalent: keel restore --discover · keel restore --day <dir> --native",
         Style::default().fg(Color::DarkGray),
     ));
     f.render_widget(
         Paragraph::new(lines)
-            .block(Block::default().borders(ratatui::widgets::Borders::ALL).title(" restore "))
+            .block(Block::default().borders(ratatui::widgets::Borders::ALL).title(title))
             .wrap(ratatui::widgets::Wrap { trim: false }),
         area,
     );

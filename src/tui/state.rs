@@ -391,6 +391,12 @@ pub(crate) struct State {
     // a day dir itself, so keel scanned it for day dirs (the ISO front
     // door: type the backup SSD's mount, pick a day).
     pub(crate) restore_scan: Option<RestoreScanPicker>,
+    // Inc ④ (Kyo 12-21): restore mode is DAY-FIRST — entering the mode
+    // runs discovery immediately; this flag is set when nothing was found
+    // (or discovery failed) so the tab renders the friendly
+    // "connect + mount the backup source" panel instead of the bare
+    // guidance text. Cleared whenever a day loads or days are found.
+    pub(crate) restore_no_source: bool,
     // Stage (g) — bare-metal mode: `E` toggles it (FORCED on in a live
     // env — root fs squashfs/iso9660/overlay); the picked target disk;
     // the open disk picker (None = closed).
@@ -497,6 +503,7 @@ impl State {
             restore_prompt: None,
             last_restore_day: None,
             restore_scan: None,
+            restore_no_source: false,
             restore_baremetal: false,
             restore_baremetal_disk: None,
             restore_disks: None,
