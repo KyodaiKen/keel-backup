@@ -112,6 +112,20 @@ pub(crate) fn choice_activate_index(st: &mut State, idx: usize) {
         // ③: the Remove-profile confirm's destructive choice (the dialog
         // closes itself inside pv_remove_yes).
         "pv:rm-yes" => crate::tui::planview::pv_remove_yes(st),
+        // Inc ⑤: the install/uninstall/repair confirms arm the op; the
+        // elevation happens via LoopAction::Elevate at the top of
+        // run_loop, the op itself after `sudo -v` succeeded.
+        "install:go" | "repair:go" => {
+            st.dialog = None;
+            st.pending_install = Some(crate::tui::install::InstallOp::Install);
+            st.install_elevate = true;
+        }
+        "uninstall:keep" | "uninstall:purge" => {
+            let purge = cmd == "uninstall:purge";
+            st.dialog = None;
+            st.pending_install = Some(crate::tui::install::InstallOp::Uninstall { purge });
+            st.install_elevate = true;
+        }
         // The unsaved-changes guard (Kyo 15:32): `save:<then>` writes the
         // profile, `discard:<then>` reloads it; `then` = "menu" (ESC from
         // the view) or "quit" (the greeting menu's Quit entry).

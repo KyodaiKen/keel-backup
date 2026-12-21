@@ -425,6 +425,12 @@ pub(crate) struct State {
     // in `run.rs` consumes all its keys; closing always unmounts.
     pub(crate) browse: Option<crate::tui::restoretab::browse::BrowseState>,
     pub(crate) pending_restore_elevated: Option<(PathBuf, PathBuf, Option<PathBuf>)>, // (day dir, selection file, bare-metal disk)
+    // Inc ⑤ (install/uninstall/repair): the menu's confirm dialog arms
+    // `pending_install`; `install_elevate` makes run_loop hand the terminal
+    // back to run_app for `sudo -v`, and the op is performed after the
+    // auth succeeded (never while a backup/restore run is pending).
+    pub(crate) pending_install: Option<crate::tui::install::InstallOp>,
+    pub(crate) install_elevate: bool,
     // TUI rework 2026-12-21: the greeting menu (root screen — open at
     // startup in ALL environments, re-openable via ESC from idle mode
     // screens) and the generic modal dialog (confirmations + the future
@@ -515,6 +521,8 @@ impl State {
             run_pid: None,
             browse: None,
             pending_restore_elevated: None,
+            pending_install: None,
+            install_elevate: false,
         };
         st.reload();
         st

@@ -221,16 +221,15 @@ pub(crate) fn activate_index(st: &mut State, idx: usize) {
         return;
     }
     // Clone what the action needs before mutating state.
-    let (cmd, label) = (entry.cmd.clone(), entry.label.clone());
+    let cmd = entry.cmd.clone();
     match cmd.as_str() {
-        // Install/uninstall/repair semantics land with the install
-        // increment (root ask, .desktop generation, drawer refresh, the
-        // also-remove-profiles checkbox). Until then: honest, not silent.
-        "install" | "uninstall" | "repair" => {
-            st.msg = format!(
-                "`{label}` — install/uninstall/repair semantics land in a later increment"
-            );
-        }
+        // Inc ⑤: confirm dialog OVER the menu (render.rs draws the dialog
+        // on top); the chosen button arms `pending_install` +
+        // `install_elevate` (dialogs.rs vocab) — run_loop then hands the
+        // terminal to `sudo -v` and performs the op after auth.
+        "install" => crate::tui::install::confirm_install(st, false),
+        "repair" => crate::tui::install::confirm_install(st, true),
+        "uninstall" => crate::tui::install::confirm_uninstall(st),
         // Kyo 14:14: the selection also scopes the tab bar — only the
         // tabs relevant to the chosen flow show from here on.
         "manage" => {

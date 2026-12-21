@@ -130,13 +130,18 @@ pub fn run_app(profile_ref: Option<String>) -> Result<()> {
                 // must stay clear while a restore payload is pending.
                 if elevate_auth(&shared) {
                     let mut st = shared.lock().expect("state lock");
-                    if st.pending_restore_elevated.is_none() {
+                    // pending_elevated is the BACKUP-run flag — only set it
+                    // when neither a restore payload nor an install op is
+                    // waiting (both are handled by run_loop themselves).
+                    if st.pending_restore_elevated.is_none() && st.pending_install.is_none() {
                         st.pending_elevated = true;
                     }
                 } else {
-                    // Auth failed — drop the restore payload (the reason is
-                    // already in the log via fail_log).
-                    shared.lock().expect("state lock").pending_restore_elevated = None;
+                    // Auth failed — drop the restore payload and the install
+                    // op (the reason is already in the log via fail_log).
+                    let mut st = shared.lock().expect("state lock");
+                    st.pending_restore_elevated = None;
+                    st.pending_install = None;
                 }
             }
         }
@@ -148,6 +153,20 @@ pub(crate) fn run_loop(
     shared: &Arc<Mutex<State>>,
 ) -> Result<LoopAction> {
     loop {
+        // Inc ⑤: the menu armed an install/uninstall/repair — hand the
+        // terminal back to run_app for a clean `sudo -v` prompt (no raw
+        // mode, no alt screen). Checked FIRST: the op must not run while
+        // any other elevation flow is in flight.
+        let want_install_elevate = {
+            let mut st = shared.lock().expect("state lock");
+            let w = st.install_elevate;
+            st.install_elevate = false;
+            w
+        };
+        if want_install_elevate {
+            return Ok(LoopAction::Elevate);
+        }
+
         // P8 8e.2: `sudo -v` succeeded for a RESTORE — spawn the elevated
         // restore child (the selection file was written before the terminal
         // went to sudo). Checked BEFORE pending_elevated: run_app only sets
@@ -158,6 +177,25 @@ pub(crate) fn run_loop(
         };
         if let Some((day_dir, sel_file, disk)) = restore_payload {
             start_restore(shared.clone(), day_dir, sel_file, true, disk);
+            continue;
+        }
+
+        // Inc ⑤: `sudo -v` succeeded for an install/uninstall/repair —
+        // perform it NOW. Outside the state lock: the ops spawn sudo
+        // children and touch the filesystem; holding the lock across that
+        // would stall the whole UI (the loop is single-threaded anyway,
+        // but the lock discipline stays honest). Afterwards: result into
+        // the status bar + the menu re-opens with a fresh probe (the
+        // Install/Uninstall/Repair entries re-evaluate on every open).
+        let install_op = {
+            let mut st = shared.lock().expect("state lock");
+            st.pending_install.take()
+        };
+        if let Some(op) = install_op {
+            let msg = crate::tui::install::perform(&op);
+            let mut st = shared.lock().expect("state lock");
+            st.msg = msg;
+            crate::tui::menu::open(&mut st);
             continue;
         }
 

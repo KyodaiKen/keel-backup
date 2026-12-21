@@ -21,6 +21,7 @@ mod buttons;
 mod input;
 mod mouse;
 mod menu;
+mod install;
 mod dialogs;
 mod events;
 mod profiles;
