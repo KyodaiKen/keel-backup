@@ -343,11 +343,13 @@ pub(crate) fn fire_command(st: &mut State, cmd: &str) {
                     crate::tui::restoretab::restore_toggle_baremetal(st);
                 }
             }
-            // eb158ad#Q1: clear a stuck target disk and reopen the picker
-            // (only meaningful in bare-metal mode with a disk already picked).
+            // Kyo 1aaca6d#B4: always visible + working — turn bare-metal
+            // ON if it was off, clear any stuck target (the abort case)
+            // and reopen the picker (the ERASE prompt + confirm still
+            // guard the actual wipe).
             "change-disk" => {
-                if !st.restore_running && st.restore_baremetal && st.restore_baremetal_disk.is_some()
-                {
+                if !st.restore_running {
+                    st.restore_baremetal = true;
                     st.restore_baremetal_disk = None;
                     crate::tui::restoretab::disks::open_disk_picker(st);
                 }

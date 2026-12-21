@@ -177,20 +177,17 @@ pub(crate) fn render_restore(f: &mut Frame, st: &mut State, area: ratatui::layou
     // real button bar (the keys keep working in parallel; "Another day"
     // is a first-class button now). Bug 3b1e608-3: the ROWS are clickable
     // too (click selects; the checkbox sub-rect selects AND flips).
-    // eb158ad#Q1: "Change disk" only makes sense in bare-metal mode with a
-    // target already picked (the abort case) and nothing running. It clears
-    // the stuck disk and reopens the picker.
-    let show_change_disk =
-        st.restore_baremetal && st.restore_baremetal_disk.is_some() && !st.restore_running;
+    // Kyo 1aaca6d#B4: "Change disk" is ALWAYS visible (nothing running).
+    // The click/`C` turns bare-metal ON if it was off, clears any stuck
+    // target (the abort case) and reopens the picker — the ERASE prompt +
+    // confirm still guard the actual wipe.
     let mut btns = vec![
         buttons::BtnSpec::new("rst:back", "Back (ESC)", None),
         buttons::BtnSpec::new("rst:another", "Another day", Some('d')),
         buttons::BtnSpec::new("rst:browse", "Browse", Some('b')),
         buttons::BtnSpec::new("rst:bm", "Bare-metal", Some('E')),
     ];
-    if show_change_disk {
-        btns.push(buttons::BtnSpec::new("rst:change-disk", "Change disk", Some('C')));
-    }
+    btns.push(buttons::BtnSpec::new("rst:change-disk", "Change disk", Some('C')));
     btns.push(
         // Kyo 17:46: the start action is Enter — the button must say so
         // (`key: Option<char>` can't express Enter → the literal hint).

@@ -800,18 +800,16 @@ pub(crate) fn key_restore_tab(st: &mut State, ev: KeyEvent) -> bool {
             }
             true
         }
-        // eb158ad#Q1: after an abort the target sticks — `C` clears it and
-        // reopens the picker so the user can choose a DIFFERENT disk. Bare-
-        // metal only (a non-baremetal restore has no picked disk to change).
-        // 't'/'T' is the per-source target edit, 'd'/'D' the day scan — hence 'C'.
+        // Kyo 1aaca6d#B4: `C` ALWAYS works — it turns bare-metal ON if it
+        // was off, clears any stuck target (the abort case) and reopens
+        // the picker. (eb158ad#Q1 history: it used to be refused outside
+        // bare-metal mode; Kyo wants the button visible AND working in all
+        // states.) 't'/'T' is the per-source target edit, 'd'/'D' the day
+        // scan — hence 'C'.
         KeyCode::Char('C') => {
-            if !st.restore_baremetal {
-                st.msg = "bare-metal mode is off — nothing to change (press E)".into();
-            } else {
-                // Clear any stuck target (the abort case) and reopen the picker.
-                st.restore_baremetal_disk = None;
-                open_disk_picker(st);
-            }
+            st.restore_baremetal = true;
+            st.restore_baremetal_disk = None;
+            open_disk_picker(st);
             true
         }
         _ => false,
@@ -848,17 +846,28 @@ mod tests {
         );
     }
 
-    /// eb158ad#Q1: outside bare-metal mode there is no target disk to
-    /// change — `C` is refused with guidance and opens nothing.
+    /// Kyo 1aaca6d#B4: `C` no longer refuses outside bare-metal mode —
+    /// it turns bare-metal ON, clears the target and reopens the picker.
+    /// The picker-open itself depends on the host's lsblk (same hermetic
+    /// line as `c_key_clears_a_picked_target_disk`), so we assert the
+    /// flags + that the old refusal branch is gone.
     #[test]
-    fn c_key_without_baremetal_is_refused() {
+    fn c_key_enables_baremetal_and_opens_picker() {
         let mut st = State::new(None);
         st.menu = None;
         st.tab = 3;
         st.restore_baremetal = false;
         let ev = KeyEvent::new(KeyCode::Char('C'), KeyModifiers::NONE);
         assert!(key_restore_tab(&mut st, ev), "C is consumed");
-        assert!(st.restore_disks.is_none(), "no picker opened");
-        assert!(st.msg.contains("bare-metal"), "guidance shown: {}", st.msg);
+        assert!(st.restore_baremetal, "bare-metal turned on");
+        assert!(
+            st.restore_baremetal_disk.is_none(),
+            "target cleared for re-pick"
+        );
+        assert!(
+            !st.msg.contains("bare-metal mode is off"),
+            "old refusal branch gone: {}",
+            st.msg
+        );
     }
 }
