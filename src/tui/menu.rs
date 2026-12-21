@@ -16,7 +16,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Block;
 use ratatui::Frame;
 
-use crate::tui::buttons::{button_text, button_width, wrap_buttons, BtnSpec};
+use crate::tui::buttons::{button_width, wrap_buttons, BtnSpec};
 use crate::tui::modals::overlay;
 use crate::tui::state::{scope_tabs, State, TabScope};
 
@@ -297,14 +297,11 @@ pub(crate) fn render_menu(f: &mut Frame, st: &mut State, area: Rect) {
 
     // Button bar: Select (fires the cursor entry) + Quit. Flex-wrapped.
     let btns = vec![
-        BtnSpec::new("menu:enter", "Select", None),
+        BtnSpec::new("menu:enter", "Select", None).with_hint(" (enter)"),
         BtnSpec::new("menu:quit", "Quit", Some('q')),
     ];
     let inner_w = area.width.saturating_sub(8).clamp(40, 94);
-    let widths: Vec<u16> = btns
-        .iter()
-        .map(|b| button_width(&button_text(&b.label, b.key)))
-        .collect();
+    let widths: Vec<u16> = btns.iter().map(|b| button_width(&b.text())).collect();
     let bar_rows = wrap_buttons(&widths, inner_w).len().max(1);
     let bar_h = (bar_rows as u16) * 3 + bar_rows.saturating_sub(1) as u16;
 

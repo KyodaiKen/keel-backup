@@ -14,7 +14,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Block;
 use ratatui::Frame;
 
-use crate::tui::buttons::{button_text, button_width, wrap_buttons, BtnSpec};
+use crate::tui::buttons::{button_width, wrap_buttons, BtnSpec};
 use crate::tui::modals::overlay;
 use crate::tui::state::State;
 
@@ -173,7 +173,7 @@ pub(crate) fn render_dialog(f: &mut Frame, st: &mut State, area: Rect) {
     let inner_w = area.width.saturating_sub(8).clamp(40, 94);
     let widths: Vec<u16> = btns
         .iter()
-        .map(|b| button_width(&button_text(&b.label, b.key)))
+        .map(|b| button_width(&b.text()))
         .collect();
 
     // Modal height: borders + body + choice rows + gap + button bar. Width:

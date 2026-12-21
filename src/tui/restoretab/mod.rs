@@ -709,7 +709,9 @@ pub(crate) fn render_restore(f: &mut Frame, st: &mut State, area: ratatui::layou
         buttons::BtnSpec::new("rst:another", "Another day", Some('d')),
         buttons::BtnSpec::new("rst:browse", "Browse", Some('b')),
         buttons::BtnSpec::new("rst:bm", "Bare-metal", Some('E')),
-        buttons::BtnSpec::new("rst:start", "Start restore", None),
+        // Kyo 17:46: the start action is Enter — the button must say so
+        // (`key: Option<char>` can't express Enter → the literal hint).
+        buttons::BtnSpec::new("rst:start", "Start restore", None).with_hint(" (enter)"),
     ];
     let (rows_area, _bar_area) = split_off_button_bar(f, st, main_area, &btns);
 
@@ -763,7 +765,7 @@ fn split_off_button_bar(
 ) -> (ratatui::layout::Rect, ratatui::layout::Rect) {
     let widths: Vec<u16> = btns
         .iter()
-        .map(|b| buttons::button_width(&buttons::button_text(&b.label, b.key)))
+        .map(|b| buttons::button_width(&b.text()))
         .collect();
     let bar_rows = buttons::wrap_buttons(&widths, area.width).len().max(1);
     let bar_h = ((bar_rows as u16) * 3 + bar_rows.saturating_sub(1) as u16)

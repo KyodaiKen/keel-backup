@@ -30,7 +30,7 @@ use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
 use crate::plan::{self, MethodKind};
 use crate::profile;
-use crate::tui::buttons::{self, button_text, button_width, wrap_buttons, BtnSpec};
+use crate::tui::buttons::{self, button_width, wrap_buttons, BtnSpec};
 use crate::tui::cands::cand_summary;
 use crate::tui::dialogs::{self, DialogState};
 use crate::tui::excl::normalize_excludes;
@@ -1044,7 +1044,12 @@ fn pv_buttons(st: &State) -> Vec<BtnSpec> {
         BtnSpec::new("pv:dest", "Dest", Some('d')),
     ];
     match st.pv_mode {
-        PvMode::Run => v.push(BtnSpec::new("pv:run", "▶ Run", Some('b'))),
+        // Kyo 2026-12-21: the ▶ glyph (U+25B6) renders DOUBLE-width on his
+        // terminal but `button_width` counts it as one char → the box came
+        // out a column too narrow and the label pushed the right border
+        // out. Decorative glyphs are banned anyway (three failed rounds);
+        // plain "Run" + its `(b)` hint carries the action.
+        PvMode::Run => v.push(BtnSpec::new("pv:run", "Run", Some('b'))),
         PvMode::Manage => v.push(BtnSpec::new("pv:remove", "Remove", None)),
     }
     if running {
@@ -1069,10 +1074,7 @@ pub(crate) fn render_plan_view(f: &mut Frame, st: &mut State, area: Rect) {
         let label = if st.pv_page == 0 { "Options" } else { "Plan" };
         btns.push(BtnSpec::new("pv:page", label, Some('v')));
     }
-    let widths: Vec<u16> = btns
-        .iter()
-        .map(|b| button_width(&button_text(&b.label, b.key)))
-        .collect();
+    let widths: Vec<u16> = btns.iter().map(|b| button_width(&b.text())).collect();
     let bar_rows = wrap_buttons(&widths, area.width).len().max(1);
     let bar_h = (bar_rows as u16) * 3 + bar_rows.saturating_sub(1) as u16;
     let prompt_h = if st.pv_edit.is_some() { 1 } else { 0 };
@@ -1954,7 +1956,7 @@ sources:
         let mut st = State::new(Some(pp.display().to_string()));
         st.pv_mode = PvMode::Run;
         let all = render_text(&mut st, 100, 30);
-        assert!(all.contains("▶ Run"), "Run mode shows the Run button, got:\n{all}");
+        assert!(all.contains("Run (b)"), "Run mode shows the Run button, got:\n{all}");
         assert!(!all.contains("Remove"), "Run mode has no Remove button");
         // The button registered as a hit (clickable).
         assert!(
@@ -1965,7 +1967,7 @@ sources:
         st2.pv_mode = PvMode::Manage;
         let all2 = render_text(&mut st2, 100, 30);
         assert!(all2.contains("Remove"), "Manage mode shows Remove");
-        assert!(!all2.contains("▶ Run"), "Manage mode has no Run button");
+        assert!(!all2.contains("Run (b)"), "Manage mode has no Run button");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2493,7 +2495,7 @@ sources:
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Run mode: the ▶ Run button carries its key hint, and `b` arms the
+    /// Run mode: the Run button carries its key hint, and `b` arms the
     /// confirm. Manage mode declines the key (no Run there).
     #[test]
     fn run_button_carries_the_b_key_and_the_key_arms_the_confirm() {
@@ -2504,7 +2506,7 @@ sources:
         st.pv_mode = PvMode::Run;
         let all = render_text(&mut st, 120, 40);
         assert!(
-            all.contains("▶ Run (b)"),
+            all.contains("Run (b)"),
             "the Run button must show its key hint, got:\n{all}"
         );
         assert!(pv_key(&mut st, KeyCode::Char('b')));

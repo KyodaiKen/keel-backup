@@ -37,18 +37,42 @@ pub(crate) struct BtnSpec {
     /// The keyboard shortcut this button mirrors — shown as `(x)` or
     /// `(⬆x)` for shift letters. None = no key hint.
     pub(crate) key: Option<char>,
+    /// A LITERAL key-hint suffix for keys that are not a single character
+    /// (Kyo 2026-12-21: the restore "Start restore" button mirrors Enter,
+    /// which `key: Option<char>` cannot express). When present it REPLACES
+    /// the char-based `key` suffix — e.g. `" (enter)"`. None = use `key`.
+    pub(crate) hint: Option<String>,
     /// Disabled buttons render greyed and never hit-test.
     pub(crate) enabled: bool,
 }
 
 impl BtnSpec {
     pub(crate) fn new(cmd: &str, label: &str, key: Option<char>) -> Self {
-        BtnSpec { cmd: cmd.into(), label: label.into(), key, enabled: true }
+        BtnSpec { cmd: cmd.into(), label: label.into(), key, hint: None, enabled: true }
     }
 
     pub(crate) fn disabled(mut self) -> Self {
         self.enabled = false;
         self
+    }
+
+    /// Attach a literal key-hint suffix (e.g. `" (enter)"`) for a non-char
+    /// key. Overrides the char-based `key` when both are set.
+    pub(crate) fn with_hint(mut self, hint: &str) -> Self {
+        self.hint = Some(hint.to_string());
+        self
+    }
+
+    /// The button's full visible text: label + key hint. The literal
+    /// `hint` wins when present; otherwise the char-based `key` suffix.
+    /// This is the single source of truth for both drawing AND the width
+    /// the flex-wrap packer uses — they must never disagree (a mismatch is
+    /// exactly the "label pushes the border" overflow bug).
+    pub(crate) fn text(&self) -> String {
+        match &self.hint {
+            Some(h) => format!("{}{}", self.label, h),
+            None => button_text(&self.label, self.key),
+        }
     }
 }
 
@@ -316,7 +340,7 @@ pub(crate) fn draw_button_bar(
     if btns.is_empty() || area.height == 0 || area.width == 0 {
         return 0;
     }
-    let widths: Vec<u16> = btns.iter().map(|b| button_width(&button_text(&b.label, b.key))).collect();
+    let widths: Vec<u16> = btns.iter().map(|b| button_width(&b.text())).collect();
     let rows = wrap_buttons(&widths, area.width);
     // The bar owns its rows: clear the bounding box first (transparency
     // rule — never let content bleed through button padding).
@@ -345,7 +369,7 @@ pub(crate) fn draw_button_bar(
             } else {
                 BtnState::Normal
             };
-            draw_button(f, x, y, &button_text(&b.label, b.key), state);
+            draw_button(f, x, y, &b.text(), state);
             if b.enabled {
                 hits.btns.push(PlacedBtn {
                     cmd: b.cmd.clone(),
@@ -406,6 +430,24 @@ mod tests {
         assert_eq!(key_suffix(Some('x')), " (x)");
         assert_eq!(key_suffix(Some('E')), " (\u{2b06}e)");
         assert_eq!(button_text("Bare-metal", Some('E')), "Bare-metal (\u{2b06}e)");
+    }
+
+    /// Kyo 17:46: a literal `hint` (for non-char keys like Enter) drives
+    /// `text()` — and the width the packer uses must match the drawn text,
+    /// or the label overflows the bevel (the "pushes the border" bug).
+    #[test]
+    fn literal_hint_overrides_the_char_key() {
+        let b = BtnSpec::new("rst:start", "Start restore", None).with_hint(" (enter)");
+        assert_eq!(b.text(), "Start restore (enter)");
+        // The width is computed from the FULL text (label + hint) — the
+        // same string draw_button renders — so box and label agree.
+        assert_eq!(button_width(&b.text()), ("Start restore (enter)".chars().count() as u16) + 4);
+        // A char key still works when no literal hint is set.
+        let c = BtnSpec::new("x", "Browse", Some('b'));
+        assert_eq!(c.text(), "Browse (b)");
+        // hint wins over a char key if both were somehow set.
+        let d = BtnSpec::new("y", "Go", Some('g')).with_hint(" (enter)");
+        assert_eq!(d.text(), "Go (enter)");
     }
 
     /// Hit registry: topmost (last registered) wins; disabled buttons are
