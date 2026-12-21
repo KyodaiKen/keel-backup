@@ -215,6 +215,119 @@ pub(crate) fn pv_row_count(st: &State) -> usize {
     pv_rows(st).len()
 }
 
+// ---- the responsive split (Kyo 15:13) ----------------------------------------
+//
+// Wide terminals show the view as TWO panels: left = profile + sources
+// (the plan), right = destination / borg / engines / retention / env (the
+// options). Narrow terminals can't fit both — the view PAGES instead:
+// `pv_page` 0 = the plan page, 1 = the options page (`v` / the page
+// button flips).
+
+/// Below this width the side panel doesn't fit — the view pages instead.
+pub(crate) const PV_SIDE_MIN_W: u16 = 100;
+
+/// The width the responsive decision uses: the last rendered width; 0
+/// (never rendered — tests) counts as wide.
+fn pv_eff_width(st: &State) -> u16 {
+    if st.pv_last_w == 0 {
+        120
+    } else {
+        st.pv_last_w
+    }
+}
+
+/// True when the terminal is too narrow for the side panel → pages.
+pub(crate) fn pv_narrow(st: &State) -> bool {
+    pv_eff_width(st) < PV_SIDE_MIN_W
+}
+
+/// The page (0 = plan, 1 = options) of every row — derived from the
+/// section headers, so the split survives any row-list change.
+fn pv_row_pages(rows: &[PvRow]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(rows.len());
+    let mut page = 0u8;
+    for r in rows {
+        if let PvRow::Header(h) = r {
+            if matches!(
+                *h,
+                "destination" | "borg — methods.borg" | "engines" | "retention" | "environment"
+            ) {
+                page = 1;
+            }
+        }
+        out.push(page);
+    }
+    out
+}
+
+/// The row indices on the CURRENT page (headers included) — narrow mode;
+/// wide mode: every row.
+pub(crate) fn pv_page_indices(st: &State) -> Vec<usize> {
+    let rows = pv_rows(st);
+    if !pv_narrow(st) {
+        return (0..rows.len()).collect();
+    }
+    let pages = pv_row_pages(&rows);
+    (0..rows.len()).filter(|&i| pages[i] == st.pv_page).collect()
+}
+
+/// The SELECTABLE (non-header) indices on the current page — the cursor
+/// navigation list.
+fn pv_nav_indices(st: &State) -> Vec<usize> {
+    let rows = pv_rows(st);
+    pv_page_indices(st)
+        .into_iter()
+        .filter(|&i| !matches!(rows[i], PvRow::Header(_)))
+        .collect()
+}
+
+/// `v` / the page button: flip between the plan and options pages. Only
+/// meaningful on narrow terminals (wide shows everything — the page state
+/// is then inert, so flipping says so instead of silently doing nothing).
+pub(crate) fn pv_toggle_page(st: &mut State) {
+    if !pv_narrow(st) {
+        st.msg = "the window is wide — all sections are visible".into();
+        return;
+    }
+    st.pv_page = 1 - st.pv_page;
+    // An open prompt targets a row that may live on the other page.
+    st.pv_edit = None;
+    // Land the cursor on the first selectable row of the new page.
+    if let Some(&first) = pv_nav_indices(st).first() {
+        st.plan_sel = first;
+    }
+    st.plan_scroll = 0;
+    st.pv_side_scroll = 0;
+}
+
+/// Mouse: click a row — move the cursor to it. A header click lands on
+/// the next selectable row below (headers carry no state).
+pub(crate) fn pv_select(st: &mut State, idx: usize) {
+    let rows = pv_rows(st);
+    let Some(row) = rows.get(idx) else {
+        return;
+    };
+    if matches!(row, PvRow::Header(_)) {
+        match (idx + 1..rows.len()).find(|&i| !matches!(rows[i], PvRow::Header(_))) {
+            Some(i) => st.plan_sel = i,
+            None => return,
+        }
+    } else {
+        st.plan_sel = idx;
+    }
+    if st.plan_sel < st.plan_scroll {
+        st.plan_scroll = st.plan_sel;
+    }
+}
+
+/// Mouse: click a source/method CHECKBOX — select the row first, then
+/// flip the checkbox (Kyo 15:13: "clicking on the [ ] or [x] should also
+/// switch via mouse").
+pub(crate) fn pv_click_toggle(st: &mut State, idx: usize) {
+    pv_select(st, idx);
+    pv_toggle(st);
+}
+
 /// Clamp the cursor into the current row list.
 fn clamp_sel(st: &mut State) {
     let n = pv_row_count(st);
@@ -223,46 +336,38 @@ fn clamp_sel(st: &mut State) {
     }
 }
 
-/// Cursor up — skips section headers.
+/// Cursor up — skips section headers; narrow mode stays on the page.
 pub(crate) fn pv_up(st: &mut State) {
-    let rows = pv_rows(st);
-    if rows.is_empty() {
+    let vis = pv_nav_indices(st);
+    if vis.is_empty() {
         return;
     }
-    let mut i = st.plan_sel;
-    loop {
-        if i == 0 {
-            return; // already at the top
-        }
-        i -= 1;
-        if !matches!(rows[i], PvRow::Header(_)) {
-            break;
-        }
-    }
-    st.plan_sel = i;
+    let next = match vis.iter().position(|&i| i == st.plan_sel) {
+        Some(p) if p > 0 => vis[p - 1],
+        Some(_) => return, // already at the top of the page
+        // Cursor off the nav list (header / stale after a rebuild): land
+        // on the nearest selectable row above.
+        None => *vis.iter().rev().find(|&&i| i < st.plan_sel).unwrap_or(&vis[0]),
+    };
+    st.plan_sel = next;
     if st.plan_sel < st.plan_scroll {
         st.plan_scroll = st.plan_sel;
     }
 }
 
-/// Cursor down — skips section headers.
+/// Cursor down — skips section headers; narrow mode stays on the page.
 pub(crate) fn pv_down(st: &mut State) {
-    let rows = pv_rows(st);
-    if rows.is_empty() {
+    let vis = pv_nav_indices(st);
+    if vis.is_empty() {
         return;
     }
-    let n = rows.len();
-    let mut i = st.plan_sel;
-    loop {
-        if i + 1 >= n {
-            return; // already at the bottom
-        }
-        i += 1;
-        if !matches!(rows[i], PvRow::Header(_)) {
-            break;
-        }
-    }
-    st.plan_sel = i;
+    let n = vis.len();
+    let next = match vis.iter().position(|&i| i == st.plan_sel) {
+        Some(p) if p + 1 < n => vis[p + 1],
+        Some(_) => return, // already at the bottom of the page
+        None => *vis.iter().find(|&&i| i > st.plan_sel).unwrap_or(&vis[n - 1]),
+    };
+    st.plan_sel = next;
     let inner_h = 30; // heuristic; render clamps (house idiom)
     if st.plan_sel >= st.plan_scroll + inner_h {
         st.plan_scroll = st.plan_sel;
@@ -499,6 +604,12 @@ pub(crate) fn pv_key(st: &mut State, code: KeyCode) -> bool {
             if !st.running {
                 open_picker(st);
             }
+            true
+        }
+        // Narrow terminals: flip between the plan and options pages
+        // (wide: the view shows everything, the key says so).
+        KeyCode::Char('v') | KeyCode::Char('V') => {
+            pv_toggle_page(st);
             true
         }
         _ => false,
@@ -821,8 +932,17 @@ fn pv_buttons(st: &State) -> Vec<BtnSpec> {
 /// button bar. `plan_sel` is the cursor; the view scrolls with it
 /// ([`crate::tui::plantab::plan_view_offset`]).
 pub(crate) fn render_plan_view(f: &mut Frame, st: &mut State, area: Rect) {
+    // The responsive decision (side panel vs pages) reads the CURRENT
+    // width — record it before anything else consults it (Kyo 15:13).
+    st.pv_last_w = area.width;
     // Layout: [content (min)][inline prompt (1 row when open)][buttons].
-    let btns = pv_buttons(st);
+    let mut btns = pv_buttons(st);
+    if pv_narrow(st) {
+        // Narrow terminals page the view — the switch joins the bar
+        // (the `v` key mirrors it).
+        let label = if st.pv_page == 0 { "Options" } else { "Plan" };
+        btns.push(BtnSpec::new("pv:page", label, Some('v')));
+    }
     let widths: Vec<u16> = btns
         .iter()
         .map(|b| button_width(&button_text(&b.label, b.key)))
@@ -865,10 +985,11 @@ pub(crate) fn render_plan_view(f: &mut Frame, st: &mut State, area: Rect) {
     }
 }
 
-/// The content panel: no-profile guidance, or the rows (with the error
-/// banner when the plan fails to build — the fields stay editable there,
-/// Kyo's stranded-trap).
-fn render_view_content(f: &mut Frame, st: &State, area: Rect) {
+/// The content panel: no-profile guidance, or the rows — WIDE terminals
+/// get the two-panel split (plan | options side panel), NARROW ones page
+/// the view instead (Kyo 15:13: "destination, borg, engines … on a side
+/// panel; if the terminal is small, a separate tab, responsive").
+fn render_view_content(f: &mut Frame, st: &mut State, area: Rect) {
     // A seeded-but-unsaved onboarding profile must not look saved.
     let title = if st.seeded.is_some() {
         " plan + options — SEEDED, NOT SAVED — s writes it "
@@ -932,55 +1053,78 @@ fn render_view_content(f: &mut Frame, st: &State, area: Rect) {
         return;
     }
 
-    // ---- the rows ----
     let rows = pv_rows(st);
-    let mut lines: Vec<Line> = Vec::new();
-    // Context header (plan-derived; skipped when the plan is broken).
-    if let Some(p) = st.plan.as_ref() {
-        lines.push(Line::styled(
-            format!("   profile   : {}", p.profile_path.display()),
-            Style::default().fg(Color::DarkGray),
-        ));
-        lines.push(Line::styled(
-            format!("   day dir   : {}", p.day_dir.display()),
-            Style::default().fg(Color::Cyan),
-        ));
-        for it in p.items.iter() {
-            for w in plan::exclude_warnings(&it.excludes, &it.methods) {
-                lines.push(Line::styled(
-                    format!("   ⚠ {}: {}", it.name, w.replace('\n', " ")),
-                    Style::default().fg(Color::Yellow),
-                ));
-            }
-        }
-    } else if let Some(e) = st.plan_err.as_ref() {
-        lines.push(Line::styled(
-            format!("   ⚠ plan failed to build: {e} — fields stay editable, fix + [s] to save"),
-            Style::default().fg(Color::Yellow),
-        ));
+    if rows.is_empty() {
+        return;
     }
-    lines.push(Line::from(Span::raw("")));
+    let pages = pv_row_pages(&rows);
+    if pv_narrow(st) {
+        // ---- narrow: one panel, two pages ----
+        let idxs: Vec<usize> = (0..rows.len()).filter(|&i| pages[i] == st.pv_page).collect();
+        let t = if st.pv_page == 0 {
+            format!("{title}— plan page (v: options) ")
+        } else {
+            format!("{title}— options page (v: plan) ")
+        };
+        render_pv_panel(f, st, area, &rows, &idxs, &t, true, false);
+    } else {
+        // ---- wide: side panels (plan | options) ----
+        let split = pages.iter().position(|&p| p == 1).unwrap_or(rows.len());
+        let left: Vec<usize> = (0..split).collect();
+        let right: Vec<usize> = (split..rows.len()).collect();
+        let cols = Layout::default()
+            .direction(ratatui::layout::Direction::Horizontal)
+            .constraints([Constraint::Percentage(54), Constraint::Percentage(46)])
+            .split(area);
+        render_pv_panel(f, st, cols[0], &rows, &left, title, true, false);
+        if !right.is_empty() {
+            render_pv_panel(f, st, cols[1], &rows, &right, " options ", false, true);
+        }
+    }
+}
 
-    // Label column: the widest field label actually shown (stable columns).
-    let label_w = rows
+/// One bordered panel of the view. `idxs` = ABSOLUTE row indices (mouse
+/// hits + the cursor compare against them); `with_context` adds the
+/// profile/day-dir header, the exclude warnings and the mode hint;
+/// `side` picks the scroll state (plan side → `plan_scroll`, options
+/// side → `pv_side_scroll`).
+///
+/// Mouse hit rects are registered per DISPLAY row (wrapped lines count
+/// their display rows — [`crate::tui::render::wrapped_rows`]) so a click
+/// lands on the row the user actually sees.
+fn render_pv_panel(
+    f: &mut Frame,
+    st: &mut State,
+    area: Rect,
+    rows: &[PvRow],
+    idxs: &[usize],
+    title: &str,
+    with_context: bool,
+    side: bool,
+) {
+    if area.width < 10 || area.height < 4 {
+        return;
+    }
+    // Label column: the widest field label in THIS panel (stable columns).
+    let label_w = idxs
         .iter()
-        .filter_map(|r| match r {
+        .filter_map(|&i| match &rows[i] {
             PvRow::Field { id } => FIELDS
                 .iter()
                 .find(|f| f.id == *id)
                 .map(|f| f.label.chars().count()),
             _ => None,
         })
-        .chain(rows.iter().filter_map(|r| match r {
+        .chain(idxs.iter().filter_map(|&i| match &rows[i] {
             PvRow::SrcField { id, .. } => Some(src_def(*id).label.chars().count()),
             _ => None,
         }))
         .max()
         .unwrap_or(10);
     // Method tag column (same idiom as the old plan tab).
-    let tag_w = rows
+    let tag_w = idxs
         .iter()
-        .filter_map(|r| match r {
+        .filter_map(|&i| match &rows[i] {
             PvRow::Method { name, .. } => {
                 canonical_kind(name).map(|k| method_tag(k).chars().count())
             }
@@ -989,164 +1133,117 @@ fn render_view_content(f: &mut Frame, st: &State, area: Rect) {
         .max()
         .unwrap_or(4);
 
-    let header_len = lines.len();
-    let prof = st.profile.as_ref().map(|(_, p)| p);
-    for (ri, row) in rows.iter().enumerate() {
-        let sel = ri == st.plan_sel;
-        let line = match (row, prof) {
-            (PvRow::Header(t), _) => Line::from(Span::styled(
-                format!("  {} ", t.to_uppercase()),
-                Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
-            )),
-            (PvRow::Field { id }, Some(prof)) => {
-                let def = FIELDS.iter().find(|f| f.id == *id).expect("def");
-                let value = if *id == FieldId::Candidates {
-                    cand_summary(&prof.destination.candidates)
-                } else {
-                    field_value(*id, prof, st.pv_borg_stage.as_ref())
-                };
-                let (vcol, shown) = if value.is_empty() || value == "(none)" {
-                    (Color::DarkGray, "(unset)".to_string())
-                } else {
-                    (Color::White, value.clone())
-                };
-                field_line(sel, def.label, label_w, &shown, vcol)
-            }
-            (PvRow::Source { idx, active }, Some(prof)) => {
-                let label = prof
-                    .sources
-                    .get(*idx)
-                    .map(source_label)
-                    .unwrap_or_else(|| format!("source #{idx}"));
-                let (box_st, text_st) = if !*active {
-                    (
-                        Style::default().fg(Color::DarkGray),
-                        Style::default().fg(Color::DarkGray),
-                    )
-                } else {
-                    (
-                        Style::default().fg(Color::Green),
-                        Style::default().add_modifier(Modifier::BOLD),
-                    )
-                };
-                let spans = vec![
-                    marker_span(sel),
-                    Span::styled(if *active { "[x] " } else { "[ ] " }, box_st),
-                    Span::styled(label, text_st),
-                ];
-                let mut l = Line::from(spans);
-                if sel {
-                    l = l.style(Style::default().bg(Color::Blue));
-                }
-                l
-            }
-            (PvRow::SrcField { idx, id }, Some(prof)) => {
-                let def = src_def(*id);
-                let value = prof
-                    .sources
-                    .get(*idx)
-                    .map(|s| src_field_value(*id, s))
-                    .unwrap_or_default();
-                let (vcol, shown) = if value.is_empty() {
-                    (Color::DarkGray, "(unset)".to_string())
-                } else {
-                    (Color::White, value)
-                };
-                // Nested look: 8-col indent (same as the method rows),
-                // then the padded label column + value.
-                let spans = vec![
-                    Span::raw("        "),
-                    Span::styled(
-                        format!("{:<label_w$}  ", def.label),
-                        Style::default().fg(Color::White),
-                    ),
-                    Span::styled(shown, Style::default().fg(vcol)),
-                ];
-                let mut l = Line::from(spans);
-                if sel {
-                    l = l.style(Style::default().bg(Color::Blue));
-                }
-                l
-            }
-            (PvRow::Method { idx, name, checked }, Some(_)) => {
-                let kind = canonical_kind(name);
-                let tag = kind.map(method_tag).unwrap_or(name.as_str());
-                // The artifact only exists once the method is effective —
-                // looked up from the PLAN item (the profile has no methods).
-                let artifact = if *checked {
-                    kind.and_then(|k| {
-                        st.plan.as_ref().and_then(|pl| {
-                            pl.items.iter().find(|it| it.idx == *idx).and_then(|it| {
-                                it.methods.iter().find(|m| m.kind == k).map(|m| match m.kind {
-                                    MethodKind::Btrfs => {
-                                        format!("{}/{}.zst", it.category, it.name)
-                                    }
-                                    MethodKind::Borg => format!("<repo>::{}", m.artifact),
-                                    MethodKind::Tar | MethodKind::Squashfs => {
-                                        m.artifact.clone()
-                                    }
-                                    MethodKind::Plain => "capture dir".into(),
-                                })
-                            })
-                        })
-                    })
-                } else {
-                    None
-                };
-                let text_style = if sel {
-                    Style::default().fg(Color::White).add_modifier(Modifier::BOLD)
-                } else if *checked {
-                    Style::default().fg(Color::Green)
-                } else {
-                    Style::default().fg(Color::DarkGray)
-                };
-                let mut spans = vec![
-                    Span::raw("        "),
-                    Span::styled(
-                        if *checked { "[x] " } else { "[ ] " },
-                        text_style,
-                    ),
-                    Span::styled(format!("{tag:<tag_w$}"), text_style),
-                ];
-                if let Some(a) = artifact {
-                    spans.push(Span::styled(format!("  {a}"), text_style));
-                }
-                let mut l = Line::from(spans);
-                if sel {
-                    l = l.style(Style::default().bg(Color::Blue));
-                }
-                l
-            }
-            (_, None) => Line::from(Span::raw("   no profile loaded")),
-        };
-        lines.push(line);
-    }
-
-    lines.push(Line::from(Span::raw("")));
-    if let Some(p) = st.plan.as_ref() {
-        if p.items.is_empty() && !p.skipped.is_empty() {
+    let mut lines: Vec<Line> = Vec::new();
+    if with_context {
+        // Context header (plan-derived; skipped when the plan is broken).
+        if let Some(p) = st.plan.as_ref() {
             lines.push(Line::styled(
-                "   ⚠ all sources are inactive — nothing will run until you activate one ([space]).",
+                format!("   profile   : {}", p.profile_path.display()),
+                Style::default().fg(Color::DarkGray),
+            ));
+            lines.push(Line::styled(
+                format!("   day dir   : {}", p.day_dir.display()),
+                Style::default().fg(Color::Cyan),
+            ));
+            for it in p.items.iter() {
+                for w in plan::exclude_warnings(&it.excludes, &it.methods) {
+                    lines.push(Line::styled(
+                        format!("   ⚠ {}: {}", it.name, w.replace('\n', " ")),
+                        Style::default().fg(Color::Yellow),
+                    ));
+                }
+            }
+        } else if let Some(e) = st.plan_err.as_ref() {
+            lines.push(Line::styled(
+                format!("   ⚠ plan failed to build: {e} — fields stay editable, fix + [s] to save"),
                 Style::default().fg(Color::Yellow),
             ));
-            lines.push(Line::from(Span::raw("")));
+        }
+        lines.push(Line::from(Span::raw("")));
+    }
+    let header_len = lines.len();
+    for &i in idxs {
+        let sel = i == st.plan_sel;
+        lines.push(pv_row_line(st, &rows[i], sel, label_w, tag_w));
+    }
+    if with_context {
+        lines.push(Line::from(Span::raw("")));
+        if let Some(p) = st.plan.as_ref() {
+            if p.items.is_empty() && !p.skipped.is_empty() {
+                lines.push(Line::styled(
+                    "   ⚠ all sources are inactive — nothing will run until you activate one ([space]).",
+                    Style::default().fg(Color::Yellow),
+                ));
+                lines.push(Line::from(Span::raw("")));
+            }
+        }
+        match st.pv_mode {
+            PvMode::Run => lines.push(Line::styled(
+                "   ↑↓ rows · Enter edits · space toggles sources/methods · [▶ Run] starts the backup (confirm on the log)",
+                Style::default().fg(Color::DarkGray),
+            )),
+            PvMode::Manage => lines.push(Line::styled(
+                "   ↑↓ rows · Enter edits · space toggles sources/methods · s saves · r reloads · ESC back to the menu",
+                Style::default().fg(Color::DarkGray),
+            )),
         }
     }
-    match st.pv_mode {
-        PvMode::Run => lines.push(Line::styled(
-            "   ↑↓ rows · Enter edits · space toggles sources/methods · [▶ Run] starts the backup (confirm on the log)",
-            Style::default().fg(Color::DarkGray),
-        )),
-        PvMode::Manage => lines.push(Line::styled(
-            "   ↑↓ rows · Enter edits · space toggles sources/methods · s saves · r reloads · ESC back to the menu",
-            Style::default().fg(Color::DarkGray),
-        )),
+
+    // ---- geometry: wrapped display rows ----
+    let inner_w = (area.width as usize).saturating_sub(2);
+    let inner_h = (area.height as usize).saturating_sub(2);
+    let heights: Vec<usize> = lines
+        .iter()
+        .map(|l| crate::tui::render::wrapped_rows(l, inner_w))
+        .collect();
+    let total: usize = heights.iter().sum();
+    let scroll = if side { st.pv_side_scroll } else { st.plan_scroll };
+    // The cursor's display-row position — only when it is in THIS panel
+    // (otherwise keep the current scroll; never yank a panel the cursor
+    // isn't in).
+    let row_line = match idxs.iter().position(|&i| i == st.plan_sel) {
+        Some(j) => heights[..header_len + j].iter().sum(),
+        None => scroll,
+    };
+    let offset = crate::tui::plantab::plan_view_offset(scroll, row_line, total, inner_h);
+
+    // ---- mouse hit rects (Kyo 15:13) ----
+    let mut cum = 0usize;
+    for li in 0..lines.len() {
+        let is_row = li >= header_len && li < header_len + idxs.len();
+        let y = if cum >= offset {
+            area.y + 1 + (cum - offset) as u16
+        } else {
+            u16::MAX // scrolled above the viewport
+        };
+        if is_row && y >= area.y + 1 && y + 2 <= area.y + area.height {
+            let i = idxs[li - header_len];
+            crate::tui::mouse::register(
+                &mut st.hits,
+                buttons::RowKind::PlanRow,
+                i,
+                Rect::new(area.x + 1, y, area.width - 2, 1),
+            );
+            // The checkbox sub-rect wins INSIDE its area (row_at scans in
+            // reverse registration order): source rows carry the marker
+            // (`▸  ` = 3 cols), method rows an 8-col indent.
+            let box_off = match &rows[i] {
+                PvRow::Source { .. } => 3u16,
+                PvRow::Method { .. } => 8,
+                _ => u16::MAX,
+            };
+            if box_off != u16::MAX {
+                crate::tui::mouse::register(
+                    &mut st.hits,
+                    buttons::RowKind::PlanToggle,
+                    i,
+                    Rect::new(area.x + 1 + box_off, y, 5, 1),
+                );
+            }
+        }
+        cum += heights[li];
     }
 
-    // Scroll (same math as the old plan tab): keep the cursor visible.
-    let inner_h = (area.height as usize).saturating_sub(2);
-    let row_line = header_len + st.plan_sel.min(rows.len().saturating_sub(1));
-    let offset = crate::tui::plantab::plan_view_offset(st.plan_scroll, row_line, lines.len(), inner_h);
     f.render_widget(
         Paragraph::new(lines)
             .block(Block::default().borders(Borders::ALL).title(title))
@@ -1154,6 +1251,144 @@ fn render_view_content(f: &mut Frame, st: &State, area: Rect) {
             .scroll((offset as u16, 0)),
         area,
     );
+}
+
+/// One row's display line (the old flat-list match, now panel-aware):
+/// the cursor highlight is the BLUE row background (house idiom).
+fn pv_row_line(
+    st: &State,
+    row: &PvRow,
+    sel: bool,
+    label_w: usize,
+    tag_w: usize,
+) -> Line<'static> {
+    let prof = st.profile.as_ref().map(|(_, p)| p);
+    match (row, prof) {
+        (PvRow::Header(t), _) => Line::from(Span::styled(
+            format!("  {} ", t.to_uppercase()),
+            Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+        )),
+        (PvRow::Field { id }, Some(prof)) => {
+            let def = FIELDS.iter().find(|f| f.id == *id).expect("def");
+            let value = if *id == FieldId::Candidates {
+                cand_summary(&prof.destination.candidates)
+            } else {
+                field_value(*id, prof, st.pv_borg_stage.as_ref())
+            };
+            let (vcol, shown) = if value.is_empty() || value == "(none)" {
+                (Color::DarkGray, "(unset)".to_string())
+            } else {
+                (Color::White, value.clone())
+            };
+            field_line(sel, def.label, label_w, &shown, vcol)
+        }
+        (PvRow::Source { idx, active }, Some(prof)) => {
+            let label = prof
+                .sources
+                .get(*idx)
+                .map(source_label)
+                .unwrap_or_else(|| format!("source #{idx}"));
+            let (box_st, text_st) = if !*active {
+                (
+                    Style::default().fg(Color::DarkGray),
+                    Style::default().fg(Color::DarkGray),
+                )
+            } else {
+                (
+                    Style::default().fg(Color::Green),
+                    Style::default().add_modifier(Modifier::BOLD),
+                )
+            };
+            let spans = vec![
+                marker_span(sel),
+                Span::styled(if *active { "[x] " } else { "[ ] " }, box_st),
+                Span::styled(label, text_st),
+            ];
+            let mut l = Line::from(spans);
+            if sel {
+                l = l.style(Style::default().bg(Color::Blue));
+            }
+            l
+        }
+        (PvRow::SrcField { idx, id }, Some(prof)) => {
+            let def = src_def(*id);
+            let value = prof
+                .sources
+                .get(*idx)
+                .map(|s| src_field_value(*id, s))
+                .unwrap_or_default();
+            let (vcol, shown) = if value.is_empty() {
+                (Color::DarkGray, "(unset)".to_string())
+            } else {
+                (Color::White, value)
+            };
+            // Nested look: 8-col indent (same as the method rows),
+            // then the padded label column + value.
+            let spans = vec![
+                Span::raw("        "),
+                Span::styled(
+                    format!("{:<label_w$}  ", def.label),
+                    Style::default().fg(Color::White),
+                ),
+                Span::styled(shown, Style::default().fg(vcol)),
+            ];
+            let mut l = Line::from(spans);
+            if sel {
+                l = l.style(Style::default().bg(Color::Blue));
+            }
+            l
+        }
+        (PvRow::Method { idx, name, checked }, Some(_)) => {
+            let kind = canonical_kind(name);
+            let tag = kind.map(method_tag).unwrap_or(name.as_str());
+            // The artifact only exists once the method is effective —
+            // looked up from the PLAN item (the profile has no methods).
+            let artifact = if *checked {
+                kind.and_then(|k| {
+                    st.plan.as_ref().and_then(|pl| {
+                        pl.items.iter().find(|it| it.idx == *idx).and_then(|it| {
+                            it.methods.iter().find(|m| m.kind == k).map(|m| match m.kind {
+                                MethodKind::Btrfs => {
+                                    format!("{}/{}.zst", it.category, it.name)
+                                }
+                                MethodKind::Borg => format!("<repo>::{}", m.artifact),
+                                MethodKind::Tar | MethodKind::Squashfs => {
+                                    m.artifact.clone()
+                                }
+                                MethodKind::Plain => "capture dir".into(),
+                            })
+                        })
+                    })
+                })
+            } else {
+                None
+            };
+            let text_style = if sel {
+                Style::default().fg(Color::White).add_modifier(Modifier::BOLD)
+            } else if *checked {
+                Style::default().fg(Color::Green)
+            } else {
+                Style::default().fg(Color::DarkGray)
+            };
+            let mut spans = vec![
+                Span::raw("        "),
+                Span::styled(
+                    if *checked { "[x] " } else { "[ ] " },
+                    text_style,
+                ),
+                Span::styled(format!("{tag:<tag_w$}"), text_style),
+            ];
+            if let Some(a) = artifact {
+                spans.push(Span::styled(format!("  {a}"), text_style));
+            }
+            let mut l = Line::from(spans);
+            if sel {
+                l = l.style(Style::default().bg(Color::Blue));
+            }
+            l
+        }
+        (_, None) => Line::from(Span::raw("   no profile loaded")),
+    }
 }
 
 /// The cursor marker prefix (`▸  ` selected / `   ` plain) — equal-width,
@@ -1583,6 +1818,157 @@ sources:
         let all = render_text(&mut st, 100, 30);
         assert!(all.contains("name ›"), "the prompt label renders, got:\n{all}");
         assert!(all.contains("pvtest"), "the prefilled value renders");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- the responsive layout + mouse wiring (Kyo 15:13) ------------------
+
+    /// Wide terminals: TWO panels — left carries the plan sections,
+    /// right the options — and every visible row registers a clickable
+    /// hit (click-to-select), source/method rows a checkbox sub-hit.
+    #[test]
+    fn wide_view_renders_side_panels_and_registers_row_hits() {
+        let dir = tmp_dir("wide");
+        let pp = fixture(&dir);
+        let mut st = State::new(Some(pp.display().to_string()));
+        let all = render_text(&mut st, 120, 40);
+        // Both panels render: plan sections on the left, options right.
+        assert!(all.contains("SOURCES"), "left panel: got:\n{all}");
+        assert!(all.contains("DESTINATION"), "right panel: got:\n{all}");
+        // Row hits registered (click-to-select) + toggle sub-hits.
+        let row_hits: Vec<_> = st
+            .hits
+            .rows
+            .iter()
+            .filter(|r| r.kind == crate::tui::buttons::RowKind::PlanRow)
+            .collect();
+        assert!(row_hits.len() >= 10, "every row must be clickable, got {}", row_hits.len());
+        let toggles: Vec<_> = st
+            .hits
+            .rows
+            .iter()
+            .filter(|r| r.kind == crate::tui::buttons::RowKind::PlanToggle)
+            .collect();
+        assert!(
+            toggles.iter().any(|t| matches!(
+                pv_rows(&st)[t.idx],
+                PvRow::Source { .. }
+            )),
+            "a source row must carry a checkbox hit"
+        );
+        assert!(
+            toggles.iter().any(|t| matches!(
+                pv_rows(&st)[t.idx],
+                PvRow::Method { .. }
+            )),
+            "a method row must carry a checkbox hit"
+        );
+        // The checkbox sub-rect sits at the glyph column: source rows
+        // after the 3-col marker, method rows after the 8-col indent.
+        let src = row_hits
+            .iter()
+            .find(|r| matches!(pv_rows(&st)[r.idx], PvRow::Source { .. }))
+            .unwrap();
+        let src_toggle = toggles
+            .iter()
+            .find(|t| t.idx == src.idx)
+            .unwrap();
+        assert_eq!(src_toggle.rect.x, src.rect.x + 3, "source checkbox at marker+3");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Narrow terminals: ONE panel showing the current page — the other
+    /// page's rows are NOT rendered/hittable — and the page button joins
+    /// the bar; `v` flips pages and moves the cursor.
+    #[test]
+    fn narrow_view_pages_the_options_and_the_button_switches() {
+        let dir = tmp_dir("narrow");
+        let pp = fixture(&dir);
+        let mut st = State::new(Some(pp.display().to_string()));
+        st.pv_last_w = 80;
+        let all = render_text(&mut st, 80, 40);
+        assert!(all.contains("SOURCES"), "plan page first: got:\n{all}");
+        assert!(
+            !all.contains("DESTINATION"),
+            "the options page must not render while on the plan page"
+        );
+        assert!(
+            st.hits
+                .btns
+                .iter()
+                .any(|b| b.cmd == "pv:page" && b.rect.width > 0),
+            "the page switch must be a button"
+        );
+        // `v` flips to the options page; the cursor lands on its first row.
+        assert!(pv_key(&mut st, KeyCode::Char('v')));
+        assert_eq!(st.pv_page, 1);
+        let rows = pv_rows(&st);
+        assert!(
+            matches!(rows[st.plan_sel], PvRow::Field { id: FieldId::MountPoint, .. }),
+            "the cursor must land on the first options row, got {:?}",
+            rows[st.plan_sel]
+        );
+        let all2 = render_text(&mut st, 80, 40);
+        assert!(all2.contains("DESTINATION"), "options page renders: got:\n{all2}");
+        assert!(
+            !all2.contains("SOURCES"),
+            "the plan page must not render while on the options page"
+        );
+        // Navigation stays ON the page: from the top, up STAYS PUT (it
+        // must not jump into the plan page's rows).
+        let first = st.plan_sel;
+        pv_up(&mut st);
+        assert_eq!(st.plan_sel, first, "up at the page top stays put");
+        pv_down(&mut st);
+        pv_up(&mut st);
+        assert_eq!(st.plan_sel, first, "down+up returns to the page's first row");
+        // …and back flips to the plan page.
+        pv_key(&mut st, KeyCode::Char('v'));
+        assert_eq!(st.pv_page, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Wide terminals ignore the page state (everything is visible) —
+    /// the switch says so instead of silently doing nothing.
+    #[test]
+    fn page_switch_is_inert_when_wide() {
+        let dir = tmp_dir("pageinert");
+        let pp = fixture(&dir);
+        let mut st = State::new(Some(pp.display().to_string()));
+        st.pv_last_w = 120;
+        pv_toggle_page(&mut st);
+        assert_eq!(st.pv_page, 0, "the page must not flip while wide");
+        assert!(st.msg.contains("wide"), "got: {}", st.msg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Click-to-select moves the cursor (a header click lands on the next
+    /// selectable row); a checkbox click selects AND toggles.
+    #[test]
+    fn click_selects_and_checkbox_clicks_toggle() {
+        let dir = tmp_dir("click");
+        let pp = fixture(&dir);
+        let mut st = State::new(Some(pp.display().to_string()));
+        // A source row click: cursor moves there.
+        let src = row_idx(&st, |r| matches!(r, PvRow::Source { idx: 1, .. })).unwrap();
+        pv_select(&mut st, src);
+        assert_eq!(st.plan_sel, src);
+        // A header click skips to the next selectable row.
+        pv_select(&mut st, 0); // the "profile" header
+        assert!(
+            !matches!(pv_rows(&st)[st.plan_sel], PvRow::Header(_)),
+            "a header click must not park the cursor on the header"
+        );
+        // A checkbox click on source #1 toggles it (select first, then flip).
+        pv_click_toggle(&mut st, src);
+        assert_eq!(st.plan_sel, src);
+        assert!(
+            !st.profile.as_ref().unwrap().1.sources[1].active(),
+            "the checkbox click must have toggled the source off"
+        );
+        // …and back on.
+        pv_click_toggle(&mut st, src);
+        assert!(st.profile.as_ref().unwrap().1.sources[1].active());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

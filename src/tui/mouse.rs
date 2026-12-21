@@ -90,6 +90,8 @@ pub(crate) fn select_row(st: &mut State, kind: RowKind, idx: usize) {
                 b.sel = idx.min(b.entries.len().saturating_sub(1));
             }
         }
+        RowKind::PlanRow => crate::tui::planview::pv_select(st, idx),
+        RowKind::PlanToggle => crate::tui::planview::pv_click_toggle(st, idx),
     }
 }
 
@@ -162,6 +164,8 @@ pub(crate) fn fire_command(st: &mut State, cmd: &str) {
         }
         "pv:run" => crate::tui::planview::pv_run(st),
         "pv:remove" => crate::tui::planview::pv_remove_confirm(st),
+        // Narrow terminals: the page switch button (mirrors `v`).
+        "pv:page" => crate::tui::planview::pv_toggle_page(st),
         // Anything else (future screens' commands) says so honestly
         // instead of dying silently.
         other => st.msg = format!("button `{other}` — not wired yet"),

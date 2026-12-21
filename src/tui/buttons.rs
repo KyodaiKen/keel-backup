@@ -101,6 +101,11 @@ pub(crate) enum RowKind {
     DiskEntry,
     /// A borg browse listing entry.
     BrowseEntry,
+    /// A consolidated plan+options view row (planview.rs) — click selects.
+    PlanRow,
+    /// The CHECKBOX sub-area of a planview source/method row — a click
+    /// there selects AND flips the checkbox (Kyo 15:13).
+    PlanToggle,
 }
 
 /// The per-frame hit registry: buttons + rows drawn this frame, plus the

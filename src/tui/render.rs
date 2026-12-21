@@ -180,8 +180,11 @@ pub(crate) fn render(f: &mut Frame, st: &mut State) {
     // unsaved USER EDITS. A seeded-but-untouched profile (regenerates from
     // detection) shows nothing: nothing to save, nothing to nag about.
     let dirty = if st.profile_dirty && st.profile_edited { " · UNSAVED " } else { "" };
+    // Kyo 15:13: the key legend is GONE from the status bar — every key
+    // is a button now (with its key hint on the button itself); the bar
+    // keeps only the identity + profile + run state.
     let status = format!(
-        " keel {}  ·  profile: {profile_s}{run_s}{dirty}  ·  keys: 1-4 tabs · o seed · n new · d destination · p profiles · e plan view · s save · i info · r reload · q quit ",
+        " keel {}  ·  profile: {profile_s}{run_s}{dirty} ",
         env!("CARGO_PKG_VERSION")
     );
     let status_line = Paragraph::new(Line::from(vec![Span::styled(
@@ -547,7 +550,8 @@ pub(crate) fn render_log(f: &mut Frame, st: &mut State, area: ratatui::layout::R
 
 /// Display rows one line occupies after `Paragraph` wrapping at `width`
 /// (border-adjusted content width). Empty lines count as one row.
-fn wrapped_rows(line: &ratatui::text::Line, width: usize) -> usize {
+/// (pub(crate): planview registers mouse hit rects against the same math.)
+pub(crate) fn wrapped_rows(line: &ratatui::text::Line, width: usize) -> usize {
     if width == 0 {
         return 1;
     }

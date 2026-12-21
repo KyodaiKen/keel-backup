@@ -289,6 +289,15 @@ pub(crate) struct State {
     pub(crate) pv_mode: PvMode,
     pub(crate) pv_edit: Option<PvEdit>,
     pub(crate) pv_borg_stage: Option<profile::BorgMethod>,
+    // TUI rework ③ feedback (Kyo 15:13): the responsive layout state —
+    // which page the view shows when the terminal is NARROW (0 = plan:
+    // profile + sources, 1 = options: destination/borg/engines/retention/
+    // env), the side-panel scroll for the wide-mode right panel, and the
+    // terminal width of the last render (0 = never rendered → treated as
+    // wide, so unrendered tests navigate the full list).
+    pub(crate) pv_page: u8,
+    pub(crate) pv_side_scroll: usize,
+    pub(crate) pv_last_w: u16,
     // run
     pub(crate) events: Vec<Line<'static>>,
     pub(crate) bars: BTreeMap<usize, (u64, u64)>,
@@ -430,6 +439,9 @@ impl State {
             pv_mode: PvMode::default(),
             pv_edit: None,
             pv_borg_stage: None,
+            pv_page: 0,
+            pv_side_scroll: 0,
+            pv_last_w: 0,
             // Plan tab first (Kyo, 2026-12-14): the plan is what users came
             // to see — capabilities stay one keypress away.
             tab: 1,
@@ -516,6 +528,7 @@ impl State {
         // profile being replaced too (③).
         self.pv_edit = None;
         self.pv_borg_stage = None;
+        self.pv_side_scroll = 0;
         let ref_owned = self.active_ref.clone();
         match profile::load(ref_owned.as_deref()) {
             Ok((pp, prof)) => {
