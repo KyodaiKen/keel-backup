@@ -92,6 +92,14 @@ pub(crate) fn select_row(st: &mut State, kind: RowKind, idx: usize) {
         }
         RowKind::PlanRow => crate::tui::planview::pv_select(st, idx),
         RowKind::PlanToggle => crate::tui::planview::pv_click_toggle(st, idx),
+        RowKind::Tab => {
+            // The bar only shows the SCOPE's tabs — idx is its position
+            // within that scope; map back to the absolute tab index.
+            let vis = crate::tui::state::scope_tabs(st.tab_scope);
+            if let Some(&t) = vis.get(idx) {
+                st.tab = t;
+            }
+        }
     }
 }
 

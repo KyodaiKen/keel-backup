@@ -1203,10 +1203,22 @@ fn render_view_content(f: &mut Frame, st: &mut State, area: Rect) {
             .constraints([Constraint::Percentage(54), Constraint::Percentage(46)])
             .split(area);
         // The focused panel gets the bright border (Kyo 15:32 — Tab flips
-        // the focus; the border is the "you are here" cue).
-        render_pv_panel(f, st, cols[0], &rows, &left, title, true, false, !st.pv_focus_side);
+        // the focus; the border is the "you are here" cue). Kyo 15:57: the
+        // "(press tab)" hint rides on the INACTIVE box — it names the switch
+        // Tab is about to perform.
+        let lt = if st.pv_focus_side {
+            format!("{title}(press tab) ")
+        } else {
+            title.to_string()
+        };
+        let rt = if st.pv_focus_side {
+            " options ".to_string()
+        } else {
+            " options (press tab) ".to_string()
+        };
+        render_pv_panel(f, st, cols[0], &rows, &left, &lt, true, false, !st.pv_focus_side);
         if !right.is_empty() {
-            render_pv_panel(f, st, cols[1], &rows, &right, " options ", false, true, st.pv_focus_side);
+            render_pv_panel(f, st, cols[1], &rows, &right, &rt, false, true, st.pv_focus_side);
         }
     }
 }
@@ -1410,10 +1422,11 @@ fn pv_row_line(
 ) -> Line<'static> {
     let prof = st.profile.as_ref().map(|(_, p)| p);
     match (row, prof) {
-        // Kyo 15:32: every group box advertises the panel/page switch —
-        // the hint stays mixed-case so the section title stays the shout.
+        // Kyo 15:57: the "(press tab)" hint MOVED — it now lives on the
+        // INACTIVE panel's block title (see render_view_content), so the
+        // headers stay clean shouts.
         (PvRow::Header(t), _) => Line::from(Span::styled(
-            format!("  {} (press tab) ", t.to_uppercase()),
+            format!("  {} ", t.to_uppercase()),
             Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
         )),
         (PvRow::Field { id }, Some(prof)) => {
@@ -2411,17 +2424,39 @@ sources:
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Every group box advertises the switch (Kyo 15:32: "add (press tab)
-    /// to each group box labels").
+    /// The "(press tab)" hint sits on the INACTIVE panel's title (Kyo
+    /// 15:57 — replaces the old per-header hints; the active box must NOT
+    /// advertise the switch away from itself).
     #[test]
-    fn group_boxes_advertise_press_tab() {
+    fn press_tab_hint_sits_on_inactive_panel() {
         let dir = tmp_dir("presstab");
         let pp = fixture(&dir);
         let mut st = State::new(Some(pp.display().to_string()));
+        st.pv_last_w = 120; // wide → two side panels
+        // Left focused → hint on the right (options) box only.
+        st.pv_focus_side = false;
         let all = render_text(&mut st, 120, 40);
-        assert!(all.contains("SOURCES (press tab)"), "got:\n{all}");
-        assert!(all.contains("DESTINATION (press tab)"), "got:\n{all}");
-        assert!(all.contains("RETENTION (press tab)"), "got:\n{all}");
+        assert!(
+            !all.contains("plan + options (press tab)"),
+            "active box must not carry the hint, got:\n{all}"
+        );
+        assert_eq!(
+            all.matches("options (press tab)").count(),
+            1,
+            "exactly the inactive box advertises Tab, got:\n{all}"
+        );
+        // Right focused → hint flips to the left (plan) box.
+        st.pv_focus_side = true;
+        let all = render_text(&mut st, 120, 40);
+        assert!(
+            all.contains("plan + options (press tab)"),
+            "inactive box must carry the hint, got:\n{all}"
+        );
+        assert_eq!(
+            all.matches("options (press tab)").count(),
+            1,
+            "the hint moved to the plan box, got:\n{all}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

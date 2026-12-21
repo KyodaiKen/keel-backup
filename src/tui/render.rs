@@ -1,7 +1,7 @@
 //! Drawing: the tab renderers (capabilities, profile, log — the plan tab
 //! lives in `plantab`), progress bars, and the shared style/wrap helpers.
 
-use ratatui::layout::{Constraint, Direction, Layout};
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph, Tabs};
@@ -50,7 +50,7 @@ pub(crate) fn render(f: &mut Frame, st: &mut State) {
     let vis = crate::tui::state::scope_tabs(st.tab_scope);
     let labels: Vec<&str> = vis.iter().map(|&i| TABS[i]).collect();
     let sel_pos = vis.iter().position(|&i| i == st.tab).unwrap_or(0);
-    let tabs = Tabs::new(labels).select(sel_pos).style(
+    let tabs = Tabs::new(labels.iter().copied()).select(sel_pos).style(
         Style::default()
             .fg(Color::DarkGray)
             .bg(Color::Reset),
@@ -70,52 +70,84 @@ pub(crate) fn render(f: &mut Frame, st: &mut State) {
     } else {
         0
     };
+    // Kyo 15:57: the two-line gap under the tab bar is GONE — the status
+    // bar moved UP to sit directly beneath the tabs (more visible: the
+    // UNSAVED badge no longer hides at the bottom), and the tabs chunk
+    // shrank to the one row the Tabs widget actually uses. The content
+    // gains those rows.
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(3),
-            Constraint::Min(8),
+            Constraint::Length(1), // tabs
+            Constraint::Length(1), // status bar (Kyo 15:57: up here)
+            Constraint::Min(8),    // content (+ every overlay)
             Constraint::Length(bars_h),
             Constraint::Length(msg_h),
-            Constraint::Length(1),
         ])
         .split(f.area());
 
     f.render_widget(tabs, chunks[0]);
 
+    // Kyo 15:57: the tab bar answers the mouse. The geometry mirrors
+    // ratatui's Tabs layout exactly: each tab = 1 space pad + title +
+    // 1 space pad (+ a `|` divider between tabs, which stays a dead zone).
+    // Hits only exist while no modal/overlay is up — the bar must never
+    // switch tabs through a dialog.
+    if !overlays_open(st) {
+        let mut x = chunks[0].x;
+        for (i, label) in labels.iter().enumerate() {
+            if x >= chunks[0].right() {
+                break;
+            }
+            let w = (label.chars().count() as u16 + 2).min(chunks[0].right() - x);
+            crate::tui::mouse::register(
+                &mut st.hits,
+                crate::tui::buttons::RowKind::Tab,
+                i,
+                Rect {
+                    x,
+                    y: chunks[0].y,
+                    width: w,
+                    height: 1,
+                },
+            );
+            x += label.chars().count() as u16 + 2 + u16::from(i + 1 < labels.len());
+        }
+    }
+
     // #05 (Kyo): the profile tab is gone — 4 tabs now (capabilities,
     // plan, backup, restore); profile editing lives in the `e` field editor
     // and the plan tab shows the profile's effects.
     match st.tab {
-        0 => render_caps(f, st, chunks[1]),
-        1 => crate::tui::planview::render_plan_view(f, st, chunks[1]),
-        2 => render_log(f, st, chunks[1]),
-        3 => crate::tui::restoretab::render_restore(f, st, chunks[1]),
+        0 => render_caps(f, st, chunks[2]),
+        1 => crate::tui::planview::render_plan_view(f, st, chunks[2]),
+        2 => render_log(f, st, chunks[2]),
+        3 => crate::tui::restoretab::render_restore(f, st, chunks[2]),
         _ => {}
     }
 
     if bars_h > 0 {
-        render_bars(f, st, chunks[2]);
+        render_bars(f, st, chunks[3]);
     }
 
     if msg_h > 0 {
-        let w = chunks[3].width.saturating_sub(3) as usize;
+        let w = chunks[4].width.saturating_sub(3) as usize;
         let text: String = st.msg.chars().take(w).collect();
         f.render_widget(
             Paragraph::new(Line::styled(
                 format!("   {text}"),
                 msg_style(st.running, st.run_done),
             )),
-            chunks[3],
+            chunks[4],
         );
     }
 
     if st.picker.is_some() {
-        render_picker(f, st, chunks[1]);
+        render_picker(f, st, chunks[2]);
     }
 
     if st.switcher.is_some() {
-        render_switcher(f, st, chunks[1]);
+        render_switcher(f, st, chunks[2]);
     }
 
     // Name prompt LAST among these: it can open while the field editor is
@@ -123,32 +155,32 @@ pub(crate) fn render(f: &mut Frame, st: &mut State) {
     // must sit ON TOP — drawing it first let the editor bury it (Kyo typed
     // the name blind, 2026-12-18).
     if st.field_editor.is_some() {
-        render_field_editor(f, st, chunks[1]);
+        render_field_editor(f, st, chunks[2]);
     }
     if st.name_prompt.is_some() {
-        render_name_prompt(f, st, chunks[1]);
+        render_name_prompt(f, st, chunks[2]);
     }
 
     if st.restore_prompt.is_some() {
-        crate::tui::restoretab::render_restore_prompt(f, st, chunks[1]);
+        crate::tui::restoretab::render_restore_prompt(f, st, chunks[2]);
     }
 
     // P9: the day-scan picker (backup-root scan results) — sits with the
     // prompt layer; only one of the two is ever open.
     if st.restore_scan.is_some() {
-        crate::tui::restoretab::scanpicker::render_scan_picker(f, st, chunks[1]);
+        crate::tui::restoretab::scanpicker::render_scan_picker(f, st, chunks[2]);
     }
 
     // Stage (g): the bare-metal disk picker — same layer family; it only
     // ever opens from the restore tab's Enter in bare-metal mode.
     if st.restore_disks.is_some() {
-        crate::tui::restoretab::disks::render_disk_picker(f, st, chunks[1]);
+        crate::tui::restoretab::disks::render_disk_picker(f, st, chunks[2]);
     }
 
     // P8 8e.2: the restore confirm overlay (what will run / what gets
     // skipped for lack of root / y·s·n keys) — on top of the prompt.
     if st.restore_confirm.is_some() {
-        crate::tui::restoretab::render_restore_confirm(f, st, chunks[1]);
+        crate::tui::restoretab::render_restore_confirm(f, st, chunks[2]);
     }
 
     // TUI rework 2026-12-21: the generic dialog sits on TOP of everything
@@ -162,7 +194,7 @@ pub(crate) fn render(f: &mut Frame, st: &mut State) {
     // topmost layer; its key block in `run.rs` owns q/Esc/^C so closing
     // always unmounts.
     if st.browse.is_some() {
-        crate::tui::restoretab::browse::render_browse(f, st, chunks[1]);
+        crate::tui::restoretab::browse::render_browse(f, st, chunks[2]);
     }
 
     let profile_s = match &st.profile {
@@ -192,9 +224,24 @@ pub(crate) fn render(f: &mut Frame, st: &mut State) {
         Style::default().fg(Color::White).bg(Color::Black).add_modifier(Modifier::BOLD),
     )]))
     .style(Style::default().bg(Color::DarkGray).fg(Color::White));
-    // LAST row: the bars + status-message lines above are possibly
-    // zero-height.
-    f.render_widget(status_line, chunks[4]);
+    // Kyo 15:57: rendered LAST but placed at the TOP (chunks[1]) — the
+    // status bar sits directly under the tab bar now.
+    f.render_widget(status_line, chunks[1]);
+}
+
+/// True while any modal/overlay owns the screen — the tab bar's mouse hits
+/// must not exist then (clicking through a dialog must not switch tabs).
+fn overlays_open(st: &State) -> bool {
+    st.dialog.is_some()
+        || st.picker.is_some()
+        || st.switcher.is_some()
+        || st.field_editor.is_some()
+        || st.name_prompt.is_some()
+        || st.restore_prompt.is_some()
+        || st.restore_scan.is_some()
+        || st.restore_disks.is_some()
+        || st.restore_confirm.is_some()
+        || st.browse.is_some()
 }
 
 /// Two-tier progress bars (keel #9): per-source bars (byte-weighted by the
@@ -742,4 +789,110 @@ mod tests {
         assert_eq!(wrapped_rows(&l("012345678901234567890"), 10), 3);
         assert_eq!(wrapped_rows(&l("abc"), 0), 1, "degenerate width = one row");
     }
+
+    /// Full-screen render helper (Kyo 15:57 regressions): the buffer as
+    /// per-row symbol strings. The menu is cleared by design — same as the
+    /// user sees after a menu pick.
+    fn screen_rows(st: &mut State, w: u16, h: u16) -> Vec<String> {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        st.menu = None;
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| render(f, st)).unwrap();
+        let buf = term.backend().buffer().clone();
+        (0..h)
+            .map(|y| {
+                (0..w)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// Kyo 15:57: the status bar sits DIRECTLY under the tab bar (row 1)
+    /// — the two-row gap is gone and the content starts at row 2.
+    #[test]
+    fn status_bar_sits_directly_under_tabs() {
+        let mut st = State::new(None);
+        let rows = screen_rows(&mut st, 120, 40);
+        assert!(rows[0].contains("capabilities"), "row0 = tab bar, got:\n{}", rows[0]);
+        assert!(rows[1].contains("keel"), "row1 = status bar, got:\n{}", rows[1]);
+        assert!(
+            !rows[2].trim().is_empty(),
+            "row2 = content (no gap left), got:\n{}",
+            rows[2]
+        );
+    }
+
+    /// Kyo 15:57: the tab bar answers the mouse — a click switches tab
+    /// (the scoped hit index maps back through `scope_tabs`).
+    #[test]
+    fn tab_click_switches_tab() {
+        let mut st = State::new(None);
+        let _ = screen_rows(&mut st, 120, 40); // draws + registers the hits
+        // " capabilities " = 14 chars + 2 pads + 1 divider → " plan+options "
+        // starts at 17 (16 wide) + 1 divider → " backup " starts at x=34.
+        crate::tui::mouse::mouse_down(&mut st, 35, 0);
+        assert_eq!(st.tab, 2, "click on the ' backup ' tab");
+        crate::tui::mouse::mouse_down(&mut st, 3, 0);
+        assert_eq!(st.tab, 0, "click on the first tab");
+    }
+
+    /// Kyo 15:57: with a dialog open the tab bar must NOT be clickable —
+    /// no switching tabs through the modal.
+    #[test]
+    fn tabs_dead_while_dialog_open() {
+        let mut st = State::new(None);
+        crate::tui::dialogs::open(
+            &mut st,
+            crate::tui::dialogs::DialogState::confirm(
+                "Quit?",
+                &["A running backup will be aborted."],
+                &[("Abort the backup", "abort"), ("Go back", "close")],
+            ),
+        );
+        let _ = screen_rows(&mut st, 120, 40);
+        assert!(
+            !st.hits
+                .rows
+                .iter()
+                .any(|r| r.kind == crate::tui::buttons::RowKind::Tab),
+            "no tab hits may exist behind a dialog"
+        );
+        let before = st.tab;
+        crate::tui::mouse::mouse_down(&mut st, 35, 0);
+        assert_eq!(st.tab, before, "tab unchanged while the dialog is open");
+    }
+
+    /// Kyo 15:57 field report: the save-warning's buttons rendered BELOW
+    /// the bottom border (the frame-height formula forgot the choice rows
+    /// and the bar's padding row). The buttons must sit INSIDE the frame.
+    #[test]
+    fn save_warning_buttons_fit_inside_frame() {
+        let mut st = State::new(None);
+        st.tab = 1;
+        crate::tui::planview::pv_esc_guard(&mut st, "menu");
+        let rows = screen_rows(&mut st, 120, 40);
+        let title_y = rows
+            .iter()
+            .position(|r| r.contains("Unsaved profile changes"))
+            .expect("dialog title row");
+        let left_x = rows[title_y].chars().position(|c| c == '┌').expect("top-left corner");
+        // First row below the title whose left corner is `└` = the dialog's
+        // bottom border (the dialog draws OVER the content, so its own
+        // corners win at that x).
+        let bot_y = rows[title_y + 1..]
+            .iter()
+            .position(|r| r.chars().nth(left_x) == Some('└'))
+            .map(|i| title_y + 1 + i)
+            .expect("bottom border");
+        // The LAST "Save changes" row is the button (the first is the
+        // choice line with the ▸ marker).
+        let btn_y = rows.iter().rposition(|r| r.contains("Save changes")).expect("button");
+        assert!(
+            title_y < btn_y && btn_y < bot_y,
+            "button row {btn_y} must sit inside the frame ({title_y}..{bot_y})"
+        );
+    }
 }
+

@@ -175,15 +175,9 @@ pub(crate) fn render_dialog(f: &mut Frame, st: &mut State, area: Rect) {
         .iter()
         .map(|b| button_width(&button_text(&b.label, b.key)))
         .collect();
-    let bar_rows = if widths.is_empty() { 1 } else { wrap_buttons(&widths, inner_w).len().max(1) };
-    let bar_h = if widths.is_empty() {
-        0
-    } else {
-        (bar_rows as u16) * 3 + bar_rows.saturating_sub(1) as u16
-    };
 
-    // Modal height: borders + body + gap + button bar. Width: the widest
-    // of body/choices, clamped to the screen.
+    // Modal height: borders + body + choice rows + gap + button bar. Width:
+    // the widest of body/choices, clamped to the screen.
     let content_w = d
         .body
         .iter()
@@ -194,7 +188,20 @@ pub(crate) fn render_dialog(f: &mut Frame, st: &mut State, area: Rect) {
         .unwrap_or(20)
         .min(inner_w);
     let mw = content_w + 2;
-    let mh = body_lines as u16 + 1 + bar_h + 2;
+    // The bar draws at `mw - 2` (= content_w) — wrap at THAT width, not the
+    // screen-derived inner_w, or bar_h underestimates whenever the modal is
+    // narrower than the clamp and the buttons overflow the frame.
+    let bar_rows = if widths.is_empty() { 0 } else { wrap_buttons(&widths, content_w).len().max(1) };
+    let bar_h = if widths.is_empty() {
+        0
+    } else {
+        (bar_rows as u16) * 3 + bar_rows.saturating_sub(1) as u16
+    };
+    // Kyo 15:57 field report: the save-warning's buttons rendered BELOW the
+    // bottom border. The old formula (`body + 1 + bar_h + 2`) forgot the `n`
+    // choice rows AND the bar's +1 padding row. Full stack: top border (1) +
+    // body + choices (n) + gap (1) + bar (bar_h + 1) + bottom border (1).
+    let mh = 2 + body_lines as u16 + n as u16 + if btns.is_empty() { 0 } else { bar_h + 2 };
     let parea = Rect {
         x: area.x + area.width.saturating_sub(mw) / 2,
         y: area.y + area.height.saturating_sub(mh) / 2,

@@ -106,6 +106,10 @@ pub(crate) enum RowKind {
     /// The CHECKBOX sub-area of a planview source/method row — a click
     /// there selects AND flips the checkbox (Kyo 15:13).
     PlanToggle,
+    /// The tab bar (render.rs) — click switches tab (Kyo 15:57). The idx is
+    /// the position WITHIN the scoped bar; the handler maps it back through
+    /// `scope_tabs`.
+    Tab,
 }
 
 /// The per-frame hit registry: buttons + rows drawn this frame, plus the
