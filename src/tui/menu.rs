@@ -236,13 +236,19 @@ pub(crate) fn activate_index(st: &mut State, idx: usize) {
         "manage" => {
             st.menu = None;
             st.tab_scope = TabScope::Plans;
-            st.tab = scope_tabs(TabScope::Plans)[0];
-            crate::tui::profiles::open_switcher(st);
+            // ③ (concept 2026-12-21): manage lands directly in the
+            // consolidated plan+options view in Manage mode — no switcher
+            // first ([Switch (p)] is a button/`p` inside the view).
+            st.pv_mode = crate::tui::planview::PvMode::Manage;
+            st.tab = 1;
         }
         "start" => {
             st.menu = None;
             st.tab_scope = TabScope::Backup;
-            st.tab = scope_tabs(TabScope::Backup)[0]; // the plan tab: pick + run
+            // ③: start lands in the SAME view in Run mode — the ▶ Run
+            // action lives right there (confirm + elevation on the log).
+            st.pv_mode = crate::tui::planview::PvMode::Run;
+            st.tab = 1;
         }
         "restore" => {
             st.menu = None;
@@ -498,10 +504,31 @@ mod tests {
             .unwrap();
         activate_index(&mut st, idx);
         assert!(st.menu.is_none());
+        // ③: start lands in the consolidated view in RUN mode.
         assert_eq!(st.tab, 1);
+        assert_eq!(st.pv_mode, crate::tui::planview::PvMode::Run);
         // Kyo 14:14: the selection scopes the tab bar.
         assert_eq!(st.tab_scope, TabScope::Backup);
         assert_eq!(scope_tabs(st.tab_scope), &[1, 2]);
+    }
+
+    #[test]
+    fn manage_entry_lands_on_the_view_in_manage_mode() {
+        let mut st = State::new(None);
+        st.menu = Some(MenuState::new());
+        let idx = st
+            .menu
+            .as_ref()
+            .unwrap()
+            .entries
+            .iter()
+            .position(|e| e.cmd == "manage")
+            .unwrap();
+        activate_index(&mut st, idx);
+        assert!(st.menu.is_none());
+        assert_eq!(st.tab, 1);
+        assert_eq!(st.pv_mode, crate::tui::planview::PvMode::Manage);
+        assert_eq!(st.tab_scope, TabScope::Plans);
     }
 
     #[test]

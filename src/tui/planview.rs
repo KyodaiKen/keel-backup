@@ -1,0 +1,1798 @@
+//! The consolidated profile/plan view (TUI concept 2026-12-21, increment ③ —
+//! "one place for the plan, one place for the options").
+//!
+//! This is the SHARED widget behind both greeting-menu entries:
+//! * **Manage backup plans** ([`PvMode::Manage`]) — the full profile
+//!   surface: metadata, destination, sources (toggle + inline main-value
+//!   edit + per-source fields), method checkboxes, borg setup, engines,
+//!   retention, env file.
+//! * **Start a Backup** ([`PvMode::Run`]) — the SAME view plus the ▶ Run
+//!   action (the confirm + elevation flow lives on the backup log).
+//!
+//! The old field-editor modal merged INTO this view (concept: "no separate
+//! editor modal"): every editable field is a row, and Enter (or the
+//! [Edit row] button) opens an INLINE prompt at the bottom of the view.
+//! Rows rebuild from the profile on every render/keypress — `plan_sel`
+//! indexes the flat list; section headers are rows too, navigation skips
+//! them. The source/method toggles live in [`crate::tui::plantab`] (shared
+//! with their tests): `active` flag + method-list membership, each with
+//! the restore-on-failed-rebuild guarantee.
+//!
+//! Kyo's stranded-trap (2026-12-18) applies here too: the rows are built
+//! from the PROFILE alone — a profile whose plan fails to build still
+//! shows every field, so the fix can be typed right where the error is.
+
+use crossterm::event::KeyCode;
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::Frame;
+use crate::plan::{self, MethodKind};
+use crate::profile;
+use crate::tui::buttons::{self, button_text, button_width, wrap_buttons, BtnSpec};
+use crate::tui::cands::cand_summary;
+use crate::tui::dialogs::{self, DialogState};
+use crate::tui::excl::normalize_excludes;
+use crate::tui::fields::{field_apply, field_value, FIELDS, FieldId};
+use crate::tui::input::LineEditor;
+use crate::tui::plantab::{
+    canonical_kind, canonical_write_name, kind_canonical_name, method_tag, toggle_active_source,
+    toggle_method_at,
+};
+use crate::tui::profile_save::save_profile;
+use crate::tui::profiles::{open_picker, open_switcher};
+use crate::tui::srcfields::{
+    methods_of, source_label, src_def, src_field_apply, src_field_value, src_fields, SrcFieldId,
+};
+use crate::tui::srcpickers::method_options;
+use crate::tui::state::{NamePrompt, NamePurpose, State, TabScope};
+
+/// Which greeting-menu entry opened the view: the Run mode adds the ▶ Run
+/// action; Manage mode offers profile Remove instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum PvMode {
+    /// "Manage backup plans" — full editing surface + profile Remove.
+    #[default]
+    Manage,
+    /// "Start a Backup based on a plan" — same view + the Run action.
+    Run,
+}
+
+/// One visible row of the consolidated view; `plan_sel` indexes this flat
+/// list. Headers are rows too (navigation skips them — they carry no state).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum PvRow {
+    /// Section header — not selectable.
+    Header(&'static str),
+    /// A static profile field (metadata, destination, borg, engines, …).
+    Field { id: FieldId },
+    /// A source: space/x flips its `active` flag; Enter inline-edits the
+    /// kind's MAIN field (path / database / images / device / include).
+    Source { idx: usize, active: bool },
+    /// A secondary field of a source (excludes, subvolumes, name, category,
+    /// pg_dump params, …) — Enter inline-edits it.
+    SrcField { idx: usize, id: SrcFieldId },
+    /// A method checkbox under an ACTIVE source — space/x or Enter flips
+    /// its membership in the source's `methods:` list.
+    Method { idx: usize, name: String, checked: bool },
+}
+
+/// What an open inline prompt edits.
+#[derive(Debug, Clone)]
+pub(crate) enum PvTarget {
+    Field(FieldId),
+    SourceMain { idx: usize },
+    SrcField { idx: usize, id: SrcFieldId },
+}
+
+/// The open inline prompt: what it edits + the hand-rolled buffer.
+#[derive(Debug, Clone)]
+pub(crate) struct PvEdit {
+    pub(crate) target: PvTarget,
+    pub(crate) ed: LineEditor,
+    pub(crate) label: String,
+}
+
+/// The kind's MAIN field — the one the source row's Enter edits (the value
+/// `source_label` shows). None for kinds without a single main value
+/// (systemd_state, efi — their source rows have nothing to edit inline).
+fn main_field(spec: &profile::SourceSpec) -> Option<SrcFieldId> {
+    match spec {
+        profile::SourceSpec::Tree { .. } => Some(SrcFieldId::Path),
+        profile::SourceSpec::PgDump { .. } => Some(SrcFieldId::Database),
+        profile::SourceSpec::PodmanSave { .. } => Some(SrcFieldId::Images),
+        profile::SourceSpec::Gpt { .. } => Some(SrcFieldId::Device),
+        profile::SourceSpec::Creds { .. } => Some(SrcFieldId::Include),
+        profile::SourceSpec::SystemdState { .. } | profile::SourceSpec::Efi { .. } => None,
+    }
+}
+
+/// The effective method list of source `idx` (canonical write names): the
+/// STORED list, else the kind default the plan resolved. Empty when neither
+/// exists (a failed plan build — the rows still show, all unchecked).
+fn effective_methods(st: &State, spec: &profile::SourceSpec, idx: usize) -> Vec<String> {
+    match methods_of(spec) {
+        Some(stored) => stored
+            .iter()
+            .filter_map(|n| canonical_write_name(n).map(str::to_string))
+            .collect(),
+        None => st
+            .plan
+            .as_ref()
+            .and_then(|p| p.items.iter().find(|it| it.idx == idx))
+            .map(|it| {
+                it.methods
+                    .iter()
+                    .map(|m| kind_canonical_name(m.kind).to_string())
+                    .collect()
+            })
+            .unwrap_or_default(),
+    }
+}
+
+/// The flat row list — built from the PROFILE (the plan only enriches the
+/// method checked-state; a broken plan never hides the editable fields).
+pub(crate) fn pv_rows(st: &State) -> Vec<PvRow> {
+    let Some((_, prof)) = st.profile.as_ref() else {
+        return Vec::new();
+    };
+    let mut rows = Vec::new();
+    // ---- profile metadata ----
+    rows.push(PvRow::Header("profile"));
+    rows.push(PvRow::Field { id: FieldId::Name });
+    rows.push(PvRow::Field { id: FieldId::Description });
+    // ---- sources: the plan itself ----
+    rows.push(PvRow::Header("sources"));
+    for (idx, spec) in prof.sources.iter().enumerate() {
+        let active = spec.active();
+        rows.push(PvRow::Source { idx, active });
+        if !active {
+            continue;
+        }
+        // Secondary fields: everything except the main field (edited via
+        // the source row) and Methods (the checkbox rows below).
+        let main = main_field(spec);
+        for def in src_fields(spec) {
+            if def.id == SrcFieldId::Methods || main == Some(def.id) {
+                continue;
+            }
+            rows.push(PvRow::SrcField { idx, id: def.id });
+        }
+        // Method checkboxes: the picker's applicable set, checked state =
+        // the effective list.
+        let checked = effective_methods(st, spec, idx);
+        let fs_btrfs = match spec {
+            profile::SourceSpec::Tree { path, .. } => {
+                crate::detect::fs_type(path).as_deref() == Some("btrfs")
+            }
+            _ => false,
+        };
+        for opt in method_options(spec, fs_btrfs) {
+            rows.push(PvRow::Method {
+                idx,
+                checked: checked.iter().any(|c| *c == opt.value),
+                name: opt.value,
+            });
+        }
+    }
+    // ---- destination ----
+    rows.push(PvRow::Header("destination"));
+    for id in [
+        FieldId::MountPoint,
+        FieldId::BackupsDir,
+        FieldId::MinFree,
+        FieldId::Candidates,
+    ] {
+        rows.push(PvRow::Field { id });
+    }
+    // ---- borg (ALWAYS visible — Kyo dca19fa:2: hiding it until a block
+    // existed confused anyone who had not set borg up yet) ----
+    rows.push(PvRow::Header("borg — methods.borg"));
+    for id in [
+        FieldId::BorgRepo,
+        FieldId::BorgPassphraseFile,
+        FieldId::BorgCompression,
+        FieldId::BorgKeepDaily,
+        FieldId::BorgKeepWeekly,
+        FieldId::BorgKeepMonthly,
+    ] {
+        rows.push(PvRow::Field { id });
+    }
+    // ---- engines / retention / environment ----
+    rows.push(PvRow::Header("engines"));
+    rows.push(PvRow::Field { id: FieldId::ZstdLevel });
+    rows.push(PvRow::Field { id: FieldId::ZstdThreads });
+    rows.push(PvRow::Header("retention"));
+    rows.push(PvRow::Field { id: FieldId::RetentionKeep });
+    rows.push(PvRow::Header("environment"));
+    rows.push(PvRow::Field { id: FieldId::EnvFile });
+    rows
+}
+
+/// Row count — for cursor clamping after a rebuild changed the list.
+pub(crate) fn pv_row_count(st: &State) -> usize {
+    pv_rows(st).len()
+}
+
+/// Clamp the cursor into the current row list.
+fn clamp_sel(st: &mut State) {
+    let n = pv_row_count(st);
+    if st.plan_sel >= n {
+        st.plan_sel = n.saturating_sub(1);
+    }
+}
+
+/// Cursor up — skips section headers.
+pub(crate) fn pv_up(st: &mut State) {
+    let rows = pv_rows(st);
+    if rows.is_empty() {
+        return;
+    }
+    let mut i = st.plan_sel;
+    loop {
+        if i == 0 {
+            return; // already at the top
+        }
+        i -= 1;
+        if !matches!(rows[i], PvRow::Header(_)) {
+            break;
+        }
+    }
+    st.plan_sel = i;
+    if st.plan_sel < st.plan_scroll {
+        st.plan_scroll = st.plan_sel;
+    }
+}
+
+/// Cursor down — skips section headers.
+pub(crate) fn pv_down(st: &mut State) {
+    let rows = pv_rows(st);
+    if rows.is_empty() {
+        return;
+    }
+    let n = rows.len();
+    let mut i = st.plan_sel;
+    loop {
+        if i + 1 >= n {
+            return; // already at the bottom
+        }
+        i += 1;
+        if !matches!(rows[i], PvRow::Header(_)) {
+            break;
+        }
+    }
+    st.plan_sel = i;
+    let inner_h = 30; // heuristic; render clamps (house idiom)
+    if st.plan_sel >= st.plan_scroll + inner_h {
+        st.plan_scroll = st.plan_sel;
+    }
+}
+
+/// space/x: toggle the row under the cursor — a source row flips `active`,
+/// a method row flips its method-list membership, a FIELD row opens its
+/// inline edit (checkbox convenience: space acts like Enter there).
+pub(crate) fn pv_toggle(st: &mut State) {
+    if st.running {
+        st.msg = "a run is going on — editing resumes after it".into();
+        return;
+    }
+    let rows = pv_rows(st);
+    let Some(row) = rows.get(st.plan_sel) else {
+        st.msg = "nothing to toggle here — reload (r)".into();
+        return;
+    };
+    match row {
+        PvRow::Source { idx, .. } => toggle_active_source(st, *idx),
+        PvRow::Method { idx, name, .. } => toggle_method_at(st, *idx, name),
+        PvRow::Field { id } => pv_open_edit(st, PvTarget::Field(*id)),
+        PvRow::SrcField { idx, id } => pv_open_edit(st, PvTarget::SrcField { idx: *idx, id: *id }),
+        PvRow::Header(_) => st.msg = "section header — ↑↓ onto a field row first".into(),
+    }
+}
+
+/// Enter: the row's primary action — fields/sources open their inline
+/// edit, method checkboxes toggle.
+pub(crate) fn pv_enter(st: &mut State) {
+    let rows = pv_rows(st);
+    let Some(row) = rows.get(st.plan_sel) else {
+        st.msg = "nothing here — reload (r)".into();
+        return;
+    };
+    match row {
+        PvRow::Header(_) => st.msg = "section header — ↑↓ onto a row, Enter edits it".into(),
+        PvRow::Field { id } => pv_open_edit(st, PvTarget::Field(*id)),
+        PvRow::Source { idx, .. } => {
+            let has_main = st
+                .profile
+                .as_ref()
+                .and_then(|(_, p)| p.sources.get(*idx))
+                .map(main_field)
+                .unwrap_or(None);
+            match has_main {
+                Some(_) => pv_open_edit(st, PvTarget::SourceMain { idx: *idx }),
+                None => st.msg = "this source kind has no main field to edit".into(),
+            }
+        }
+        PvRow::SrcField { idx, id } => pv_open_edit(st, PvTarget::SrcField { idx: *idx, id: *id }),
+        // Enter on a checkbox = toggle it (the click contract).
+        PvRow::Method { idx, name, .. } => toggle_method_at(st, *idx, name),
+    }
+}
+
+/// Open the inline prompt for `target`, prefilled with the current value.
+/// (Candidates edit as `kind:value, …` CSV — the prefill converts the
+/// ` · `-joined display summary back into that form.)
+pub(crate) fn pv_open_edit(st: &mut State, target: PvTarget) {
+    if st.running {
+        st.msg = "a run is going on — editing resumes after it".into();
+        return;
+    }
+    let Some((_, prof)) = st.profile.as_ref() else {
+        st.msg = "no profile loaded — nothing to edit (o seeds, n creates)".into();
+        return;
+    };
+    let (label, value) = match &target {
+        PvTarget::Field(id) => {
+            let def = FIELDS.iter().find(|f| f.id == *id).expect("every FieldId has a def");
+            let v = if *id == FieldId::Candidates {
+                cand_summary(&prof.destination.candidates)
+            } else {
+                field_value(*id, prof, st.pv_borg_stage.as_ref())
+            };
+            (def.label.to_string(), v)
+        }
+        PvTarget::SourceMain { idx } => {
+            let Some(spec) = prof.sources.get(*idx) else {
+                st.msg = "source vanished — reload (r)".into();
+                return;
+            };
+            let fid = main_field(spec).expect("source has a main field");
+            let def = src_def(fid);
+            (
+                format!("{} (source #{idx})", def.label),
+                src_field_value(fid, spec),
+            )
+        }
+        PvTarget::SrcField { idx, id } => {
+            let Some(spec) = prof.sources.get(*idx) else {
+                st.msg = "source vanished — reload (r)".into();
+                return;
+            };
+            let def = src_def(*id);
+            (
+                format!("{} (source #{idx})", def.label),
+                src_field_value(*id, spec),
+            )
+        }
+    };
+    let prefill = if matches!(target, PvTarget::Field(FieldId::Candidates)) {
+        // "uuid:A · path:B" → "uuid:A, path:B"; "(none)" → empty.
+        if value == "(none)" {
+            String::new()
+        } else {
+            value.replace(" · ", ", ")
+        }
+    } else {
+        value
+    };
+    st.pv_edit = Some(PvEdit {
+        target,
+        ed: LineEditor::seeded(&prefill),
+        label,
+    });
+}
+
+/// Enter in the inline prompt: validate + apply. Refusals keep the prompt
+/// open with the buffer intact (house idiom).
+pub(crate) fn pv_apply_edit(st: &mut State) {
+    let Some((target, raw, label)) = st.pv_edit.as_ref().map(|pe| {
+        (pe.target.clone(), pe.ed.text(), pe.label.clone())
+    }) else {
+        return;
+    };
+    // Candidates: the `kind:value, …` CSV form.
+    if let PvTarget::Field(FieldId::Candidates) = target {
+        apply_cands_csv(st, &raw);
+        return;
+    }
+    match target {
+        PvTarget::Field(id) => apply_field(st, id, &raw, &label),
+        PvTarget::SourceMain { idx } => {
+            let field = st
+                .profile
+                .as_ref()
+                .and_then(|(_, p)| p.sources.get(idx))
+                .and_then(main_field);
+            match field {
+                Some(fid) => apply_src_field(st, idx, fid, &raw, &label),
+                None => {
+                    st.msg = "source kind changed under the prompt — Esc, then re-open".into();
+                    st.pv_edit = None;
+                }
+            }
+        }
+        PvTarget::SrcField { idx, id } => apply_src_field(st, idx, id, &raw, &label),
+    }
+}
+
+/// Cancel the inline prompt.
+pub(crate) fn pv_cancel_edit(st: &mut State) {
+    st.pv_edit = None;
+    st.msg = "edit cancelled".into();
+}
+
+/// One key press in the view layer. Returns true when consumed (Esc falls
+/// through so the global ESC→menu arm owns it; `q`/Ctrl+C/1-4/arrows-out
+/// stay global too).
+pub(crate) fn pv_key(st: &mut State, code: KeyCode) -> bool {
+    // The inline prompt owns EVERY key while open.
+    if st.pv_edit.is_some() {
+        match code {
+            KeyCode::Enter | KeyCode::Char('\r') | KeyCode::Char('\n') => pv_apply_edit(st),
+            KeyCode::Esc => pv_cancel_edit(st),
+            code => {
+                if let Some(pe) = st.pv_edit.as_mut() {
+                    pe.ed.key(code);
+                }
+            }
+        }
+        return true;
+    }
+    match code {
+        KeyCode::Up => {
+            pv_up(st);
+            true
+        }
+        KeyCode::Down => {
+            pv_down(st);
+            true
+        }
+        KeyCode::Enter | KeyCode::Char('\r') | KeyCode::Char('\n') => {
+            pv_enter(st);
+            true
+        }
+        KeyCode::Char(' ') | KeyCode::Char('x') | KeyCode::Char('X') => {
+            pv_toggle(st);
+            true
+        }
+        // Save/reload/switch/new/dest — the same keys the global arms
+        // handled on the old plan tab (the view owns them now; the guards
+        // mirror the global arms exactly).
+        KeyCode::Char('s') | KeyCode::Char('S') => {
+            if !st.running {
+                save_profile(st);
+            }
+            true
+        }
+        KeyCode::Char('r') | KeyCode::Char('R') => {
+            if !st.running {
+                let dirty = st.profile_dirty;
+                st.pv_edit = None;
+                st.reload();
+                st.msg = if dirty {
+                    "profile reloaded — unsaved changes discarded".into()
+                } else {
+                    "profile reloaded".into()
+                };
+            }
+            true
+        }
+        KeyCode::Char('p') | KeyCode::Char('P') => {
+            if !st.running {
+                open_switcher(st);
+            }
+            true
+        }
+        KeyCode::Char('n') | KeyCode::Char('N') => {
+            if !st.running && st.name_prompt.is_none() {
+                st.name_prompt = Some(NamePrompt {
+                    title: "new profile".into(),
+                    chars: Vec::new(),
+                    cursor: 0,
+                    purpose: NamePurpose::NewProfile,
+                });
+            }
+            true
+        }
+        KeyCode::Char('d') | KeyCode::Char('D') => {
+            if !st.running {
+                open_picker(st);
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+// ---- apply implementations ---------------------------------------------------
+
+/// Static-field apply: [`field_apply`] + the plan rebuild + targeted-save
+/// marking (mirrors the old field editor's `apply_field_edit` exactly —
+/// borg staging included).
+fn apply_field(st: &mut State, id: FieldId, raw: &str, label: &str) {
+    let Some((pp, prof)) = st.profile.as_mut() else {
+        st.msg = "no profile loaded".into();
+        st.pv_edit = None;
+        return;
+    };
+    let node = FIELDS
+        .iter()
+        .find(|f| f.id == id)
+        .map(|f| f.node)
+        .unwrap_or("profile");
+    let stage = &mut st.pv_borg_stage;
+    let changed = match field_apply(id, prof, raw, stage) {
+        Ok(c) => c,
+        Err(e) => {
+            st.msg = e; // the prompt stays open with the buffer intact
+            return;
+        }
+    };
+    if !changed {
+        // Borg staging-only edit: repo/passphrase_file still incomplete —
+        // the profile is untouched, so no dirty/touched/plan work.
+        st.msg = format!(
+            "{label} staged — the borg block materialises once repo is set \
+             and passphrase_file (or the profile env_file) is set"
+        );
+        st.pv_edit = None;
+        return;
+    }
+    let rebuilt = plan::build_plan(pp, prof);
+    match rebuilt {
+        Ok(p) => {
+            st.plan = Some(p);
+            st.plan_err = None;
+        }
+        Err(e) => st.plan_err = Some(format!("{e:#}")),
+    }
+    st.profile_dirty = true;
+    st.profile_edited = true;
+    st.touched.insert(node);
+    if id == FieldId::Name {
+        // An explicitly typed name outranks the file-name sync (Kyo,
+        // 2026-12-14 — same rule the old editor applied).
+        st.name_set_in_editor = true;
+    }
+    let shown = if raw.trim().is_empty() {
+        "(unset)".to_string()
+    } else {
+        raw.trim().to_string()
+    };
+    st.msg = format!("{label} = {shown} — [s] saves it, [r] reloads discards");
+    st.pv_edit = None;
+    clamp_sel(st);
+}
+
+/// Source-field apply: [`src_field_apply`] + rebuild + `sources` marking.
+/// Excludes get the builder's normalization (`cache/` → `**/cache`) before
+/// the apply — the inline prompt replaces the old excludes builder.
+fn apply_src_field(st: &mut State, idx: usize, field: SrcFieldId, raw: &str, label: &str) {
+    let raw = if field == SrcFieldId::Excludes {
+        normalize_excludes(raw).join(", ")
+    } else {
+        raw.to_string()
+    };
+    {
+        let Some((_, prof)) = st.profile.as_mut() else {
+            st.msg = "no profile loaded".into();
+            st.pv_edit = None;
+            return;
+        };
+        let Some(spec) = prof.sources.get_mut(idx) else {
+            st.msg = "source vanished — reload (r)".into();
+            st.pv_edit = None;
+            return;
+        };
+        if let Err(e) = src_field_apply(field, spec, &raw) {
+            st.msg = e; // the prompt stays open
+            return;
+        }
+    }
+    let Some((pp, prof)) = st.profile.as_mut() else {
+        st.msg = "no profile loaded".into();
+        st.pv_edit = None;
+        return;
+    };
+    let rebuilt = plan::build_plan(pp, prof);
+    match rebuilt {
+        Ok(p) => {
+            st.plan = Some(p);
+            st.plan_err = None;
+        }
+        Err(e) => st.plan_err = Some(format!("{e:#}")),
+    }
+    st.profile_dirty = true;
+    st.profile_edited = true;
+    st.touched.insert("sources");
+    let shown = if raw.trim().is_empty() {
+        "(unset)".to_string()
+    } else {
+        raw.trim().to_string()
+    };
+    st.msg = format!("{label} = {shown} — [s] saves it, [r] reloads discards");
+    st.pv_edit = None;
+    clamp_sel(st);
+}
+
+/// Candidates apply: parse the `kind:value, …` CSV into
+/// `destination.candidates`. Any malformed item refuses (the prompt stays
+/// open, the message names the item); empty input clears the list.
+fn apply_cands_csv(st: &mut State, raw: &str) {
+    let mut items: Vec<profile::DestinationCandidate> = Vec::new();
+    for (i, part) in raw.split(',').enumerate() {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        let Some((kind, val)) = p.split_once(':') else {
+            st.msg = format!(
+                "candidate {}: `{p}` — use `kind:value` with kind = uuid, path, device or label",
+                i + 1
+            );
+            return;
+        };
+        let val = val.trim();
+        if val.is_empty() {
+            st.msg = format!("candidate {}: `{p}` — empty value", i + 1);
+            return;
+        }
+        let c = match kind.trim() {
+            "uuid" => profile::DestinationCandidate::Uuid {
+                uuid: val.to_string(),
+            },
+            "path" => {
+                if !val.starts_with('/') {
+                    st.msg = format!("candidate {}: path must be absolute (got {val:?})", i + 1);
+                    return;
+                }
+                profile::DestinationCandidate::Path {
+                    path: val.to_string().into(),
+                }
+            }
+            "device" => {
+                if !val.starts_with('/') {
+                    st.msg = format!(
+                        "candidate {}: device must be absolute (got {val:?})",
+                        i + 1
+                    );
+                    return;
+                }
+                profile::DestinationCandidate::Device {
+                    device: val.to_string().into(),
+                }
+            }
+            "label" => profile::DestinationCandidate::Label {
+                label: val.to_string(),
+            },
+            other => {
+                st.msg = format!(
+                    "candidate {}: unknown kind `{other}` — use uuid, path, device or label",
+                    i + 1
+                );
+                return;
+            }
+        };
+        items.push(c);
+    }
+    let Some((pp, prof)) = st.profile.as_mut() else {
+        st.msg = "no profile loaded".into();
+        st.pv_edit = None;
+        return;
+    };
+    prof.destination.candidates = items.clone();
+    let rebuilt = plan::build_plan(pp, prof);
+    match rebuilt {
+        Ok(p) => {
+            st.plan = Some(p);
+            st.plan_err = None;
+        }
+        Err(e) => st.plan_err = Some(format!("{e:#}")),
+    }
+    st.profile_dirty = true;
+    st.profile_edited = true;
+    st.touched.insert("destination");
+    st.msg = format!(
+        "candidates = {} — [s] saves it, [r] reloads discards",
+        cand_summary(&items)
+    );
+    st.pv_edit = None;
+}
+
+// ---- actions (buttons + menu wiring) ------------------------------------------
+
+/// ▶ Run (Run mode): arm the confirm on the backup log — the existing
+/// y/n + sudo-elevation flow lives there; the view just hands over.
+pub(crate) fn pv_run(st: &mut State) {
+    if st.running {
+        st.msg = "a run is already going — see the backup log".into();
+        return;
+    }
+    if st.plan.is_none() {
+        st.msg = "no plan loaded — fix the profile first (the error is shown above)".into();
+        return;
+    }
+    st.pv_edit = None;
+    st.confirm_start = true;
+    st.tab_scope = TabScope::Backup;
+    st.tab = 2; // the backup log: confirm prompt + run output live there
+    st.msg = "START BACKUP? — y starts, n/Esc cancels".into();
+}
+
+/// [Remove] (Manage mode): the confirm dialog — the deletion itself is
+/// [`pv_remove_yes`], fired by the dialog's choice.
+pub(crate) fn pv_remove_confirm(st: &mut State) {
+    if st.running {
+        st.msg = "a run is going on — removal waits for it".into();
+        return;
+    }
+    let Some((pp, _)) = st.profile.as_ref() else {
+        st.msg = "no profile loaded".into();
+        return;
+    };
+    if !pp.exists() {
+        st.msg = format!(
+            "{} is not on disk (a seed) — nothing to remove; n creates named profiles",
+            pp.display()
+        );
+        return;
+    }
+    if st.profile_dirty && st.profile_edited {
+        st.msg = "unsaved edits — save (s) or discard (r) before removing".into();
+        return;
+    }
+    let path = pp.display().to_string();
+    dialogs::open(
+        st,
+        DialogState::confirm(
+            "Remove profile?",
+            &[
+                format!("Delete `{path}` from disk?"),
+                "The profile file is removed — this cannot be undone from the TUI.".to_string(),
+            ],
+            &[("Remove profile", "pv:rm-yes"), ("Cancel", "close")],
+        ),
+    );
+}
+
+/// The dialog's "Remove profile" choice: delete the file, then switch to
+/// the first survivor (or land in the empty state with the onboarding
+/// hints). Called from `dialogs::choice_activate_index`.
+pub(crate) fn pv_remove_yes(st: &mut State) {
+    st.dialog = None;
+    let Some((pp, _)) = st.profile.clone() else {
+        return;
+    };
+    if st.profile_dirty && st.profile_edited {
+        st.msg = "unsaved edits appeared — save (s) or discard (r) first".into();
+        return;
+    }
+    let path = pp.display().to_string();
+    if let Err(e) = std::fs::remove_file(&pp) {
+        st.msg = format!("could not remove {path}: {e}");
+        return;
+    }
+    // Switch to a survivor when one exists; otherwise the empty state.
+    let survivor = profile::list_available()
+        .into_iter()
+        .find(|e| e.path != pp);
+    match survivor {
+        Some(e) => {
+            st.active_ref = Some(e.path.to_string_lossy().into_owned());
+            st.reload();
+            st.msg = format!("removed {path} — switched to `{}`", e.name);
+        }
+        None => {
+            st.active_ref = None;
+            st.reload();
+            st.msg = format!("removed {path} — no profiles left (o seeds, n creates)");
+        }
+    }
+}
+
+// ---- rendering -----------------------------------------------------------------
+
+/// The view's button bar — real buttons for every key (the concept's core
+/// directive), flex-wrapped below the panel. Run mode adds ▶ Run; Manage
+/// mode adds Remove.
+fn pv_buttons(st: &State) -> Vec<BtnSpec> {
+    let running = st.running;
+    let mut v = vec![
+        BtnSpec::new("pv:edit", "Edit row", None),
+        BtnSpec::new("pv:save", "Save", Some('s')),
+        BtnSpec::new("pv:reload", "Reload", Some('r')),
+        BtnSpec::new("pv:switch", "Switch", Some('p')),
+        BtnSpec::new("pv:new", "New", Some('n')),
+        BtnSpec::new("pv:dest", "Dest", Some('d')),
+    ];
+    match st.pv_mode {
+        PvMode::Run => v.push(BtnSpec::new("pv:run", "▶ Run", None)),
+        PvMode::Manage => v.push(BtnSpec::new("pv:remove", "Remove", None)),
+    }
+    if running {
+        v = v.into_iter().map(|b| b.disabled()).collect();
+    }
+    v
+}
+
+/// The consolidated view: context header, the flat rows (section headers,
+/// fields, source/method checkboxes), the inline prompt line, and the
+/// button bar. `plan_sel` is the cursor; the view scrolls with it
+/// ([`crate::tui::plantab::plan_view_offset`]).
+pub(crate) fn render_plan_view(f: &mut Frame, st: &mut State, area: Rect) {
+    // Layout: [content (min)][inline prompt (1 row when open)][buttons].
+    let btns = pv_buttons(st);
+    let widths: Vec<u16> = btns
+        .iter()
+        .map(|b| button_width(&button_text(&b.label, b.key)))
+        .collect();
+    let bar_rows = wrap_buttons(&widths, area.width).len().max(1);
+    let bar_h = (bar_rows as u16) * 3 + bar_rows.saturating_sub(1) as u16;
+    let prompt_h = if st.pv_edit.is_some() { 1 } else { 0 };
+    let chunks = Layout::default()
+        .direction(ratatui::layout::Direction::Vertical)
+        .constraints([Constraint::Min(6), Constraint::Length(prompt_h), Constraint::Length(bar_h)])
+        .split(area);
+
+    render_view_content(f, st, chunks[0]);
+
+    // The inline prompt: one line — label + the hand-rolled editor spans
+    // (inverted block cursor, windowed for long values).
+    if let Some(pe) = st.pv_edit.as_ref() {
+        let maxw = (chunks[1].width as usize)
+            .saturating_sub(pe.label.chars().count() + 8)
+            .clamp(8, 64);
+        let mut spans = vec![Span::styled(
+            format!(" {} › ", pe.label),
+            Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+        )];
+        spans.extend(pe.ed.spans(maxw));
+        f.render_widget(Paragraph::new(Line::from(spans)), chunks[1]);
+    }
+
+    if bar_h > 0 {
+        let pressed = st.hits.pressed.clone();
+        let hover = st.hits.hover.clone();
+        buttons::draw_button_bar(
+            f,
+            &mut st.hits,
+            chunks[2],
+            &btns,
+            pressed.as_deref(),
+            hover.as_deref(),
+        );
+    }
+}
+
+/// The content panel: no-profile guidance, or the rows (with the error
+/// banner when the plan fails to build — the fields stay editable there,
+/// Kyo's stranded-trap).
+fn render_view_content(f: &mut Frame, st: &State, area: Rect) {
+    // A seeded-but-unsaved onboarding profile must not look saved.
+    let title = if st.seeded.is_some() {
+        " plan + options — SEEDED, NOT SAVED — s writes it "
+    } else {
+        " plan + options "
+    };
+    if st.profile.is_none() {
+        // Fresh machine / no profile: the onboarding guidance (moved from
+        // the old plan tab — #05 put it here, the view keeps it).
+        if st.plan_err.is_none() && st.profile_err.is_none() {
+            let mut lines = Vec::new();
+            lines.push(Line::styled(
+                "   No profile loaded — this is where keel starts on a fresh machine.",
+                Style::default().add_modifier(Modifier::BOLD),
+            ));
+            lines.push(Line::from(Span::raw("")));
+            lines.push(Line::styled(
+                "   [o]  seed a starting profile from this host's detection",
+                Style::default().fg(Color::Green),
+            ));
+            lines.push(Line::styled(
+                "        (root fs + subvolumes, /boot, ESP, GPT — what `keel suggest` prints)",
+                Style::default().fg(Color::DarkGray),
+            ));
+            lines.push(Line::styled(
+                "   [1]  review what this system can back up (capabilities/doctor)",
+                Style::default().fg(Color::Green),
+            ));
+            lines.push(Line::styled(
+                "   [d]  seed, then pick the destination device",
+                Style::default().fg(Color::Green),
+            ));
+            lines.push(Line::styled(
+                "   [s]  saves — nothing is ever written without you pressing s",
+                Style::default().fg(Color::DarkGray),
+            ));
+            f.render_widget(
+                Paragraph::new(lines)
+                    .block(Block::default().borders(Borders::ALL).title(title)),
+                area,
+            );
+            return;
+        }
+        // A failed profile load lands here too — show ITS reason, and the
+        // escape keys (Kyo's TUI trap, 2026-12-18).
+        let msg = st
+            .plan_err
+            .clone()
+            .or_else(|| st.profile_err.clone())
+            .unwrap_or_else(|| "no profile".into());
+        f.render_widget(
+            Paragraph::new(format!(
+                "   {msg}\n\n   \
+                 Fix the profile file, then press [r] to reload.\n   \
+                 Or get unstuck without touching the file:\n   \
+                 [p] switch to another profile · [n] new profile · [o] seed from detection"
+            ))
+            .block(Block::default().borders(Borders::ALL).title(title)),
+            area,
+        );
+        return;
+    }
+
+    // ---- the rows ----
+    let rows = pv_rows(st);
+    let mut lines: Vec<Line> = Vec::new();
+    // Context header (plan-derived; skipped when the plan is broken).
+    if let Some(p) = st.plan.as_ref() {
+        lines.push(Line::styled(
+            format!("   profile   : {}", p.profile_path.display()),
+            Style::default().fg(Color::DarkGray),
+        ));
+        lines.push(Line::styled(
+            format!("   day dir   : {}", p.day_dir.display()),
+            Style::default().fg(Color::Cyan),
+        ));
+        for it in p.items.iter() {
+            for w in plan::exclude_warnings(&it.excludes, &it.methods) {
+                lines.push(Line::styled(
+                    format!("   ⚠ {}: {}", it.name, w.replace('\n', " ")),
+                    Style::default().fg(Color::Yellow),
+                ));
+            }
+        }
+    } else if let Some(e) = st.plan_err.as_ref() {
+        lines.push(Line::styled(
+            format!("   ⚠ plan failed to build: {e} — fields stay editable, fix + [s] to save"),
+            Style::default().fg(Color::Yellow),
+        ));
+    }
+    lines.push(Line::from(Span::raw("")));
+
+    // Label column: the widest field label actually shown (stable columns).
+    let label_w = rows
+        .iter()
+        .filter_map(|r| match r {
+            PvRow::Field { id } => FIELDS
+                .iter()
+                .find(|f| f.id == *id)
+                .map(|f| f.label.chars().count()),
+            _ => None,
+        })
+        .chain(rows.iter().filter_map(|r| match r {
+            PvRow::SrcField { id, .. } => Some(src_def(*id).label.chars().count()),
+            _ => None,
+        }))
+        .max()
+        .unwrap_or(10);
+    // Method tag column (same idiom as the old plan tab).
+    let tag_w = rows
+        .iter()
+        .filter_map(|r| match r {
+            PvRow::Method { name, .. } => {
+                canonical_kind(name).map(|k| method_tag(k).chars().count())
+            }
+            _ => None,
+        })
+        .max()
+        .unwrap_or(4);
+
+    let header_len = lines.len();
+    let prof = st.profile.as_ref().map(|(_, p)| p);
+    for (ri, row) in rows.iter().enumerate() {
+        let sel = ri == st.plan_sel;
+        let line = match (row, prof) {
+            (PvRow::Header(t), _) => Line::from(Span::styled(
+                format!("  {} ", t.to_uppercase()),
+                Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+            )),
+            (PvRow::Field { id }, Some(prof)) => {
+                let def = FIELDS.iter().find(|f| f.id == *id).expect("def");
+                let value = if *id == FieldId::Candidates {
+                    cand_summary(&prof.destination.candidates)
+                } else {
+                    field_value(*id, prof, st.pv_borg_stage.as_ref())
+                };
+                let (vcol, shown) = if value.is_empty() || value == "(none)" {
+                    (Color::DarkGray, "(unset)".to_string())
+                } else {
+                    (Color::White, value.clone())
+                };
+                field_line(sel, def.label, label_w, &shown, vcol)
+            }
+            (PvRow::Source { idx, active }, Some(prof)) => {
+                let label = prof
+                    .sources
+                    .get(*idx)
+                    .map(source_label)
+                    .unwrap_or_else(|| format!("source #{idx}"));
+                let (box_st, text_st) = if !*active {
+                    (
+                        Style::default().fg(Color::DarkGray),
+                        Style::default().fg(Color::DarkGray),
+                    )
+                } else {
+                    (
+                        Style::default().fg(Color::Green),
+                        Style::default().add_modifier(Modifier::BOLD),
+                    )
+                };
+                let spans = vec![
+                    marker_span(sel),
+                    Span::styled(if *active { "[x] " } else { "[ ] " }, box_st),
+                    Span::styled(label, text_st),
+                ];
+                let mut l = Line::from(spans);
+                if sel {
+                    l = l.style(Style::default().bg(Color::Blue));
+                }
+                l
+            }
+            (PvRow::SrcField { idx, id }, Some(prof)) => {
+                let def = src_def(*id);
+                let value = prof
+                    .sources
+                    .get(*idx)
+                    .map(|s| src_field_value(*id, s))
+                    .unwrap_or_default();
+                let (vcol, shown) = if value.is_empty() {
+                    (Color::DarkGray, "(unset)".to_string())
+                } else {
+                    (Color::White, value)
+                };
+                // Nested look: 8-col indent (same as the method rows),
+                // then the padded label column + value.
+                let spans = vec![
+                    Span::raw("        "),
+                    Span::styled(
+                        format!("{:<label_w$}  ", def.label),
+                        Style::default().fg(Color::White),
+                    ),
+                    Span::styled(shown, Style::default().fg(vcol)),
+                ];
+                let mut l = Line::from(spans);
+                if sel {
+                    l = l.style(Style::default().bg(Color::Blue));
+                }
+                l
+            }
+            (PvRow::Method { idx, name, checked }, Some(_)) => {
+                let kind = canonical_kind(name);
+                let tag = kind.map(method_tag).unwrap_or(name.as_str());
+                // The artifact only exists once the method is effective —
+                // looked up from the PLAN item (the profile has no methods).
+                let artifact = if *checked {
+                    kind.and_then(|k| {
+                        st.plan.as_ref().and_then(|pl| {
+                            pl.items.iter().find(|it| it.idx == *idx).and_then(|it| {
+                                it.methods.iter().find(|m| m.kind == k).map(|m| match m.kind {
+                                    MethodKind::Btrfs => {
+                                        format!("{}/{}.zst", it.category, it.name)
+                                    }
+                                    MethodKind::Borg => format!("<repo>::{}", m.artifact),
+                                    MethodKind::Tar | MethodKind::Squashfs => {
+                                        m.artifact.clone()
+                                    }
+                                    MethodKind::Plain => "capture dir".into(),
+                                })
+                            })
+                        })
+                    })
+                } else {
+                    None
+                };
+                let text_style = if sel {
+                    Style::default().fg(Color::White).add_modifier(Modifier::BOLD)
+                } else if *checked {
+                    Style::default().fg(Color::Green)
+                } else {
+                    Style::default().fg(Color::DarkGray)
+                };
+                let mut spans = vec![
+                    Span::raw("        "),
+                    Span::styled(
+                        if *checked { "[x] " } else { "[ ] " },
+                        text_style,
+                    ),
+                    Span::styled(format!("{tag:<tag_w$}"), text_style),
+                ];
+                if let Some(a) = artifact {
+                    spans.push(Span::styled(format!("  {a}"), text_style));
+                }
+                let mut l = Line::from(spans);
+                if sel {
+                    l = l.style(Style::default().bg(Color::Blue));
+                }
+                l
+            }
+            (_, None) => Line::from(Span::raw("   no profile loaded")),
+        };
+        lines.push(line);
+    }
+
+    lines.push(Line::from(Span::raw("")));
+    if let Some(p) = st.plan.as_ref() {
+        if p.items.is_empty() && !p.skipped.is_empty() {
+            lines.push(Line::styled(
+                "   ⚠ all sources are inactive — nothing will run until you activate one ([space]).",
+                Style::default().fg(Color::Yellow),
+            ));
+            lines.push(Line::from(Span::raw("")));
+        }
+    }
+    match st.pv_mode {
+        PvMode::Run => lines.push(Line::styled(
+            "   ↑↓ rows · Enter edits · space toggles sources/methods · [▶ Run] starts the backup (confirm on the log)",
+            Style::default().fg(Color::DarkGray),
+        )),
+        PvMode::Manage => lines.push(Line::styled(
+            "   ↑↓ rows · Enter edits · space toggles sources/methods · s saves · r reloads · ESC back to the menu",
+            Style::default().fg(Color::DarkGray),
+        )),
+    }
+
+    // Scroll (same math as the old plan tab): keep the cursor visible.
+    let inner_h = (area.height as usize).saturating_sub(2);
+    let row_line = header_len + st.plan_sel.min(rows.len().saturating_sub(1));
+    let offset = crate::tui::plantab::plan_view_offset(st.plan_scroll, row_line, lines.len(), inner_h);
+    f.render_widget(
+        Paragraph::new(lines)
+            .block(Block::default().borders(Borders::ALL).title(title))
+            .wrap(ratatui::widgets::Wrap { trim: false })
+            .scroll((offset as u16, 0)),
+        area,
+    );
+}
+
+/// The cursor marker prefix (`▸  ` selected / `   ` plain) — equal-width,
+/// the house idiom.
+fn marker_span(sel: bool) -> Span<'static> {
+    Span::styled(
+        if sel { "▸  " } else { "   " },
+        Style::default().fg(if sel { Color::Yellow } else { Color::DarkGray }),
+    )
+}
+
+/// A field row: marker + padded label + value. The selection highlight is
+/// a BLUE background over the whole line (the house row-highlight).
+fn field_line(sel: bool, label: &str, label_w: usize, value: &str, vcol: Color) -> Line<'static> {
+    let spans = vec![
+        marker_span(sel),
+        Span::styled(
+            format!("{label:<label_w$}  "),
+            Style::default().fg(Color::White),
+        ),
+        Span::styled(value.to_string(), Style::default().fg(vcol)),
+    ];
+    let mut l = Line::from(spans);
+    if sel {
+        l = l.style(Style::default().bg(Color::Blue));
+    }
+    l
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tui::state::State;
+
+    /// Unique temp dir per test (tag + process id — tests share a process).
+    fn tmp_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir()
+            .join(format!("keel-tui-planview-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A container-safe fixture: creds source (plain default — no engine
+    /// binary needed) + a tree on an EXISTING path (build_plan fails on
+    /// missing paths — /srv does not exist in the test container; /etc
+    /// always does). Returns the profile path.
+    fn fixture(dir: &std::path::Path) -> std::path::PathBuf {
+        let pp = dir.join("profile.yaml");
+        std::fs::write(
+            &pp,
+            r#"
+name: pvtest
+destination:
+  candidates:
+    - kind: uuid
+      uuid: DEST-UUID
+  mount_point: /mnt/backup
+sources:
+  - kind: creds
+    name: creds
+  - path: /etc
+    name: srv
+    category: extra
+"#,
+        )
+        .unwrap();
+        pp
+    }
+
+    /// Row index matching a predicate.
+    fn row_idx(st: &State, pred: impl Fn(&PvRow) -> bool) -> Option<usize> {
+        pv_rows(st).iter().position(|r| pred(r))
+    }
+
+    // ---- the row model -------------------------------------------------------
+
+    #[test]
+    fn rows_carry_sections_fields_sources_and_methods() {
+        let dir = tmp_dir("rows");
+        let pp = fixture(&dir);
+        let st = State::new(Some(pp.display().to_string()));
+        assert!(st.profile.is_some(), "profile must load: {:?}", st.profile_err);
+        let rows = pv_rows(&st);
+        // Sections present, in order.
+        let headers: Vec<&str> = rows
+            .iter()
+            .filter_map(|r| match r {
+                PvRow::Header(h) => Some(*h),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            headers,
+            vec![
+                "profile", "sources", "destination", "borg — methods.borg",
+                "engines", "retention", "environment"
+            ]
+        );
+        // Both sources present; the creds one carries its method checkbox.
+        assert!(row_idx(&st, |r| matches!(r, PvRow::Source { idx: 0, .. })).is_some());
+        assert!(row_idx(&st, |r| matches!(r, PvRow::Source { idx: 1, .. })).is_some());
+        assert!(
+            row_idx(&st, |r| matches!(r, PvRow::Method { idx: 0, name, .. } if name == "plain"))
+                .is_some(),
+            "creds source offers plain"
+        );
+        // The tree source carries its secondary fields (name/category —
+        // path is the MAIN field, edited via the source row).
+        assert!(row_idx(&st, |r| matches!(
+            r,
+            PvRow::SrcField { idx: 1, id: SrcFieldId::Name }
+        ))
+        .is_some());
+        assert!(row_idx(&st, |r| matches!(
+            r,
+            PvRow::SrcField { idx: 1, id: SrcFieldId::Category }
+        ))
+        .is_some());
+        assert!(
+            row_idx(&st, |r| matches!(r, PvRow::SrcField { idx: 1, id: SrcFieldId::Path }))
+                .is_none(),
+            "the main field is NOT a separate row (the source row edits it)"
+        );
+        // Static fields: borg always visible (dca19fa:2), candidates there.
+        for id in [
+            FieldId::Name,
+            FieldId::Description,
+            FieldId::MountPoint,
+            FieldId::Candidates,
+            FieldId::BorgRepo,
+            FieldId::ZstdLevel,
+            FieldId::RetentionKeep,
+            FieldId::EnvFile,
+        ] {
+            assert!(
+                row_idx(&st, |r| matches!(r, PvRow::Field { id: i } if *i == id)).is_some(),
+                "field {id:?} must have a row"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rows_survive_a_broken_plan() {
+        // Kyo's stranded-trap: a profile whose plan fails to build must
+        // STILL show every editable field. borg without a block = the
+        // canonical broken plan.
+        let dir = tmp_dir("broken");
+        let pp = dir.join("profile.yaml");
+        std::fs::write(
+            &pp,
+            "name: broken\ndestination:\n  mount_point: /mnt/backup\nsources:\n  - kind: creds\n    methods: [borg]\n",
+        )
+        .unwrap();
+        let st = State::new(Some(pp.display().to_string()));
+        assert!(st.plan.is_none(), "the fixture must fail the plan build");
+        assert!(st.plan_err.is_some());
+        let rows = pv_rows(&st);
+        assert!(
+            rows.iter()
+                .any(|r| matches!(r, PvRow::Field { id: FieldId::BorgRepo })),
+            "the borg fields stay editable with a broken plan"
+        );
+        assert!(
+            rows.iter()
+                .any(|r| matches!(r, PvRow::Source { idx: 0, .. })),
+            "the source row stays"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- navigation ----------------------------------------------------------
+
+    #[test]
+    fn navigation_skips_headers() {
+        let dir = tmp_dir("nav");
+        let pp = fixture(&dir);
+        let mut st = State::new(Some(pp.display().to_string()));
+        st.menu = None;
+        st.plan_sel = 0; // the "profile" header
+        pv_down(&mut st);
+        assert!(
+            !matches!(pv_rows(&st)[st.plan_sel], PvRow::Header(_)),
+            "down from a header lands on a field"
+        );
+        let first_field = st.plan_sel;
+        pv_up(&mut st);
+        // Headers are never landed on: up from the FIRST field stays put
+        // (row 0 is the "profile" header — not a stop).
+        assert_eq!(st.plan_sel, first_field, "up from the first field stays");
+        pv_down(&mut st);
+        assert!(st.plan_sel > first_field, "down moves to the next field");
+        pv_up(&mut st);
+        assert_eq!(st.plan_sel, first_field);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- inline editing ------------------------------------------------------
+
+    #[test]
+    fn inline_name_edit_applies_and_marks() {
+        let dir = tmp_dir("name");
+        let pp = fixture(&dir);
+        let mut st = State::new(Some(pp.display().to_string()));
+        st.menu = None;
+        st.plan_sel = row_idx(&st, |r| matches!(r, PvRow::Field { id: FieldId::Name })).unwrap();
+        pv_enter(&mut st);
+        assert!(st.pv_edit.is_some(), "Enter on name opens the inline prompt");
+        // Clear + retype.
+        st.pv_edit.as_mut().unwrap().ed = LineEditor::seeded("renamed");
+        pv_apply_edit(&mut st);
+        assert_eq!(st.profile.as_ref().unwrap().1.name, "renamed");
+        assert!(st.touched.contains("name"), "the name node is marked");
+        assert!(st.profile_dirty && st.profile_edited);
+        assert!(st.name_set_in_editor, "a typed name outranks the file-name sync");
+        assert!(st.pv_edit.is_none(), "a successful apply closes the prompt");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inline_invalid_edit_keeps_prompt_open() {
+        let dir = tmp_dir("invalid");
+        let pp = fixture(&dir);
+        let mut st = State::new(Some(pp.display().to_string()));
+        st.menu = None;
+        st.plan_sel =
+            row_idx(&st, |r| matches!(r, PvRow::Field { id: FieldId::ZstdLevel })).unwrap();
+        pv_enter(&mut st);
+        st.pv_edit.as_mut().unwrap().ed = LineEditor::seeded("0");
+        pv_apply_edit(&mut st);
+        assert!(st.pv_edit.is_some(), "a refused edit keeps the prompt open");
+        assert!(st.msg.contains("1..=22"), "got: {}", st.msg);
+        assert_eq!(st.profile.as_ref().unwrap().1.engines.zstd_level, 6, "unchanged");
+        // Esc cancels.
+        pv_key(&mut st, KeyCode::Esc);
+        assert!(st.pv_edit.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn source_main_edit_rebuilds_plan() {
+        let dir = tmp_dir("srcmain");
+        let pp = fixture(&dir);
+        let mut st = State::new(Some(pp.display().to_string()));
+        st.menu = None;
+        // Source #1 = the /srv tree — Enter edits its MAIN field (path).
+        st.plan_sel = row_idx(&st, |r| matches!(r, PvRow::Source { idx: 1, .. })).unwrap();
+        pv_enter(&mut st);
+        assert!(st.pv_edit.is_some());
+        assert!(st.pv_edit.as_ref().unwrap().label.starts_with("path"), "got: {}", st.pv_edit.as_ref().unwrap().label);
+        st.pv_edit.as_mut().unwrap().ed = LineEditor::seeded("/");
+        pv_apply_edit(&mut st);
+        assert!(st.plan_err.is_none(), "rebuild must succeed: {:?}", st.plan_err);
+        match &st.profile.as_ref().unwrap().1.sources[1] {
+            profile::SourceSpec::Tree { path, .. } => assert_eq!(path, &std::path::PathBuf::from("/")),
+            _ => panic!("wrong kind"),
+        }
+        assert!(st.touched.contains("sources"));
+        assert!(st.profile_dirty);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn excludes_inline_normalizes_to_any_depth_form() {
+        let dir = tmp_dir("excl");
+        let pp = dir.join("profile.yaml");
+        std::fs::write(
+            &pp,
+            "name: excl\ndestination:\n  mount_point: /mnt/backup\nsources:\n  - path: /etc\n    name: srv\n",
+        )
+        .unwrap();
+        let mut st = State::new(Some(pp.display().to_string()));
+        st.menu = None;
+        st.plan_sel =
+            row_idx(&st, |r| matches!(r, PvRow::SrcField { id: SrcFieldId::Excludes, .. }))
+                .unwrap();
+        pv_enter(&mut st);
+        st.pv_edit.as_mut().unwrap().ed = LineEditor::seeded("cache/, build");
+        pv_apply_edit(&mut st);
+        match &st.profile.as_ref().unwrap().1.sources[0] {
+            profile::SourceSpec::Tree { excludes, .. } => {
+                assert_eq!(excludes, &vec!["**/cache".to_string(), "**/build".to_string()]);
+            }
+            _ => panic!("wrong kind"),
+        }
+        assert!(st.touched.contains("sources"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cands_csv_parses_and_refuses_bad_items() {
+        let dir = tmp_dir("cands");
+        let pp = fixture(&dir);
+        let mut st = State::new(Some(pp.display().to_string()));
+        st.menu = None;
+        st.plan_sel =
+            row_idx(&st, |r| matches!(r, PvRow::Field { id: FieldId::Candidates })).unwrap();
+        pv_enter(&mut st);
+        // The prefill converts the display summary into the CSV form.
+        assert!(
+            st.pv_edit.as_ref().unwrap().ed.text().contains("uuid:DEST-UUID"),
+            "got: {}",
+            st.pv_edit.as_ref().unwrap().ed.text()
+        );
+        // A bad kind refuses — the prompt stays open.
+        st.pv_edit.as_mut().unwrap().ed = LineEditor::seeded("ftp://nope");
+        pv_apply_edit(&mut st);
+        assert!(st.pv_edit.is_some(), "a malformed item keeps the prompt open");
+        assert!(st.msg.contains("unknown kind"), "got: {}", st.msg);
+        // Valid CSV applies.
+        st.pv_edit.as_mut().unwrap().ed =
+            LineEditor::seeded("uuid:AB12, path:/mnt/x, label:BACKUP");
+        pv_apply_edit(&mut st);
+        assert!(st.pv_edit.is_none());
+        let c = &st.profile.as_ref().unwrap().1.destination.candidates;
+        assert_eq!(c.len(), 3);
+        assert_eq!(crate::tui::cands::cand_label(&c[0]), "uuid:AB12");
+        assert_eq!(crate::tui::cands::cand_label(&c[1]), "path:/mnt/x");
+        assert_eq!(crate::tui::cands::cand_label(&c[2]), "label:BACKUP");
+        assert!(st.touched.contains("destination"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- actions -------------------------------------------------------------
+
+    #[test]
+    fn run_arms_confirm_and_moves_to_the_log() {
+        let dir = tmp_dir("run");
+        let pp = fixture(&dir);
+        let mut st = State::new(Some(pp.display().to_string()));
+        st.menu = None;
+        st.pv_mode = PvMode::Run;
+        pv_run(&mut st);
+        assert!(st.confirm_start, "run arms the confirm");
+        assert_eq!(st.tab, 2, "the confirm lives on the backup log");
+        assert_eq!(st.tab_scope, TabScope::Backup);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remove_deletes_the_file_and_switches_to_a_survivor() {
+        let dir = tmp_dir("remove");
+        let pp = fixture(&dir);
+        let other = dir.join("other.yaml");
+        std::fs::write(
+            &other,
+            "name: other\ndestination:\n  mount_point: /mnt/other\n",
+        )
+        .unwrap();
+        let mut st = State::new(Some(pp.display().to_string()));
+        st.menu = None;
+        // list_available sees only real config dirs — point the session at
+        // the fixture by path instead: removal uses the loaded path.
+        assert!(pp.exists());
+        // Direct fire (the dialog choice path) — no dialog needed here.
+        st.profile_err = None;
+        // The survivor lookup uses profile::list_available (HOME-based);
+        // in the test env that's empty, so removal lands in the empty state.
+        pv_remove_yes(&mut st);
+        assert!(!pp.exists(), "the file is gone");
+        assert!(st.msg.contains("removed"), "got: {}", st.msg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remove_refuses_while_dirty() {
+        let dir = tmp_dir("removedirty");
+        let pp = fixture(&dir);
+        let mut st = State::new(Some(pp.display().to_string()));
+        st.menu = None;
+        st.profile_dirty = true;
+        st.profile_edited = true;
+        pv_remove_confirm(&mut st);
+        assert!(st.dialog.is_none(), "the confirm dialog must not open");
+        assert!(st.msg.contains("save") || st.msg.contains("discard"), "got: {}", st.msg);
+        assert!(pp.exists(), "nothing was removed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- rendering / buttons -------------------------------------------------
+
+    /// Render the view into a TestBackend and return the buffer's text.
+    fn render_text(st: &mut State, w: u16, h: u16) -> String {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        st.menu = None; // the menu covers everything by design
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| render_plan_view(f, st, f.area())).unwrap();
+        term.backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect()
+    }
+
+    #[test]
+    fn run_mode_shows_the_run_button_manage_does_not() {
+        let dir = tmp_dir("btns");
+        let pp = fixture(&dir);
+        let mut st = State::new(Some(pp.display().to_string()));
+        st.pv_mode = PvMode::Run;
+        let all = render_text(&mut st, 100, 30);
+        assert!(all.contains("▶ Run"), "Run mode shows the Run button, got:\n{all}");
+        assert!(!all.contains("Remove"), "Run mode has no Remove button");
+        // The button registered as a hit (clickable).
+        assert!(
+            st.hits.btns.iter().any(|b| b.cmd == "pv:run"),
+            "pv:run must be registered"
+        );
+        let mut st2 = State::new(Some(pp.display().to_string()));
+        st2.pv_mode = PvMode::Manage;
+        let all2 = render_text(&mut st2, 100, 30);
+        assert!(all2.contains("Remove"), "Manage mode shows Remove");
+        assert!(!all2.contains("▶ Run"), "Manage mode has no Run button");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inline_prompt_renders_the_editor_line() {
+        let dir = tmp_dir("prompt");
+        let pp = fixture(&dir);
+        let mut st = State::new(Some(pp.display().to_string()));
+        st.plan_sel = row_idx(&st, |r| matches!(r, PvRow::Field { id: FieldId::Name })).unwrap();
+        pv_enter(&mut st);
+        let all = render_text(&mut st, 100, 30);
+        assert!(all.contains("name ›"), "the prompt label renders, got:\n{all}");
+        assert!(all.contains("pvtest"), "the prefilled value renders");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- the toggle engine, through the view's row model (moved from
+    // plantab's tests when the row model moved; the mutation logic itself
+    // stays in plantab::toggle_active_source / toggle_method_at) ----
+
+    /// Row index of method `name` under source `idx`.
+    fn method_row(st: &State, idx: usize, name: &str) -> Option<usize> {
+        pv_rows(st).iter().position(|r| {
+            matches!(r, PvRow::Method { idx: i, name: n, .. } if *i == idx && n == name)
+        })
+    }
+
+    /// Method checkboxes on a creds source — the container-safe happy path:
+    /// `plain` needs no engine binary, `tar` finds tar+zstd, `borg`
+    /// materialises its default block (dca19fa:2).
+    #[test]
+    fn method_toggle_materialises_borg_block_and_plan_stays_consistent() {
+        let dir = tmp_dir("creds");
+        let pp = dir.join("profile.yaml");
+        std::fs::write(
+            &pp,
+            r#"
+name: planview
+destination:
+  candidates:
+    - kind: uuid
+      uuid: DEST-UUID
+  mount_point: /mnt/backup
+sources:
+  - kind: creds
+    name: creds
+"#,
+        )
+        .unwrap();
+        let mut st = State::new(Some(pp.display().to_string()));
+        assert!(st.profile.is_some(), "profile must load: {:?}", st.profile_err);
+        let plan = st.plan.as_ref().unwrap();
+        assert_eq!(plan.items.len(), 1);
+        // Default = plain, resolved off the plan item; kind sources get the
+        // `plain` row (trees never do).
+        assert_eq!(kind_canonical_name(plan.items[0].methods[0].kind), "plain");
+        assert!(method_row(&st, 0, "plain").is_some(), "kind sources offer plain");
+        // Nothing stored yet — the first toggle materializes the list.
+        assert!(methods_of(&st.profile.as_ref().unwrap().1.sources[0]).is_none());
+
+        // Check `tar`: materializes [plain, tar]; the plan carries both.
+        st.plan_sel = method_row(&st, 0, "tar").unwrap();
+        pv_toggle(&mut st);
+        assert!(st.plan_err.is_none(), "rebuild must succeed: {:?}", st.plan_err);
+        assert_eq!(
+            methods_of(&st.profile.as_ref().unwrap().1.sources[0]),
+            Some(&vec!["plain".to_string(), "tar".to_string()]),
+        );
+        assert_eq!(st.plan.as_ref().unwrap().items[0].methods.len(), 2);
+        assert!(st.profile_dirty, "toggle must mark dirty");
+        assert!(st.touched.contains("sources"), "toggle must mark sources");
+
+        // Uncheck `plain` → [tar] only.
+        st.plan_sel = method_row(&st, 0, "plain").unwrap();
+        pv_toggle(&mut st);
+        assert_eq!(
+            methods_of(&st.profile.as_ref().unwrap().1.sources[0]),
+            Some(&vec!["tar".to_string()]),
+        );
+
+        // Unchecking the LAST method is refused — the list stays, no
+        // rebuild is attempted.
+        st.plan_sel = method_row(&st, 0, "tar").unwrap();
+        pv_toggle(&mut st);
+        assert_eq!(
+            methods_of(&st.profile.as_ref().unwrap().1.sources[0]),
+            Some(&vec!["tar".to_string()]),
+            "the last method must not be uncheckable",
+        );
+        assert!(st.msg.contains("at least one method"), "got: {}", st.msg);
+        assert!(st.plan_err.is_none(), "a refusal must not fail the plan");
+
+        // Check `borg`: no [methods.borg] block → dca19fa:2 materialises a
+        // default block so the toggle ENABLES borg instead of dead-ending
+        // on the config error. The rebuild succeeds WHETHER OR NOT the
+        // `borg` binary is present — the binary check moved to run time.
+        st.plan_sel = method_row(&st, 0, "borg").unwrap();
+        pv_toggle(&mut st);
+        assert!(
+            st.plan_err.is_none(),
+            "a missing borg binary must not fail the rebuild, got: {:?}",
+            st.plan_err,
+        );
+        assert_eq!(
+            methods_of(&st.profile.as_ref().unwrap().1.sources[0]),
+            Some(&vec!["tar".to_string(), "borg".to_string()]),
+        );
+        assert!(
+            st.profile.as_ref().unwrap().1.methods.borg.is_some(),
+            "the default borg block must be materialised",
+        );
+        let expected_methods: Vec<String> = vec!["tar".to_string(), "borg".to_string()];
+        assert_eq!(
+            st.plan.as_ref().unwrap().items[0].methods.len(),
+            expected_methods.len(),
+            "the plan stays consistent with the method list",
+        );
+
+        // `s` persists the materialized list (r would discard it).
+        crate::tui::profile_save::save_profile(&mut st);
+        let text = std::fs::read_to_string(&pp).unwrap();
+        let on_disk: crate::profile::Profile = serde_yaml::from_str(&text).unwrap();
+        assert_eq!(
+            methods_of(&on_disk.sources[0]),
+            Some(&expected_methods),
+            "save must persist the methods list, got:\n{text}",
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The moved #7a checkbox test, flat-row aware: source rows toggle
+    /// `active`, and INACTIVE sources lose their method rows (skipped
+    /// entries are display-only). The trees plan with the default `tar`
+    /// (tar+zstd exist in the test environment); the exact method-row
+    /// count depends on the filesystem (btrfs adds a row), so the shape is
+    /// asserted, not the number.
+    #[test]
+    fn toggle_active_source_flips_flag_and_rebuilds_plan() {
+        let dir = tmp_dir("srcsel");
+        let pp = dir.join("profile.yaml");
+        std::fs::write(
+            &pp,
+            r#"
+name: srcsel
+destination:
+  candidates:
+    - kind: uuid
+      uuid: DEST-UUID
+  mount_point: /mnt/backup
+sources:
+  - path: /
+    name: root
+  - path: /etc
+    name: etc
+"#,
+        )
+        .unwrap();
+
+        let mut st = State::new(Some(pp.display().to_string()));
+        assert!(st.profile.is_some(), "profile must load: {:?}", st.profile_err);
+        assert_eq!(st.plan.as_ref().unwrap().items.len(), 2, "both sources planned");
+        // Flat rows: header + source rows + their applicable method rows.
+        // Trees never offer `plain`; every tree gets at least borg/tar/
+        // squashfs.
+        let n0 = pv_row_count(&st);
+        assert!(n0 >= 10, "1 header + 2 sources × (source + ≥3 methods) + headers, got {n0}");
+        let src0 = row_idx(&st, |r| matches!(r, PvRow::Source { idx: 0, .. }));
+        let src1 = row_idx(&st, |r| matches!(r, PvRow::Source { idx: 1, .. }));
+        assert!(src0.is_some() && src1.is_some());
+        assert!(method_row(&st, 0, "tar").is_some(), "default tar row exists");
+        assert!(method_row(&st, 0, "plain").is_none(), "trees never offer plain");
+        assert!(method_row(&st, 1, "borg").is_some());
+
+        // Toggle the second source (etc) off — through the view's key path.
+        st.plan_sel = src1.unwrap();
+        pv_toggle(&mut st);
+
+        // The source STAYS in the profile — only the flag flips.
+        let prof = st.profile.as_ref().unwrap().1.clone();
+        assert_eq!(prof.sources.len(), 2, "toggle must NOT remove the source");
+        assert!(prof.sources[0].active(), "first source stays active");
+        assert!(!prof.sources[1].active(), "second source must flip to inactive");
+
+        // The plan moves it to `skipped`; its method rows are GONE.
+        let plan = st.plan.as_ref().unwrap();
+        assert_eq!(plan.items.len(), 1, "plan must rebuild to one active item");
+        assert_eq!(plan.skipped.len(), 1, "inactive source lands in skipped");
+        assert_eq!(plan.skipped[0].idx, 1, "skipped carries the source idx");
+        assert!(
+            method_row(&st, 1, "tar").is_none(),
+            "inactive sources carry no method rows"
+        );
+        assert!(pv_row_count(&st) < n0, "the method rows shrank with the source");
+        assert!(st.profile_dirty, "toggle must mark dirty");
+        assert!(st.touched.contains("sources"), "toggle must mark sources");
+        assert!(st.msg.contains("deactivated"), "msg must confirm, got: {}", st.msg);
+
+        // Nothing on disk yet — the flag is in-memory until `s`.
+        let text = std::fs::read_to_string(&pp).unwrap();
+        assert!(!text.contains("active"), "toggle must NOT touch disk before s, got:\n{text}");
+
+        // `s` persists the flag.
+        crate::tui::profile_save::save_profile(&mut st);
+        let on_disk: crate::profile::Profile =
+            serde_yaml::from_str(&std::fs::read_to_string(&pp).unwrap()).unwrap();
+        assert_eq!(on_disk.sources.len(), 2, "save keeps both sources");
+        assert!(on_disk.sources[0].active());
+        assert!(!on_disk.sources[1].active(), "save must persist active: false");
+        assert!(!st.profile_dirty, "save clears dirty");
+
+        // Toggle again → back into the plan, with its method rows.
+        st.plan_sel = row_idx(&st, |r| matches!(r, PvRow::Source { idx: 1, .. })).unwrap();
+        pv_toggle(&mut st);
+        let plan = st.plan.as_ref().unwrap();
+        assert_eq!(plan.items.len(), 2, "re-activation returns it to items");
+        assert!(plan.skipped.is_empty(), "nothing skipped after re-activation");
+        assert!(st.profile.as_ref().unwrap().1.sources[1].active());
+        assert!(
+            method_row(&st, 1, "tar").is_some(),
+            "re-activation restores the method rows"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}

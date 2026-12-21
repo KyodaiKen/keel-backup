@@ -32,6 +32,7 @@ mod srcdrill;
 mod excl;
 mod cands;
 mod plantab;
+mod planview;
 mod restoretab;
 mod render;
 mod modals;

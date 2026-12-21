@@ -88,7 +88,7 @@ pub(crate) fn render(f: &mut Frame, st: &mut State) {
     // and the plan tab shows the profile's effects.
     match st.tab {
         0 => render_caps(f, st, chunks[1]),
-        1 => crate::tui::plantab::render_plan(f, st, chunks[1]),
+        1 => crate::tui::planview::render_plan_view(f, st, chunks[1]),
         2 => render_log(f, st, chunks[1]),
         3 => crate::tui::restoretab::render_restore(f, st, chunks[1]),
         _ => {}
@@ -181,7 +181,7 @@ pub(crate) fn render(f: &mut Frame, st: &mut State) {
     // detection) shows nothing: nothing to save, nothing to nag about.
     let dirty = if st.profile_dirty && st.profile_edited { " · UNSAVED " } else { "" };
     let status = format!(
-        " keel {}  ·  profile: {profile_s}{run_s}{dirty}  ·  keys: 1-4 tabs · o seed · n new · d destination · p profiles · e settings · s save · i info · r reload · q quit ",
+        " keel {}  ·  profile: {profile_s}{run_s}{dirty}  ·  keys: 1-4 tabs · o seed · n new · d destination · p profiles · e plan view · s save · i info · r reload · q quit ",
         env!("CARGO_PKG_VERSION")
     );
     let status_line = Paragraph::new(Line::from(vec![Span::styled(

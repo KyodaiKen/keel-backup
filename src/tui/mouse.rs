@@ -115,9 +115,57 @@ pub(crate) fn fire_command(st: &mut State, cmd: &str) {
         crate::tui::dialogs::choice_activate_index(st, i.parse().unwrap_or(usize::MAX));
         return;
     }
-    // Anything else (future screens' commands) says so honestly instead
-    // of dying silently.
-    st.msg = format!("button `{cmd}` — not wired yet");
+    // The consolidated plan+options view (planview.rs) — the same verbs
+    // the keyboard arms in run.rs own; the !running guards mirror them.
+    match cmd {
+        "pv:edit" => {
+            if !st.running {
+                crate::tui::planview::pv_enter(st);
+            }
+        }
+        "pv:save" => {
+            if !st.running {
+                crate::tui::profile_save::save_profile(st);
+            }
+        }
+        "pv:reload" => {
+            if !st.running {
+                let dirty = st.profile_dirty;
+                st.pv_edit = None;
+                st.reload();
+                st.msg = if dirty {
+                    "profile reloaded — unsaved changes discarded".into()
+                } else {
+                    "profile reloaded".into()
+                };
+            }
+        }
+        "pv:switch" => {
+            if !st.running {
+                crate::tui::profiles::open_switcher(st);
+            }
+        }
+        "pv:new" => {
+            if !st.running && st.name_prompt.is_none() {
+                st.name_prompt = Some(crate::tui::state::NamePrompt {
+                    title: "new profile".into(),
+                    chars: Vec::new(),
+                    cursor: 0,
+                    purpose: crate::tui::state::NamePurpose::NewProfile,
+                });
+            }
+        }
+        "pv:dest" => {
+            if !st.running {
+                crate::tui::profiles::open_picker(st);
+            }
+        }
+        "pv:run" => crate::tui::planview::pv_run(st),
+        "pv:remove" => crate::tui::planview::pv_remove_confirm(st),
+        // Anything else (future screens' commands) says so honestly
+        // instead of dying silently.
+        other => st.msg = format!("button `{other}` — not wired yet"),
+    }
 }
 
 /// The rect a renderer should register for a full-width list row at

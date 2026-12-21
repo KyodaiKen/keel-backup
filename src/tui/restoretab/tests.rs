@@ -107,6 +107,39 @@ fn cursor_to_source(s: &mut State, idx: usize) {
     }
 }
 
+/// Move the cursor until it sits on method `engine`'s row under source
+/// `idx` — down normally, but back up if it overshot (the flat row list
+/// interleaves sources; a pick can sit ABOVE the current cursor).
+fn cursor_to_method(s: &mut State, idx: usize, engine: &str) {
+    let mut guard = 0;
+    loop {
+        let (cur, target) = {
+            let rd = s.restore.as_ref().unwrap();
+            let target = restore_rows(rd).iter().position(|r| {
+                matches!(r, RestoreRow::Method { idx: i, engine: e, .. }
+                    if *i == idx && e == engine)
+            });
+            (rd.sel, target)
+        };
+        if let Some(p) = target {
+            if p == cur {
+                return;
+            }
+            if p < cur {
+                restore_up(s);
+            } else {
+                restore_down(s);
+            }
+        } else {
+            // No such method row (source out / method absent): walking
+            // down surfaces the mismatch via the guard.
+            restore_down(s);
+        }
+        guard += 1;
+        assert!(guard < 100, "cursor never reached method {engine} of source {idx}");
+    }
+}
+
 /// Defaults: restorable sources included (CLI full-day mirror), method rows
 /// only under included sources, bare-metal carries no method rows, and the
 /// preselected method is the preferred pick (btrfs-send over tar).
@@ -182,26 +215,36 @@ fn toggle_refuses_unrestorable_source() {
     std::fs::remove_dir_all(&day).ok();
 }
 
-/// `m` cycles through the RESTORABLE methods only — the failed borg method
-/// is never offered, and the cycle wraps. Single-method sources no-op.
+/// space/x on a METHOD row is a RADIO pick (③ — the old `m` cycle key is
+/// retired): it makes that method the source's active one. The failed
+/// borg method is refused; re-picking the active method no-ops with a
+/// message.
 #[test]
-fn cycle_method_offers_restorable_only() {
-    let day = synth("cycle", MANIFEST, FILES);
+fn method_pick_radio_restorable_only() {
+    let day = synth("radio", MANIFEST, FILES);
     let mut s = st();
     loaded(&mut s, &day);
-    // root: restorable = [btrfs-send, tar] (borg failed at backup)
-    cursor_to_source(&mut s, 0);
-    restore_cycle_method(&mut s); // btrfs-send → tar
-    assert_eq!(s.restore.as_ref().unwrap().srcs[0].method, "tar");
-    restore_cycle_method(&mut s); // tar → btrfs-send (wrap)
+    // root: restorable = [btrfs-send, tar] (borg failed at backup);
+    // the preferred pick (btrfs-send) starts active.
     assert_eq!(s.restore.as_ref().unwrap().srcs[0].method, "btrfs-send");
-    restore_cycle_method(&mut s);
+    cursor_to_method(&mut s, 0, "tar");
+    restore_toggle(&mut s);
     assert_eq!(s.restore.as_ref().unwrap().srcs[0].method, "tar");
-    // single-method source: no-op with a message
-    cursor_to_source(&mut s, 1); // home (tar only)
-    restore_cycle_method(&mut s);
-    assert!(s.msg.contains("only one restorable method"), "{}", s.msg);
-    assert_eq!(s.restore.as_ref().unwrap().srcs[1].method, "tar");
+    assert!(s.msg.contains("method: tar"), "{}", s.msg);
+    // The failed borg method is refused — the pick stays.
+    cursor_to_method(&mut s, 0, "borg");
+    restore_toggle(&mut s);
+    assert!(s.msg.contains("not restorable"), "{}", s.msg);
+    assert_eq!(s.restore.as_ref().unwrap().srcs[0].method, "tar");
+    // Re-picking the active method: no-op with a message.
+    cursor_to_method(&mut s, 0, "tar");
+    restore_toggle(&mut s);
+    assert!(s.msg.contains("already the active"), "{}", s.msg);
+    assert_eq!(s.restore.as_ref().unwrap().srcs[0].method, "tar");
+    // Back to the preferred pick.
+    cursor_to_method(&mut s, 0, "btrfs-send");
+    restore_toggle(&mut s);
+    assert_eq!(s.restore.as_ref().unwrap().srcs[0].method, "btrfs-send");
     std::fs::remove_dir_all(&day).ok();
 }
 

@@ -109,6 +109,9 @@ pub(crate) fn choice_activate_index(st: &mut State, idx: usize) {
             st.dialog = None;
             st.quit_requested = true;
         }
+        // ③: the Remove-profile confirm's destructive choice (the dialog
+        // closes itself inside pv_remove_yes).
+        "pv:rm-yes" => crate::tui::planview::pv_remove_yes(st),
         other => st.msg = format!("dialog action `{other}` — not wired yet"),
     }
 }

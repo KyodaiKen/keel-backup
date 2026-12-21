@@ -15,15 +15,15 @@ use crate::tui::dialogs;
 use crate::tui::events::{elevate_auth, finish_run, interrupt_restore, interrupt_run, spawn_elevated_run, spawn_run, start_restore};
 use crate::tui::menu;
 use crate::tui::mouse::{mouse_down, mouse_up};
-use crate::tui::field_editor::{apply_field_edit, open_field_editor};
+use crate::tui::field_editor::apply_field_edit;
 use crate::tui::fields::{FieldId, field_value, visible_fields};
+use crate::tui::planview::{pv_key, PvMode};
 use crate::tui::profile_save::{save_profile, save_profile_named};
 use crate::tui::profiles::{create_profile_named, open_picker, open_switcher, picker_stamp, seed_suggested, switch_to_profile, valid_profile_name};
-use crate::tui::plantab::{plan_down, plan_toggle, plan_up};
 use crate::tui::render::render;
 use crate::tui::restoretab::{
     open_restore_day_prompt, restore_begin_confirm, restore_begin_target_edit, restore_confirm_key,
-    restore_cycle_method, restore_down, restore_prompt_submit, restore_reload_day,
+    restore_down, restore_prompt_submit, restore_reload_day,
     restore_spawn_inputs, restore_toggle, restore_toggle_baremetal, restore_up,
     write_selection_file, ConfirmKeyResult,
 };
@@ -40,7 +40,7 @@ use crate::tui::restoretab::scanpicker::{
 use crate::tui::srcdrill::{apply_src_field_edit, apply_src_list_edit, back_from_source, begin_src_edit, drill_into_source};
 use crate::tui::srcfields::src_fields;
 use crate::tui::srcpickers::list_toggle;
-use crate::tui::state::{NamePrompt, NamePurpose, State};
+use crate::tui::state::{NamePrompt, NamePurpose, State, TabScope};
 
 /// What ended the event loop: the user quit, or they confirmed a run while
 /// unprivileged and the terminal needs to be free for `sudo -v` (#11).
@@ -878,6 +878,15 @@ pub(crate) fn run_loop(
             continue;
         }
 
+        // TUI rework ③ (concept 2026-12-21): the consolidated plan+options
+        // view owns the keys on tab 1 — navigation, inline editing, the
+        // source/method toggles, and the view-local s/r/p/n/d arms. The
+        // inline prompt (when open) swallows EVERY key. Everything else
+        // (1-4, q, Esc, o, Ctrl+C …) falls through to the global match.
+        if st.tab == 1 && !st.confirm_start && pv_key(&mut st, ev.code) {
+            continue;
+        }
+
         // P8 8e: restore-tab keys (tab 4 after #05 removed the profile
         // tab). Consumed keys stop here; the rest (1-4, q, s, Ctrl+C …)
         // fall through to the global match.
@@ -896,10 +905,8 @@ pub(crate) fn run_loop(
                     restore_toggle(&mut st);
                     true
                 }
-                KeyCode::Char('m') | KeyCode::Char('M') => {
-                    restore_cycle_method(&mut st);
-                    true
-                }
+                // ③: `m` retired — the restore tab's Method rows are
+                // radio checkboxes now (space/x picks the active method).
                 KeyCode::Char('t') | KeyCode::Char('T') => {
                     restore_begin_target_edit(&mut st);
                     true
@@ -1140,20 +1147,18 @@ pub(crate) fn run_loop(
                     });
                 }
             }
-            // Settings field editor (#18 Inc 4b): edit profile fields in place.
+            // ③ (concept 2026-12-21): `e` opens the consolidated
+            // plan+options view in Manage mode — the field editor merged
+            // into it (the inline prompt replaced the modal's edit mode).
             KeyCode::Char('e') | KeyCode::Char('E') => {
-                if !st.running && st.field_editor.is_none() {
-                    open_field_editor(&mut st);
+                if !st.running {
+                    st.pv_mode = PvMode::Manage;
+                    st.tab_scope = TabScope::Plans;
+                    st.tab = 1;
                 }
             }
-            // Plan-tab checkboxes (Kyo, 2026-12-14): space/x toggles the
-            // row under the cursor — source row = `active` flag, method
-            // row = membership in the source's `methods:` (s saves, r discards).
-            KeyCode::Char(' ') | KeyCode::Char('x') | KeyCode::Char('X') => {
-                if st.tab == 1 && !st.running {
-                    plan_toggle(&mut st);
-                }
-            }
+            // space/x on tab 1 is consumed by planview::pv_key (the view
+            // layer above) — no global arm needed.
             KeyCode::Char('s') | KeyCode::Char('S') => {
                 if !st.running {
                     save_profile(&mut st);
@@ -1166,11 +1171,6 @@ pub(crate) fn run_loop(
                     }
                     if st.cap_sel < st.cap_scroll {
                         st.cap_scroll = st.cap_sel;
-                    }
-                } else if st.tab == 1 {
-                    plan_up(&mut st);
-                    if st.plan_sel < st.plan_scroll {
-                        st.plan_scroll = st.plan_sel;
                     }
                 } else if st.tab == 2 {
                     if st.log_scroll == usize::MAX {
@@ -1192,12 +1192,6 @@ pub(crate) fn run_loop(
                     let inner_h = 30; // good enough heuristic; clamped at render
                     if st.cap_sel >= st.cap_scroll + inner_h {
                         st.cap_scroll = st.cap_sel;
-                    }
-                } else if st.tab == 1 {
-                    plan_down(&mut st);
-                    let inner_h = 30; // good enough heuristic; clamped at render
-                    if st.plan_sel >= st.plan_scroll + inner_h {
-                        st.plan_scroll = st.plan_sel;
                     }
                 } else if st.tab == 2 {
                     // Kyo 2026-12-19 (mouse-scroll bug): Down steps ONE

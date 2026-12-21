@@ -5,9 +5,10 @@
 //! profile.
 //!
 //! Keys (restore tab only): `d` day-dir prompt · ↑↓ cursor · space/x
-//! include toggle · `m` cycle method (restorable ones) · `t` edit target
-//! path (empty = back to the captured path) · `r` reload the day ·
-//! `Enter` confirm + start (8e.2).
+//! include toggle — on a METHOD row it is a RADIO pick (the active method;
+//! ③ retired the old `m` cycle key) · `t` edit target path (empty = back
+//! to the captured path) · `r` reload the day · `Enter` confirm + start
+//! (8e.2).
 //!
 //! Execution (8e.2): `Enter` prepares the selection (write-probes every
 //! target as the current uid — same as the CLI), then opens the confirm
@@ -46,7 +47,9 @@ pub(crate) enum RestoreRow {
     /// sources start included — the CLI full-day default).
     Source { idx: usize, included: bool },
     /// A method under an INCLUDED source: the active one is what a restore
-    /// would use; `m` cycles through the RESTORABLE methods only.
+    /// would use. space/x on the row is a RADIO pick — it makes that
+    /// method active (only restorable methods can be picked; ③ retired
+    /// the old `m` cycle key).
     Method { idx: usize, engine: String, active: bool },
 }
 
@@ -126,6 +129,17 @@ impl RestoreDay {
             .and_then(|r| match r {
                 RestoreRow::Source { idx, .. } => Some(*idx),
                 RestoreRow::Method { .. } => None,
+            })
+    }
+
+    /// (source index, engine name) of the METHOD row the cursor is on
+    /// (None = a source row or nothing) — the radio-pick target.
+    fn method_at_sel(&self) -> Option<(usize, String)> {
+        restore_rows(self)
+            .get(self.sel)
+            .and_then(|r| match r {
+                RestoreRow::Method { idx, engine, .. } => Some((*idx, engine.clone())),
+                RestoreRow::Source { .. } => None,
             })
     }
 }
@@ -414,10 +428,44 @@ pub(crate) fn restore_begin_target_edit(st: &mut State) {
     });
 }
 
-/// space/x: flip the source under the cursor's inclusion. Bare-metal and
-/// sources without a restorable method refuse — there is nothing to include.
+/// space/x: on a METHOD row — RADIO pick: make that method the source's
+/// active one (only restorable methods can be picked; the old `m` cycle
+/// key is retired — ③). On a SOURCE row — flip the source's inclusion.
+/// Bare-metal and sources without a restorable method refuse — there is
+/// nothing to include.
 pub(crate) fn restore_toggle(st: &mut State) {
     let Some(rd) = st.restore.as_mut() else { return; };
+    // Method row first: the radio pick.
+    if let Some((idx, engine)) = rd.method_at_sel() {
+        if rd.day.sources[idx].bare_metal {
+            st.msg =
+                "bare-metal (gpt/efi) — the bare-metal pipeline places it from the capture (fixed)"
+                    .into();
+            return;
+        }
+        let restorable = rd
+            .day
+            .sources[idx]
+            .methods
+            .iter()
+            .find(|m| m.engine == engine)
+            .map(|m| m.restorable())
+            .unwrap_or(false);
+        if !restorable {
+            st.msg = format!(
+                "'{engine}' is not restorable — the method failed or its payload is gone"
+            );
+            return;
+        }
+        if rd.srcs[idx].method == engine {
+            st.msg = format!("'{engine}' is already the active method");
+            return;
+        }
+        rd.srcs[idx].method = engine.clone();
+        st.msg = format!("method: {engine}");
+        clamp_sel(rd);
+        return;
+    }
     let Some(idx) = rd.source_at_sel() else {
         st.msg = "move the cursor onto a source row first".into();
         return;
@@ -446,33 +494,6 @@ pub(crate) fn restore_toggle(st: &mut State) {
     }
     rd.srcs[idx].included = !rd.srcs[idx].included;
     clamp_sel(rd);
-}
-
-/// `m`: cycle the source under the cursor through its RESTORABLE methods
-/// (ok + payload present — the only ones a restore can actually use).
-pub(crate) fn restore_cycle_method(st: &mut State) {
-    let Some(rd) = st.restore.as_mut() else { return; };
-    let Some(idx) = rd.source_at_sel() else {
-        st.msg = "move the cursor onto a source row first".into();
-        return;
-    };
-    let ok: Vec<String> = rd.day.sources[idx]
-        .methods
-        .iter()
-        .filter(|m| m.restorable())
-        .map(|m| m.engine.clone())
-        .collect();
-    match ok.len() {
-        0 => st.msg = "no restorable method to switch".into(),
-        1 => st.msg = format!("only one restorable method ({})", ok[0]),
-        _ => {
-            let cur = rd.srcs[idx].method.as_str();
-            let pos = ok.iter().position(|e| e == cur).map(|p| p + 1).unwrap_or(0);
-            rd.srcs[idx].method = ok[pos % ok.len()].clone();
-            st.msg = format!("method: {}", rd.srcs[idx].method);
-            clamp_sel(rd);
-        }
-    }
 }
 
 pub(crate) fn restore_up(st: &mut State) {
@@ -595,7 +616,8 @@ pub(crate) fn render_restore(f: &mut Frame, st: &State, area: ratatui::layout::R
             }
             RestoreRow::Method { idx, engine, active } => {
                 let m = d.sources[*idx].methods.iter().find(|m| m.engine == *engine);
-                let marker = if *active { " ▶ " } else { "   " };
+                // ③: radio checkbox — space/x on the row picks it.
+                let marker = if *active { "[x]" } else { "[ ]" };
                 let (mark, mcol, detail) = match m {
                     Some(m) if !m.ok => (
                         "✘",
@@ -629,7 +651,7 @@ pub(crate) fn render_restore(f: &mut Frame, st: &State, area: ratatui::layout::R
                 let base = if sel { sel_bg } else { Style::default() };
                 vec![
                     Span::styled(
-                        format!("    {marker}"),
+                        format!("    {marker} "),
                         base.add_modifier(if *active { Modifier::BOLD } else { Modifier::empty() }),
                     ),
                     Span::styled(format!("{mark} {engine}"), base.fg(mcol)),

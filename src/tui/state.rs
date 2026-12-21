@@ -13,6 +13,7 @@ use crate::tui::buttons::FrameHits;
 use crate::tui::dialogs::DialogState;
 use crate::tui::fields::FieldId;
 use crate::tui::menu::MenuState;
+use crate::tui::planview::{PvEdit, PvMode};
 use crate::tui::restoretab::{RestoreConfirm, RestoreDay, RestorePrompt};
 use crate::tui::restoretab::disks::RestoreDiskPicker;
 use crate::tui::restoretab::scanpicker::RestoreScanPicker;
@@ -21,7 +22,7 @@ use crate::tui::srcfields::SrcFieldId;
 // #05 (Kyo, 2026-12-15): the read-only profile-YAML tab is gone — the
 // field editor (`e`) and the plan tab cover editing; "log" is now
 // "backup". 5 tabs → 4.
-pub(crate) const TABS: [&str; 4] = [" capabilities ", " plan ", " backup ", " restore "];
+pub(crate) const TABS: [&str; 4] = [" capabilities ", " plan+options ", " backup ", " restore "];
 
 /// Which tabs the menu selection makes relevant (Kyo 14:14: "depending on
 /// what's selected, the TUI should only show the relevant tabs"). Tab
@@ -275,10 +276,19 @@ pub(crate) struct State {
     // shape as `cap_scroll`); the renderer clamps it and keeps the
     // selected row visible.
     pub(crate) plan_scroll: usize,
-    // Source-selection cursor on the plan tab (#14; checkbox rework Kyo
-    // 2026-12-14): flat ROW index — source rows + method rows, see
-    // tui::plantab::plan_rows.
+    // Source-selection cursor on the plan+options view (#14; checkbox
+    // rework Kyo 2026-12-14): flat ROW index — headers, fields, source
+    // rows + method rows, see tui::planview::pv_rows.
     pub(crate) plan_sel: usize,
+    // TUI rework ③ (concept 2026-12-21): the consolidated profile/plan
+    // view state — which greeting-menu mode opened it (Manage vs Run),
+    // the open inline edit prompt, and the borg staging block (borg fields
+    // edited while `methods.borg` is absent land here until repo +
+    // passphrase_file are both set — same semantics as the old editor's
+    // `borg_stage`).
+    pub(crate) pv_mode: PvMode,
+    pub(crate) pv_edit: Option<PvEdit>,
+    pub(crate) pv_borg_stage: Option<profile::BorgMethod>,
     // run
     pub(crate) events: Vec<Line<'static>>,
     pub(crate) bars: BTreeMap<usize, (u64, u64)>,
@@ -417,6 +427,9 @@ impl State {
             dialog: None,
             quit_requested: false,
             tab_scope: TabScope::default(),
+            pv_mode: PvMode::default(),
+            pv_edit: None,
+            pv_borg_stage: None,
             // Plan tab first (Kyo, 2026-12-14): the plan is what users came
             // to see — capabilities stay one keypress away.
             tab: 1,
@@ -499,6 +512,10 @@ impl State {
         // including an explicitly typed name (name-sync, Kyo 2026-12-14).
         self.name_set_in_editor = false;
         self.field_editor = None;
+        // The consolidated view's prompt + borg staging belong to the
+        // profile being replaced too (③).
+        self.pv_edit = None;
+        self.pv_borg_stage = None;
         let ref_owned = self.active_ref.clone();
         match profile::load(ref_owned.as_deref()) {
             Ok((pp, prof)) => {
@@ -531,7 +548,7 @@ impl State {
         }
         // Keep the cursor inside the (possibly shorter) flat row list
         // after a reload / toggle.
-        let n = crate::tui::plantab::plan_row_count(self);
+        let n = crate::tui::planview::pv_row_count(self);
         if self.plan_sel >= n {
             self.plan_sel = n.saturating_sub(1);
         }
