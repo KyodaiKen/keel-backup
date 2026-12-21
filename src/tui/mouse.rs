@@ -204,6 +204,38 @@ pub(crate) fn fire_command(st: &mut State, cmd: &str) {
         }
         return;
     }
+    // eb158ad#B1: the browse overlay's OWN buttons fire while it is open
+    // (same guard shape as the scan:/off: blocks) — they map onto the
+    // overlay's keyboard vocabulary; rows click-select via BrowseEntry.
+    if let Some(verb) = cmd.strip_prefix("browse:") {
+        if st.browse.is_none() {
+            return;
+        }
+        match verb {
+            "open" => {
+                if let Some(b) = st.browse.as_mut() {
+                    crate::tui::restoretab::browse::browse_enter(b);
+                }
+            }
+            "up" => {
+                let at_root = st.browse.as_ref().map(|b| b.depth == 0).unwrap_or(true);
+                if at_root {
+                    crate::tui::restoretab::browse::restore_browse_close(st);
+                } else if let Some(b) = st.browse.as_mut() {
+                    crate::tui::restoretab::browse::browse_back(b);
+                }
+            }
+            "refresh" => {
+                if let Some(b) = st.browse.as_mut() {
+                    crate::tui::restoretab::browse::browse_refresh(b);
+                }
+            }
+            "files" => crate::tui::restoretab::browse::browse_open_files(st),
+            "close" => crate::tui::restoretab::browse::restore_browse_close(st),
+            _ => {}
+        }
+        return;
+    }
     // Restore tab (inc ④ + Kyo 17:05 "buttons everywhere") — the `rst:`
     // vocabulary mirrors the restore tab's keyboard arms; row-level keys
     // (↑↓/space/t) stay keyboard-only. Buttons UNDER an open overlay must

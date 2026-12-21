@@ -25,6 +25,7 @@ use ratatui::Frame;
 
 use crate::borg;
 use crate::engine::{human, ts_utc};
+use crate::tui::buttons::{self, button_width, wrap_buttons, BtnSpec};
 use crate::tui::modals::overlay;
 use crate::tui::state::State;
 
@@ -232,6 +233,23 @@ pub(crate) fn restore_browse_close(st: &mut State) {
 // Render
 // ---------------------------------------------------------------------------
 
+/// eb158ad#B1: open the system's file manager at the CURRENT browse path
+/// (the mounted archive's directory). Best-effort: the spawn failure
+/// lands in `st.msg`; the mount is never touched.
+pub(crate) fn browse_open_files(st: &mut State) {
+    let Some(b) = st.browse.as_ref() else { return };
+    let path = b.mnt.join(&b.cwd);
+    match std::process::Command::new("xdg-open")
+        .arg(&path)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        Ok(_) => st.msg = format!("opened {} in the file manager", path.display()),
+        Err(e) => st.msg = format!("xdg-open failed ({e}) — no file manager available"),
+    }
+}
+
 /// Truncate to `max` chars with an ellipsis (display-only).
 fn cut(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
@@ -241,29 +259,78 @@ fn cut(s: &str, max: usize) -> String {
     format!("{t}…")
 }
 
-pub(crate) fn render_browse(f: &mut Frame, st: &State, area: Rect) {
-    let Some(b) = st.browse.as_ref() else { return };
-
-    // Window rows around the cursor (same idiom as the prompt buffer):
-    // interior lines = cwd, blank, rows, blank, footer.
+pub(crate) fn render_browse(f: &mut Frame, st: &mut State, area: Rect) {
+    // Snapshot the layout state FIRST — the button bar at the end needs
+    // `&mut st.hits`, and the `st.browse` borrow must be dead by then
+    // (scan-picker / cand-builder idiom).
     const MAX_ROWS: usize = 12;
-    let total = b.entries.len();
-    let inner_h = area.height.saturating_sub(2) as usize;
-    let rows = if total == 0 {
-        1 // the "(empty)" placeholder still occupies a row
-    } else {
-        total.min(MAX_ROWS).min(inner_h.saturating_sub(4).max(1))
+    let (cwd_line, entry_lines, rows, start, shown, w, title) = {
+        let Some(b) = st.browse.as_ref() else { return };
+        let total = b.entries.len();
+        // Window rows around the cursor (same idiom as the prompt buffer):
+        // interior lines = cwd, blank, rows, blank.
+        let inner_h = area.height.saturating_sub(2) as usize;
+        let rows = if total == 0 {
+            1 // the "(empty)" placeholder still occupies a row
+        } else {
+            total.min(MAX_ROWS).min(inner_h.saturating_sub(4).max(1))
+        };
+        let start = if total == 0 { 0 } else { b.sel.saturating_sub(rows.saturating_sub(1)) };
+        let end = (start + rows).min(total);
+        let w = area.width.saturating_sub(4).clamp(40, 100);
+        let maxw = w.saturating_sub(4) as usize;
+        // Current path (full: mount point + cwd) + window indicator.
+        let mut cwd_line = format!("  {}", b.mnt.join(&b.cwd).display());
+        if total > rows {
+            cwd_line.push_str(&format!("   [{}/{}]", end.saturating_sub(start).min(rows), total));
+        }
+        let cwd_line = Line::styled(
+            cut(&cwd_line, maxw),
+            Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+        );
+        let mut entry_lines: Vec<Line> = Vec::new();
+        if total == 0 {
+            entry_lines.push(Line::styled("  (empty)", Style::default().fg(Color::DarkGray)));
+        } else {
+            for (i, e) in b.entries[start..end].iter().enumerate() {
+                let idx = start + i;
+                let sel = idx == b.sel;
+                let base = Style::default();
+                let mut text = format!("  {}", e.name);
+                if e.is_dir {
+                    text.push('/');
+                } else {
+                    text.push_str(&format!("  {}", human(e.size)));
+                }
+                let mut style = if e.is_dir {
+                    base.fg(Color::Cyan)
+                } else {
+                    base.fg(Color::White)
+                };
+                if sel {
+                    style = style.add_modifier(Modifier::REVERSED);
+                }
+                entry_lines.push(Line::styled(cut(&text, maxw), style));
+            }
+        }
+        (cwd_line, entry_lines, rows, start, end - start, w, b.source.clone())
     };
-    let start = if total == 0 { 0 } else { b.sel.saturating_sub(rows.saturating_sub(1)) };
-    let end = (start + rows).min(total);
-    let w = area.width.saturating_sub(4).clamp(40, 100);
-    let maxw = w.saturating_sub(4) as usize;
-    // The footer hint wraps (white, Kyo 2026-12-17) and the box grows.
-    let footer = crate::tui::render::hint_lines_white(
-        "↑↓ move · Enter open · Backspace up/close · r refresh · q/Esc/^C close+unmount",
-        w,
-    );
-    let h = (rows as u16 + 5 + footer.len() as u16).min(area.height);
+
+    // ---- buttons (eb158ad#B1) --------------------------------------------
+    // Every verb of the overlay becomes a real button (the standing
+    // "buttons everywhere" directive); the keyboard shortcuts keep
+    // working in parallel (Esc/^C still close too).
+    let btns = vec![
+        BtnSpec::new("browse:open", "Open", None).with_hint(" (enter)"),
+        BtnSpec::new("browse:up", "Up", None).with_hint(" (backspace)"),
+        BtnSpec::new("browse:refresh", "Refresh", Some('r')),
+        BtnSpec::new("browse:files", "Files", Some('f')),
+        BtnSpec::new("browse:close", "Close", Some('q')),
+    ];
+    let widths: Vec<u16> = btns.iter().map(|b| button_width(&b.text())).collect();
+    let btn_rows = wrap_buttons(&widths, w.saturating_sub(2)).len().max(1) as u16;
+    let bar_h = btn_rows * 3 + btn_rows.saturating_sub(1);
+    let h = (rows as u16 + 5 + bar_h).min(area.height);
 
     let parea = Rect {
         x: area.x + area.width.saturating_sub(w) / 2,
@@ -273,52 +340,53 @@ pub(crate) fn render_browse(f: &mut Frame, st: &State, area: Rect) {
     };
 
     let mut lines: Vec<Line> = Vec::new();
-
-    // Current path (full: mount point + cwd) + window indicator.
-    let mut cwd_line = format!("  {}", b.mnt.join(&b.cwd).display());
-    if total > rows {
-        cwd_line.push_str(&format!("   [{}/{}]", end.saturating_sub(start).min(rows), total));
-    }
-    lines.push(Line::styled(cut(&cwd_line, maxw), Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)));
+    lines.push(cwd_line);
     lines.push(Line::from(Span::raw("")));
-
-    if total == 0 {
-        lines.push(Line::styled("  (empty)", Style::default().fg(Color::DarkGray)));
-    } else {
-        for (i, e) in b.entries[start..end].iter().enumerate() {
-            let idx = start + i;
-            let sel = idx == b.sel;
-            let base = Style::default();
-            let mut text = format!("  {}", e.name);
-            if e.is_dir {
-                text.push('/');
-            } else {
-                text.push_str(&format!("  {}", human(e.size)));
-            }
-            let mut style = if e.is_dir {
-                base.fg(Color::Cyan)
-            } else {
-                base.fg(Color::White)
-            };
-            if sel {
-                style = style.add_modifier(Modifier::REVERSED);
-            }
-            lines.push(Line::styled(cut(&text, maxw), style));
-        }
-    }
+    lines.extend(entry_lines);
     lines.push(Line::from(Span::raw("")));
-    lines.extend(footer);
 
     overlay(
         f,
         parea,
         Block::default()
             .borders(ratatui::widgets::Borders::ALL)
-            .title(format!(" browse {} ", b.source))
+            .title(format!(" browse {title} "))
             .border_style(Style::default().fg(Color::Yellow)),
         lines,
         true,
         (0, 0),
+    );
+
+    // ---- clickable rows + button bar (eb158ad#B1) --------------------------
+    // Rows register as BrowseEntry (click-to-select — the mouse contract's
+    // SELECT half); the bar fires the verbs (click-release inside).
+    for ii in start..(start + shown) {
+        buttons::register_row(
+            &mut st.hits,
+            buttons::RowKind::BrowseEntry,
+            ii,
+            Rect::new(
+                parea.x + 1,
+                parea.y + 3 + (ii - start) as u16,
+                w.saturating_sub(2),
+                1,
+            ),
+        );
+    }
+    let pressed = st.hits.pressed.clone();
+    let hover = st.hits.hover.clone();
+    buttons::draw_button_bar(
+        f,
+        &mut st.hits,
+        Rect::new(
+            parea.x + 1,
+            parea.y + parea.height - 1 - bar_h,
+            w.saturating_sub(2),
+            bar_h + 1,
+        ),
+        &btns,
+        pressed.as_deref(),
+        hover.as_deref(),
     );
 }
 
@@ -538,5 +606,50 @@ entries:
             assert!(s.msg.contains("passphrase"), "{}", s.msg);
         }
         let _ = std::fs::remove_dir_all(&day);
+    }
+
+    /// eb158ad#B1 render smoke: the browse overlay draws its buttons
+    /// (Open/Up/Refresh/Files/Close — the standing "buttons everywhere"
+    /// directive) and registers the entries as clickable BrowseEntry rows.
+    #[test]
+    fn browse_overlay_renders_buttons_and_rows() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        let dir =
+            std::env::temp_dir().join(format!("keel-browse-render-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("subdir")).unwrap();
+        std::fs::write(dir.join("file.txt"), b"hello").unwrap();
+        let mut st = State::new(None);
+        st.menu = None;
+        st.browse = Some(BrowseState {
+            source: "test".into(),
+            mnt: dir.clone(),
+            cwd: PathBuf::new(),
+            entries: list_dir(&dir).unwrap(),
+            sel: 0,
+            depth: 0,
+        });
+        let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        term.draw(|f| crate::tui::render::render(f, &mut st)).unwrap();
+        let buf = term.backend().buffer().clone();
+        let all: String = (0..30)
+            .map(|y| (0..100).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(all.contains("browse test"), "overlay title missing:\n{all}");
+        for b in ["Open", "Up", "Refresh", "Files", "Close"] {
+            assert!(all.contains(b), "button {b} missing:\n{all}");
+        }
+        assert!(all.contains("file.txt"), "entries render:\n{all}");
+        assert!(
+            st
+                .hits
+                .rows
+                .iter()
+                .any(|r| r.kind == crate::tui::buttons::RowKind::BrowseEntry),
+            "no BrowseEntry hits registered"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

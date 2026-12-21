@@ -22,8 +22,8 @@ use crate::tui::restoretab::{
     restore_reload_day, restore_toggle, restore_toggle_baremetal, restore_up,
 };
 use crate::tui::restoretab::browse::{
-    browse_back, browse_down, browse_enter, browse_refresh, browse_up, restore_begin_browse,
-    restore_browse_close,
+    browse_back, browse_down, browse_enter, browse_open_files, browse_refresh, browse_up,
+    restore_begin_browse, restore_browse_close,
 };
 use crate::tui::restoretab::disks::{
     disk_close, disk_down, disk_enter, disk_up, open_disk_picker,
@@ -697,6 +697,11 @@ pub(crate) fn key_browse(st: &mut State, ev: KeyEvent) -> bool {
         }
         KeyCode::Char('r') | KeyCode::Char('R') => {
             if let Some(b) = st.browse.as_mut() { browse_refresh(b); }
+        }
+        // eb158ad#B1: the [Files] button's key — open the system's file
+        // manager at the current browse path.
+        KeyCode::Char('f') | KeyCode::Char('F') => {
+            browse_open_files(st);
         }
         _ => {}
     }
