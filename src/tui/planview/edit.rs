@@ -194,9 +194,17 @@ pub(crate) fn pv_key(st: &mut State, code: KeyCode) -> bool {
             }
             true
         }
-        KeyCode::Char('d') | KeyCode::Char('D') => {
+        // eb158ad#B4: `d` = Dest (the picker); `D` = Remove (the Manage
+        // button's new (⬆D) shortcut — the shift convention, buttons.rs).
+        KeyCode::Char('d') => {
             if !st.running {
                 open_picker(st);
+            }
+            true
+        }
+        KeyCode::Char('D') => {
+            if st.pv_mode == PvMode::Manage && !st.running {
+                pv_remove_confirm(st);
             }
             true
         }

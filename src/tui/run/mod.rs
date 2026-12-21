@@ -532,7 +532,9 @@ pub(crate) fn run_loop(
                     };
                 }
             }
-            KeyCode::Char('d') | KeyCode::Char('D') => {
+            // eb158ad#B4: `D` moved to the plan view (Remove — the (⬆D)
+            // button shortcut); here only `d` stays (Dest picker).
+            KeyCode::Char('d') => {
                 if !st.running {
                     open_picker(&mut st);
                 }

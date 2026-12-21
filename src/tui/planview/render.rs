@@ -54,7 +54,9 @@ fn pv_buttons(st: &State) -> Vec<BtnSpec> {
         // out. Decorative glyphs are banned anyway (three failed rounds);
         // plain "Run" + its `(b)` hint carries the action.
         PvMode::Run => v.push(BtnSpec::new("pv:run", "Run", Some('b'))),
-        PvMode::Manage => v.push(BtnSpec::new("pv:remove", "Remove", None)),
+        // eb158ad#B4: (⬆D) — the shift convention (buttons.rs: `(⬆x)`);
+        // `d` alone stays Dest (the pv_key arm split in edit.rs).
+        PvMode::Manage => v.push(BtnSpec::new("pv:remove", "Remove", Some('D'))),
     }
     if running {
         v = v.into_iter().map(|b| b.disabled()).collect();
