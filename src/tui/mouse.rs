@@ -291,6 +291,25 @@ pub(crate) fn fire_command(st: &mut State, cmd: &str) {
         }
         return;
     }
+    // Kyo 1aaca6d#B3: the confirm overlay's OWN buttons. They stash the
+    // key they mirror — the run loop feeds it through the existing
+    // confirm decision path (spawning/elevation needs `shared` +
+    // LoopAction::Elevate, unreachable from here). The `rstc:` prefix is
+    // deliberate: `rst:` refuses to fire under an open overlay (and
+    // `restore_confirm` counts as open), while "rstc:" does not match
+    // the "rst:" prefix, so there is no collision.
+    if let Some(verb) = cmd.strip_prefix("rstc:") {
+        if st.restore_confirm.is_none() {
+            return;
+        }
+        match verb {
+            "yes" => st.pending_confirm_click = Some(crossterm::event::KeyCode::Char('y')),
+            "noroot" => st.pending_confirm_click = Some(crossterm::event::KeyCode::Char('s')),
+            "cancel" => st.pending_confirm_click = Some(crossterm::event::KeyCode::Char('n')),
+            _ => {}
+        }
+        return;
+    }
     // Restore tab (inc ④ + Kyo 17:05 "buttons everywhere") — the `rst:`
     // vocabulary mirrors the restore tab's keyboard arms; row-level keys
     // (↑↓/space/t) stay keyboard-only. Buttons UNDER an open overlay must

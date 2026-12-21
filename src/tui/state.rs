@@ -430,6 +430,11 @@ pub(crate) struct State {
     // in `run.rs` consumes all its keys; closing always unmounts.
     pub(crate) browse: Option<crate::tui::restoretab::browse::BrowseState>,
     pub(crate) pending_restore_elevated: Option<(PathBuf, PathBuf, Option<PathBuf>)>, // (day dir, selection file, bare-metal disk)
+    // Kyo 1aaca6d#B3: a confirm-overlay BUTTON click stashes the key it
+    // mirrors; the run loop feeds it through the existing confirm
+    // decision path (spawn/elevation needs `shared` + LoopAction,
+    // unreachable from the mouse fire path).
+    pub(crate) pending_confirm_click: Option<crossterm::event::KeyCode>,
     // Inc ⑤ (install/uninstall/repair): the menu's confirm dialog arms
     // `pending_install`; `install_elevate` makes run_loop hand the terminal
     // back to run_app for `sudo -v`, and the op is performed after the
@@ -532,6 +537,7 @@ impl State {
             run_pid: None,
             browse: None,
             pending_restore_elevated: None,
+            pending_confirm_click: None,
             pending_install: None,
             install_elevate: false,
             pending_abort: false,

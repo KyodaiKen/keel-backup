@@ -312,7 +312,15 @@ pub(crate) fn run_loop(
                     }
                     MouseEventKind::Up(_) => {
                         mouse_up(&mut st, col, row);
-                        continue;
+                        // Kyo 1aaca6d#B3: a confirm-overlay button click
+                        // stashed its mirrored key — feed it through the
+                        // existing confirm decision path below (spawn /
+                        // elevation needs `shared` + LoopAction, which the
+                        // mouse arm cannot reach).
+                        match st.pending_confirm_click.take() {
+                            Some(code) => KeyEvent::new(code, KeyModifiers::NONE),
+                            None => continue,
+                        }
                     }
                     MouseEventKind::Drag(_) | MouseEventKind::Moved => {
                         // Leaving the pressed button cancels the click

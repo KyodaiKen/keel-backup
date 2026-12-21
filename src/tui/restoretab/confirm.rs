@@ -11,6 +11,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Block;
 use ratatui::Frame;
 use crate::restore::native::{dryrun::{NativeOpts, SelectionFile, SelectedSource}, exec};
+use crate::tui::buttons;
 use crate::tui::modals::overlay;
 use crate::tui::state::State;
 use super::RestoreDay;
@@ -366,9 +367,14 @@ pub(crate) fn restore_begin_confirm(st: &mut State) {
 
 /// The confirm overlay (8e.2) — centered CONTENT-SIZED box (house pattern:
 /// a full-area box does NOT erase what's underneath — ratatui gotcha).
-/// Shows exactly what will run, what `prepare` would SKIP for lack of
-/// root, and the keys.
-pub(crate) fn render_restore_confirm(f: &mut Frame, st: &State, area: ratatui::layout::Rect) {
+/// Shows exactly what will run and what `prepare` would SKIP for lack of
+/// root.
+///
+/// Kyo 1aaca6d#B3: real BUTTONS (house directive — every action clickable,
+/// keys keep working in parallel). The clicks stash their mirrored key
+/// (`rstc:` commands → `pending_confirm_click`); the run loop feeds it
+/// through the same confirm decision path the keyboard uses.
+pub(crate) fn render_restore_confirm(f: &mut Frame, st: &mut State, area: ratatui::layout::Rect) {
     let Some(c) = st.restore_confirm.as_ref() else { return; };
     let mut lines: Vec<Line> = Vec::new();
     lines.push(Line::from(Span::raw("")));
@@ -420,26 +426,8 @@ pub(crate) fn render_restore_confirm(f: &mut Frame, st: &State, area: ratatui::l
             ));
         }
     }
-    lines.push(Line::from(Span::raw("")));
-    if c.offer_root {
-        lines.push(Line::styled(
-            " [y] elevate (sudo) + run everything",
-            Style::default().fg(Color::Cyan),
-        ));
-        lines.push(Line::styled(
-            " [s] run without root (skips stay skipped)",
-            Style::default().fg(Color::Cyan),
-        ));
-    } else {
-        lines.push(Line::styled(
-            " [y] start",
-            Style::default().fg(Color::Cyan),
-        ));
-    }
-    lines.push(Line::styled(
-        " [n] cancel — nothing was restored",
-        Style::default().fg(Color::Cyan),
-    ));
+    // Kyo 1aaca6d#B3: the [y]/[s]/[n] verb lines are gone — the button
+    // bar below carries the key hints (house convention: label + (key)).
     if c.sudo_note {
         lines.push(Line::from(Span::raw("")));
         lines.push(Line::styled(
@@ -451,11 +439,45 @@ pub(crate) fn render_restore_confirm(f: &mut Frame, st: &State, area: ratatui::l
             Style::default().fg(Color::White),
         ));
     }
+    // Buttons (Kyo 1aaca6d#B3). The bare-metal case needs root for the
+    // wipe — "Run without root" is DISABLED there (the `s` key path
+    // refuses it too, with a message).
+    let mut btns: Vec<buttons::BtnSpec> = Vec::new();
+    if c.offer_root {
+        btns.push(buttons::BtnSpec::new("rstc:yes", "Elevate", Some('y')));
+        if !c.baremetal {
+            btns.push(buttons::BtnSpec::new(
+                "rstc:noroot",
+                "Run without root",
+                Some('s'),
+            ));
+        }
+    } else {
+        btns.push(buttons::BtnSpec::new("rstc:yes", "Start", Some('y')));
+    }
+    btns.push(
+        buttons::BtnSpec::new("rstc:cancel", "Cancel", None)
+            .with_hint(" (n/esc)"),
+    );
+
     // Size the box to the content (width capped, height clamped to the
-    // area), centered — same idiom as the name/restore prompts.
+    // area), centered — same idiom as the name/restore prompts. The box
+    // is at least as wide as the button bar needs, so the buttons never
+    // wrap (bar_h = 3 = one button row).
     let content_w = lines.iter().map(|l| l.width()).max().unwrap_or(40).max(40);
-    let w = area.width.saturating_sub(4).min(content_w as u16 + 4).clamp(40, 110);
-    let h = (lines.len() as u16 + 2)
+    let need: u16 = btns
+        .iter()
+        .map(|b| buttons::button_width(&b.text()))
+        .sum::<u16>()
+        + 2 * btns.len().saturating_sub(1) as u16;
+    let w = area
+        .width
+        .saturating_sub(4)
+        .min(content_w as u16 + 4)
+        .max(need + 4)
+        .clamp(40, 110);
+    let bar_h = 3u16;
+    let h = (lines.len() as u16 + bar_h + 2)
         .min(area.height.saturating_sub(2))
         .max(5);
     let parea = ratatui::layout::Rect {
@@ -474,5 +496,23 @@ pub(crate) fn render_restore_confirm(f: &mut Frame, st: &State, area: ratatui::l
         lines,
         true,
         (0, 0),
+    );
+    // The button bar rides INSIDE the box (house pattern — scanpicker /
+    // disk picker), and the box is sized so the content never bleeds
+    // under it.
+    let pressed = st.hits.pressed.clone();
+    let hover = st.hits.hover.clone();
+    buttons::draw_button_bar(
+        f,
+        &mut st.hits,
+        ratatui::layout::Rect {
+            x: parea.x + 1,
+            y: parea.y + parea.height - 1 - bar_h,
+            width: w.saturating_sub(2),
+            height: bar_h + 1,
+        },
+        &btns,
+        pressed.as_deref(),
+        hover.as_deref(),
     );
 }
