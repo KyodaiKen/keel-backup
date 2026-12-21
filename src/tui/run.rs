@@ -50,6 +50,27 @@ pub(crate) enum LoopAction {
 }
 
 pub fn run_app(profile_ref: Option<String>) -> Result<()> {
+    // TUI rework 2026-12-21 (Kyo 15:22 crash report): a panic used to skip
+    // the teardown below and leave the terminal in RAW MODE + MOUSE
+    // CAPTURE — every mouse event then printed as escape-sequence text and
+    // Ctrl-C was ignored (ISIG off). The hook restores the terminal FIRST,
+    // then lets the previous hook print the panic — a crash can never brick
+    // the console again.
+    let prev_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = crossterm::execute!(
+            std::io::stdout(),
+            crossterm::terminal::LeaveAlternateScreen,
+            crossterm::event::DisableMouseCapture,
+        );
+        let _ = crossterm::terminal::disable_raw_mode();
+        // Show the cursor again (crossterm 0.28 has no ShowCursor command —
+        // the escape is all it ever was).
+        use std::io::Write;
+        let _ = write!(std::io::stdout(), "\x1b[?25h");
+        prev_hook(info);
+    }));
+
     let shared = Arc::new(Mutex::new(State::new(profile_ref.clone())));
 
     // Onboarding (#14): a truly fresh machine — no default profile AND no

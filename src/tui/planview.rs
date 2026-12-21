@@ -1211,12 +1211,17 @@ fn render_pv_panel(
     let mut cum = 0usize;
     for li in 0..lines.len() {
         let is_row = li >= header_len && li < header_len + idxs.len();
-        let y = if cum >= offset {
-            area.y + 1 + (cum - offset) as u16
+        // Visibility is decided WITHOUT a sentinel: `u16::MAX + 2` overflows
+        // (debug panic — Kyo's 15:22 crash: resize-narrow wraps lines, the
+        // view scrolls, the first row above the viewport panicked here).
+        let visible = if cum >= offset {
+            let y = area.y + 1 + (cum - offset) as u16;
+            y >= area.y + 1 && y.saturating_add(2) <= area.y.saturating_add(area.height)
         } else {
-            u16::MAX // scrolled above the viewport
+            false // scrolled above the viewport
         };
-        if is_row && y >= area.y + 1 && y + 2 <= area.y + area.height {
+        if is_row && visible {
+            let y = area.y + 1 + (cum - offset) as u16;
             let i = idxs[li - header_len];
             crate::tui::mouse::register(
                 &mut st.hits,
@@ -1939,6 +1944,42 @@ sources:
         pv_toggle_page(&mut st);
         assert_eq!(st.pv_page, 0, "the page must not flip while wide");
         assert!(st.msg.contains("wide"), "got: {}", st.msg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Regression (Kyo 15:22 crash — resize-narrow + wheel): content
+    /// taller than the viewport scrolls; the rows ABOVE the viewport used
+    /// to panic the draw (`u16::MAX + 2` overflow in the visibility test).
+    /// Cursor on the LAST row (both panels scroll) must render clean, and
+    /// only VISIBLE rows may register hits.
+    #[test]
+    fn scrolled_view_with_rows_above_the_viewport_does_not_panic() {
+        let dir = tmp_dir("overflow");
+        let pp = fixture(&dir);
+        let mut st = State::new(Some(pp.display().to_string()));
+        // 20 rows: the fixture's content (≈28 display rows at 120 cols)
+        // does NOT fit — the view must scroll once the cursor is at the
+        // bottom, putting rows above the viewport.
+        st.plan_sel = pv_row_count(&st) - 1;
+        let all = render_text(&mut st, 120, 20);
+        // No panic = the regression is fixed; hits exist for the visible
+        // rows only — every rect inside the screen, the cursor's row
+        // included (it is at the bottom of the scrolled view).
+        assert!(
+            !st.hits.rows.is_empty(),
+            "visible rows must stay clickable, got:\n{all}"
+        );
+        for r in &st.hits.rows {
+            assert!(
+                r.rect.y < 20 && r.rect.x + r.rect.width <= 120,
+                "hit rect off-screen: {:?}",
+                r.rect
+            );
+        }
+        assert!(
+            st.hits.rows.iter().any(|r| r.idx == st.plan_sel),
+            "the cursor's row (bottom of the scrolled view) must be hittable"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
