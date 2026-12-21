@@ -4,7 +4,7 @@
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Clear, Paragraph, Tabs};
+use ratatui::widgets::{Block, Clear, Paragraph};
 use ratatui::Frame;
 use crate::engine::human;
 use crate::plan::MethodKind;
@@ -55,11 +55,6 @@ pub(crate) fn render(f: &mut Frame, st: &mut State) {
     let tabs_h = u16::from(vis.len() > 1);
     let labels: Vec<&str> = vis.iter().map(|&i| TABS[i]).collect();
     let sel_pos = vis.iter().position(|&i| i == st.tab).unwrap_or(0);
-    let tabs = Tabs::new(labels.iter().copied()).select(sel_pos).style(
-        Style::default()
-            .fg(Color::DarkGray)
-            .bg(Color::Reset),
-    );
     // Status messages (picker stamp, save results, errors) get their own
     // line on EVERY tab — they used to render only inside the backup panel,
     // so stamping the destination from the plan tab showed nothing
@@ -75,16 +70,15 @@ pub(crate) fn render(f: &mut Frame, st: &mut State) {
     } else {
         0
     };
-    // Kyo 15:57: the two-line gap under the tab bar is GONE — the status
-    // bar moved UP to sit directly beneath the tabs (more visible: the
-    // UNSAVED badge no longer hides at the bottom), and the tabs chunk
-    // shrank to the one row the Tabs widget actually uses. The content
-    // gains those rows.
+    // Kyo 16:37: the STATUS bar is the first row now, the (beveled) tab
+    // bar sits directly below it, then the content. Kyo 15:57 had already
+    // pulled the status up; the swap puts the identity strip on top and
+    // the tabs against the content they switch.
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(tabs_h), // tabs (0 = single-tab scope: hidden)
-            Constraint::Length(1),      // status bar (Kyo 15:57: up here)
+            Constraint::Length(1),      // status bar (Kyo 16:37: FIRST)
+            Constraint::Length(tabs_h), // beveled tab bar (0 = single-tab scope: hidden)
             Constraint::Min(8),         // content (+ every overlay)
             Constraint::Length(bars_h),
             Constraint::Length(msg_h),
@@ -92,34 +86,7 @@ pub(crate) fn render(f: &mut Frame, st: &mut State) {
         .split(f.area());
 
     if tabs_h > 0 {
-        f.render_widget(tabs, chunks[0]);
-    }
-
-    // Kyo 15:57: the tab bar answers the mouse. The geometry mirrors
-    // ratatui's Tabs layout exactly: each tab = 1 space pad + title +
-    // 1 space pad (+ a `|` divider between tabs, which stays a dead zone).
-    // Hits only exist while no modal/overlay is up — the bar must never
-    // switch tabs through a dialog.
-    if tabs_h > 0 && !overlays_open(st) {
-        let mut x = chunks[0].x;
-        for (i, label) in labels.iter().enumerate() {
-            if x >= chunks[0].right() {
-                break;
-            }
-            let w = (label.chars().count() as u16 + 2).min(chunks[0].right() - x);
-            crate::tui::mouse::register(
-                &mut st.hits,
-                crate::tui::buttons::RowKind::Tab,
-                i,
-                Rect {
-                    x,
-                    y: chunks[0].y,
-                    width: w,
-                    height: 1,
-                },
-            );
-            x += label.chars().count() as u16 + 2 + u16::from(i + 1 < labels.len());
-        }
+        render_tab_bar(f, st, chunks[1], &labels, sel_pos);
     }
 
     // #05 (Kyo): the profile tab is gone — 4 tabs now (capabilities,
@@ -231,9 +198,72 @@ pub(crate) fn render(f: &mut Frame, st: &mut State) {
         Style::default().fg(Color::White).bg(Color::Black).add_modifier(Modifier::BOLD),
     )]))
     .style(Style::default().bg(Color::DarkGray).fg(Color::White));
-    // Kyo 15:57: rendered LAST but placed at the TOP (chunks[1]) — the
-    // status bar sits directly under the tab bar now.
-    f.render_widget(status_line, chunks[1]);
+    // Kyo 16:37: rendered LAST but placed at the TOP (chunks[0]) — the
+    // status bar is the FIRST row, the tab bar below it.
+    f.render_widget(status_line, chunks[0]);
+}
+
+/// One row of beveled tabs (Kyo 16:37: "diagonal block characters … more
+/// like tabs"). Each tab is `◢ label ◣` — the lower-left/lower-right
+/// triangle shoulders flare the tab outward at the base, like a physical
+/// tab sitting on the content below. The selected tab takes the house
+/// highlight (cyan bg + black bold — the same idiom as a selected list
+/// row); the others stay DarkGray. One space between tabs; the wedges do
+/// the separating.
+///
+/// Also registers the per-tab mouse hits — the geometry is ours now, no
+/// more mirroring ratatui's Tabs layout. Hits only exist while no
+/// modal/overlay is up (clicking through a dialog must never switch
+/// tabs).
+fn render_tab_bar(f: &mut Frame, st: &mut State, area: Rect, labels: &[&str], sel: usize) {
+    if area.is_empty() {
+        return;
+    }
+    // The bar owns its row (transparency rule — no bleed-through).
+    f.render_widget(Clear, area);
+    let hi = Style::default()
+        .fg(Color::Black)
+        .bg(Color::Cyan)
+        .add_modifier(Modifier::BOLD);
+    let dim = Style::default().fg(Color::DarkGray);
+    let mut x = area.x;
+    for (i, label) in labels.iter().enumerate() {
+        if i > 0 {
+            x += 1; // one space between tabs
+        }
+        let seg_w = label.chars().count() as u16 + 2; // ◢ + label + ◣
+        let w = seg_w.min(area.right().saturating_sub(x));
+        if w < 4 {
+            break; // no room for even a wedge + a character
+        }
+        let style = if i == sel { hi } else { dim };
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                format!("◢{label}◣"),
+                style,
+            ))),
+            Rect {
+                x,
+                y: area.y,
+                width: w,
+                height: 1,
+            },
+        );
+        if !overlays_open(st) {
+            crate::tui::mouse::register(
+                &mut st.hits,
+                crate::tui::buttons::RowKind::Tab,
+                i,
+                Rect {
+                    x,
+                    y: area.y,
+                    width: w,
+                    height: 1,
+                },
+            );
+        }
+        x += seg_w;
+    }
 }
 
 /// True while any modal/overlay owns the screen — the tab bar's mouse hits
@@ -816,18 +846,51 @@ mod tests {
             .collect()
     }
 
-    /// Kyo 15:57: the status bar sits DIRECTLY under the tab bar (row 1)
-    /// — the two-row gap is gone and the content starts at row 2.
+    /// Kyo 16:37: the STATUS bar is the first row, the (beveled) tab bar
+    /// sits directly below it, content starts at row 2 — no gap.
     #[test]
-    fn status_bar_sits_directly_under_tabs() {
+    fn status_bar_first_tab_bar_below_it() {
         let mut st = State::new(None);
         let rows = screen_rows(&mut st, 120, 40);
-        assert!(rows[0].contains("capabilities"), "row0 = tab bar, got:\n{}", rows[0]);
-        assert!(rows[1].contains("keel"), "row1 = status bar, got:\n{}", rows[1]);
+        assert!(rows[0].contains("keel"), "row0 = status bar, got:\n{}", rows[0]);
+        assert!(
+            rows[1].contains("capabilities") && rows[1].contains('◢'),
+            "row1 = beveled tab bar, got:\n{}",
+            rows[1]
+        );
         assert!(
             !rows[2].trim().is_empty(),
-            "row2 = content (no gap left), got:\n{}",
+            "row2 = content (no gap), got:\n{}",
             rows[2]
+        );
+    }
+
+    /// Kyo 16:37: the selected tab carries the house highlight (cyan bg);
+    /// every tab gets its ◢/◣ shoulders.
+    #[test]
+    fn selected_tab_is_highlighted() {
+        use ratatui::backend::TestBackend;
+        use ratatui::style::Color;
+        use ratatui::Terminal;
+        let mut st = State::new(None);
+        st.menu = None; // st.tab defaults to 1 = plan+options
+        let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        term.draw(|f| render(f, &mut st)).unwrap();
+        let buf = term.backend().buffer().clone();
+        // Row 1 = tabs. Segment 0 "◢ capabilities ◣" = 16 cols at x=0,
+        // one space, segment 1 "◢ plan+options ◣" starts at x=17.
+        assert_eq!(buf[(0, 1)].symbol(), "◢", "left shoulder");
+        assert_eq!(buf[(15, 1)].symbol(), "◣", "right shoulder of seg 0");
+        assert_eq!(buf[(17, 1)].symbol(), "◢", "selected tab starts at 17");
+        assert_eq!(
+            buf[(17, 1)].bg,
+            Color::Cyan,
+            "the selected tab is highlighted"
+        );
+        assert_eq!(
+            buf[(0, 1)].bg,
+            Color::Reset,
+            "an unselected tab is not"
         );
     }
 
@@ -837,11 +900,12 @@ mod tests {
     fn tab_click_switches_tab() {
         let mut st = State::new(None);
         let _ = screen_rows(&mut st, 120, 40); // draws + registers the hits
-        // " capabilities " = 14 chars + 2 pads + 1 divider → " plan+options "
-        // starts at 17 (16 wide) + 1 divider → " backup " starts at x=34.
-        crate::tui::mouse::mouse_down(&mut st, 35, 0);
+        // Row 1 = the beveled bar: "◢ capabilities ◣" = 16 cols at x=0,
+        // one space → "◢ plan+options ◣" at 17, one space → "◢ backup ◣"
+        // at x=34.
+        crate::tui::mouse::mouse_down(&mut st, 35, 1);
         assert_eq!(st.tab, 2, "click on the ' backup ' tab");
-        crate::tui::mouse::mouse_down(&mut st, 3, 0);
+        crate::tui::mouse::mouse_down(&mut st, 3, 1);
         assert_eq!(st.tab, 0, "click on the first tab");
     }
 
@@ -867,7 +931,7 @@ mod tests {
             "no tab hits may exist behind a dialog"
         );
         let before = st.tab;
-        crate::tui::mouse::mouse_down(&mut st, 35, 0);
+        crate::tui::mouse::mouse_down(&mut st, 35, 1);
         assert_eq!(st.tab, before, "tab unchanged while the dialog is open");
     }
 
@@ -902,4 +966,5 @@ mod tests {
         );
     }
 }
+
 
