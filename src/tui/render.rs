@@ -171,10 +171,11 @@ pub(crate) fn render(f: &mut Frame, st: &mut State) {
         crate::tui::restoretab::browse::render_browse(f, st, chunks[2]);
     }
 
-    let profile_s = match &st.profile {
-        Some((pp, p)) => format!("{} ({})", p.name, pp.display()),
-        None => "— no profile —".to_string(),
-    };
+    // Kyo 17:20 (lab-pc live-USB test): the status bar must NOT show the
+    // backup-PLAN profile in restore mode — a restore reads from the
+    // backup medium, the plan is irrelevant there. In restore scope the
+    // bar names the RESTORE context instead (the loaded day, or that no
+    // day is loaded yet).
     let run_s = if st.running {
         " RUNNING… "
     } else if let Some(d) = st.run_done {
@@ -182,17 +183,32 @@ pub(crate) fn render(f: &mut Frame, st: &mut State) {
     } else {
         ""
     };
-    // Kyo 2026-12-19: the badge follows the quit guard — UNSAVED means
-    // unsaved USER EDITS. A seeded-but-untouched profile (regenerates from
-    // detection) shows nothing: nothing to save, nothing to nag about.
-    let dirty = if st.profile_dirty && st.profile_edited { " · UNSAVED " } else { "" };
-    // Kyo 15:13: the key legend is GONE from the status bar — every key
-    // is a button now (with its key hint on the button itself); the bar
-    // keeps only the identity + profile + run state.
-    let status = format!(
-        " keel {}  ·  profile: {profile_s}{run_s}{dirty} ",
-        env!("CARGO_PKG_VERSION")
-    );
+    let status = if st.tab_scope == crate::tui::state::TabScope::Restore {
+        let day_s = match st.restore.as_ref().filter(|rd| !rd.day.day_dir.as_os_str().is_empty()) {
+            Some(rd) => format!("day: {}", rd.day.day_dir.display()),
+            None => "no backup day loaded".to_string(),
+        };
+        format!(
+            " keel {}  ·  restore  ·  {day_s}{run_s} ",
+            env!("CARGO_PKG_VERSION")
+        )
+    } else {
+        let profile_s = match &st.profile {
+            Some((pp, p)) => format!("{} ({})", p.name, pp.display()),
+            None => "— no profile —".to_string(),
+        };
+        // Kyo 2026-12-19: the badge follows the quit guard — UNSAVED means
+        // unsaved USER EDITS. A seeded-but-untouched profile (regenerates from
+        // detection) shows nothing: nothing to save, nothing to nag about.
+        let dirty = if st.profile_dirty && st.profile_edited { " · UNSAVED " } else { "" };
+        // Kyo 15:13: the key legend is GONE from the status bar — every key
+        // is a button now (with its key hint on the button itself); the bar
+        // keeps only the identity + profile + run state.
+        format!(
+            " keel {}  ·  profile: {profile_s}{run_s}{dirty} ",
+            env!("CARGO_PKG_VERSION")
+        )
+    };
     let status_line = Paragraph::new(Line::from(vec![Span::styled(
         status,
         Style::default().fg(Color::White).bg(Color::Black).add_modifier(Modifier::BOLD),
@@ -865,6 +881,39 @@ mod tests {
             !rows[2].trim().is_empty(),
             "row2 = content (no gap), got:\n{}",
             rows[2]
+        );
+    }
+
+    /// Kyo 17:20 (lab-pc live-USB test): the status bar must NOT carry the
+    /// backup-PLAN profile in restore mode — it names the restore context
+    /// instead. Non-restore scopes keep the profile.
+    #[test]
+    fn status_bar_hides_the_profile_in_restore_mode() {
+        let mut st = State::new(None);
+        st.tab_scope = crate::tui::state::TabScope::Restore;
+        let rows = screen_rows(&mut st, 120, 40);
+        assert!(
+            !rows[0].contains("profile:"),
+            "restore status bar must not show the profile, got:\n{}",
+            rows[0]
+        );
+        assert!(
+            rows[0].contains("restore"),
+            "restore status bar names the mode, got:\n{}",
+            rows[0]
+        );
+        assert!(
+            rows[0].contains("no backup day loaded"),
+            "restore status bar names the day state, got:\n{}",
+            rows[0]
+        );
+        // And outside restore scope the profile line is still there.
+        let mut st2 = State::new(None);
+        let rows2 = screen_rows(&mut st2, 120, 40);
+        assert!(
+            rows2[0].contains("profile:"),
+            "non-restore status bar keeps the profile, got:\n{}",
+            rows2[0]
         );
     }
 
