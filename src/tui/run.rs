@@ -1076,14 +1076,26 @@ pub(crate) fn run_loop(
         }
 
         match ev.code {
-            KeyCode::Char('1') => st.tab = 0,
-            KeyCode::Char('2') => st.tab = 1,
-            KeyCode::Char('3') => st.tab = 2,
-            KeyCode::Char('4') => st.tab = 3,
-            KeyCode::Left => st.tab = (st.tab + 3) % 4,
-            KeyCode::Right => st.tab = (st.tab + 1) % 4,
-            KeyCode::Tab => st.tab = (st.tab + 1) % 4,
-            KeyCode::BackTab => st.tab = (st.tab + 3) % 4,
+            // Kyo 14:14: number keys + ←/→/Tab cycle within the VISIBLE
+            // (scoped) tab set — the menu selection decides which tabs
+            // exist; `st.tab` stays an absolute index.
+            KeyCode::Char(c @ '1'..='4') => {
+                let vis = crate::tui::state::scope_tabs(st.tab_scope);
+                let n = (c as u8 - b'0') as usize;
+                if let Some(&t) = vis.get(n - 1) {
+                    st.tab = t;
+                }
+            }
+            KeyCode::Left | KeyCode::BackTab => {
+                let vis = crate::tui::state::scope_tabs(st.tab_scope);
+                let pos = vis.iter().position(|&i| i == st.tab).unwrap_or(0);
+                st.tab = vis[(pos + vis.len() - 1) % vis.len()];
+            }
+            KeyCode::Right | KeyCode::Tab => {
+                let vis = crate::tui::state::scope_tabs(st.tab_scope);
+                let pos = vis.iter().position(|&i| i == st.tab).unwrap_or(0);
+                st.tab = vis[(pos + 1) % vis.len()];
+            }
 
             KeyCode::Char('i') | KeyCode::Char('I') => {
                 st.cap_show_hidden = !st.cap_show_hidden;

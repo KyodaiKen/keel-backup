@@ -4,7 +4,7 @@
 use ratatui::layout::{Constraint, Direction, Layout};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Paragraph, Tabs};
+use ratatui::widgets::{Block, Clear, Paragraph, Tabs};
 use ratatui::Frame;
 use crate::engine::human;
 use crate::plan::MethodKind;
@@ -32,7 +32,25 @@ pub(crate) fn render(f: &mut Frame, st: &mut State) {
     st.hits.btns.clear();
     st.hits.rows.clear();
 
-    let tabs = Tabs::new(TABS).select(st.tab).style(
+    // TUI rework 2026-12-21 (Kyo 14:14 field report): with the greeting
+    // menu open the screen behind it must be EMPTY — we don't know what
+    // the user will pick yet, so no tabs/content/footer bleed through.
+    // The menu (and any dialog over it) IS the whole screen.
+    if st.menu.is_some() {
+        f.render_widget(Clear, f.area());
+        crate::tui::menu::render_menu(f, st, f.area());
+        if st.dialog.is_some() {
+            crate::tui::dialogs::render_dialog(f, st, f.area());
+        }
+        return;
+    }
+
+    // Kyo 14:14: only the tabs RELEVANT to the menu selection show — the
+    // bar renders the scope's tabs; `st.tab` stays an absolute index.
+    let vis = crate::tui::state::scope_tabs(st.tab_scope);
+    let labels: Vec<&str> = vis.iter().map(|&i| TABS[i]).collect();
+    let sel_pos = vis.iter().position(|&i| i == st.tab).unwrap_or(0);
+    let tabs = Tabs::new(labels).select(sel_pos).style(
         Style::default()
             .fg(Color::DarkGray)
             .bg(Color::Reset),
@@ -133,12 +151,9 @@ pub(crate) fn render(f: &mut Frame, st: &mut State) {
         crate::tui::restoretab::render_restore_confirm(f, st, chunks[1]);
     }
 
-    // TUI rework 2026-12-21: the greeting menu + generic dialog sit on
-    // TOP of everything (full-screen-rooted modals — the menu is the root
-    // screen; a dialog may open over it).
-    if st.menu.is_some() {
-        crate::tui::menu::render_menu(f, st, f.area());
-    }
+    // TUI rework 2026-12-21: the generic dialog sits on TOP of everything
+    // (the menu early-returns above — this is the dialog-over-mode-screen
+    // path).
     if st.dialog.is_some() {
         crate::tui::dialogs::render_dialog(f, st, f.area());
     }

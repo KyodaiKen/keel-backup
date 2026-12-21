@@ -218,19 +218,22 @@ pub(crate) fn button_text(label: &str, key: Option<char>) -> String {
 /// Bevel styles per state. Raised: top/left border LIGHT, bottom/right
 /// DARK (classic 3D). Pressed: inverted (sunken). Disabled: all dark grey.
 fn styles(state: BtnState) -> (Style, Style, Style, Style) {
-    // (top/bleft border, side/bottom border, middle text, middle bg)
+    // (top/left border, side/bottom border, middle text, middle bg)
+    // Kyo 14:14: NO background fill on buttons — they read as coherent
+    // outlines (the old DarkGray interior made them look like filled
+    // chips). Only the PRESSED state fills (black = the sink cue).
     match state {
         BtnState::Normal => (
             Style::default().fg(Color::White),
             Style::default().fg(Color::DarkGray),
             Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
-            Style::default().bg(Color::DarkGray),
+            Style::default(),
         ),
         BtnState::Hover => (
             Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
             Style::default().fg(Color::Gray),
             Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
-            Style::default().bg(Color::DarkGray),
+            Style::default(),
         ),
         BtnState::Pressed => (
             Style::default().fg(Color::DarkGray),
@@ -256,8 +259,11 @@ pub(crate) fn draw_button(f: &mut Frame, x: u16, y: u16, label: &str, state: Btn
     let w = button_width(label);
     let (top_st, bot_st, text_st, bg_st) = styles(state);
     let hbar = "─";
+    // Kyo 14:14 field report: the top/bottom lines used to carry an EXTRA
+    // hbar after ┌/└ (w+1 chars) — the Paragraph area clipped the ┐/┘ off,
+    // so the right corners vanished. Exactly `w` chars, no more.
     let top = Line::from(Span::styled(
-        format!("┌{hbar}{}┐", hbar.repeat(w.saturating_sub(2) as usize)),
+        format!("┌{}┐", hbar.repeat(w.saturating_sub(2) as usize)),
         top_st,
     ));
     // Center the label inside the inner width (w - 2), 1-space padding.
@@ -274,7 +280,7 @@ pub(crate) fn draw_button(f: &mut Frame, x: u16, y: u16, label: &str, state: Btn
         Span::styled("│", top_st),
     ]);
     let bot = Line::from(Span::styled(
-        format!("└{hbar}{}┘", hbar.repeat(w.saturating_sub(2) as usize)),
+        format!("└{}┘", hbar.repeat(w.saturating_sub(2) as usize)),
         bot_st,
     ));
     let area = Rect { x, y, width: w, height: 3 };

@@ -18,7 +18,7 @@ use ratatui::Frame;
 
 use crate::tui::buttons::{button_text, button_width, wrap_buttons, BtnSpec};
 use crate::tui::modals::overlay;
-use crate::tui::state::State;
+use crate::tui::state::{scope_tabs, State, TabScope};
 
 /// Where `keel install` puts the binary (concept entry 1).
 pub(crate) const BIN_PATH: &str = "/usr/local/bin/keel";
@@ -66,13 +66,16 @@ pub(crate) struct MenuEntry {
     pub(crate) enabled: bool,
 }
 
-/// The greeting menu state: entries + cursor. Rebuilt fresh every time it
-/// opens (`MenuState::new` re-probes install state — the concept requires
-/// re-evaluation at EVERY display).
+/// The greeting menu state: entries + cursor + first visible content line
+/// (the hint lines made entries multi-line, so the modal scrolls on tiny
+/// terminals). Rebuilt fresh every time it opens (`MenuState::new` re-
+/// probes install state — the concept requires re-evaluation at EVERY
+/// display).
 #[derive(Debug, Clone)]
 pub(crate) struct MenuState {
     pub(crate) entries: Vec<MenuEntry>,
     pub(crate) sel: usize,
+    pub(crate) scroll: usize,
 }
 
 impl MenuState {
@@ -159,7 +162,7 @@ impl MenuState {
             enabled: true,
         });
 
-        MenuState { entries, sel: 0 }
+        MenuState { entries, sel: 0, scroll: 0 }
     }
 }
 
@@ -228,21 +231,28 @@ pub(crate) fn activate_index(st: &mut State, idx: usize) {
                 "`{label}` — install/uninstall/repair semantics land in a later increment"
             );
         }
+        // Kyo 14:14: the selection also scopes the tab bar — only the
+        // tabs relevant to the chosen flow show from here on.
         "manage" => {
             st.menu = None;
+            st.tab_scope = TabScope::Plans;
+            st.tab = scope_tabs(TabScope::Plans)[0];
             crate::tui::profiles::open_switcher(st);
         }
         "start" => {
             st.menu = None;
-            st.tab = 1; // the plan tab: pick + run
+            st.tab_scope = TabScope::Backup;
+            st.tab = scope_tabs(TabScope::Backup)[0]; // the plan tab: pick + run
         }
         "restore" => {
             st.menu = None;
-            st.tab = 3;
+            st.tab_scope = TabScope::Restore;
+            st.tab = scope_tabs(TabScope::Restore)[0];
         }
         "browse" => {
             st.menu = None;
-            st.tab = 3;
+            st.tab_scope = TabScope::Restore;
+            st.tab = scope_tabs(TabScope::Restore)[0];
             st.msg = "connect the backup media, pick a day — Browse opens the file view".into();
         }
         "quit" => {
@@ -256,9 +266,13 @@ pub(crate) fn activate_index(st: &mut State, idx: usize) {
 /// Render the greeting menu as a full-screen-rooted modal: banner title,
 /// entry rows (click-to-select), and the button bar below (the concept's
 /// "navigation clues = real clickable buttons").
+///
+/// Kyo 14:14: each entry's description gets its OWN word-wrapped line
+/// under the label (never truncated), so entries are multi-line blocks —
+/// the row hit-rect covers the whole block, and the modal scrolls on tiny
+/// terminals (the cursor entry is always kept visible).
 pub(crate) fn render_menu(f: &mut Frame, st: &mut State, area: Rect) {
     let Some(m) = st.menu.as_ref() else { return };
-    let n = m.entries.len();
 
     // Button bar: Select (fires the cursor entry) + Quit. Flex-wrapped.
     let btns = vec![
@@ -273,9 +287,45 @@ pub(crate) fn render_menu(f: &mut Frame, st: &mut State, area: Rect) {
     let bar_rows = wrap_buttons(&widths, inner_w).len().max(1);
     let bar_h = (bar_rows as u16) * 3 + bar_rows.saturating_sub(1) as u16;
 
-    // Modal: borders (2) + entries + gap + button bar.
+    // Per-entry content: the label line + the word-wrapped hint lines.
+    let hint_w = (inner_w as usize).saturating_sub(4).max(8); // 4-col indent
+    let hint_lines: Vec<Vec<String>> = m
+        .entries
+        .iter()
+        .map(|e| {
+            if e.hint.is_empty() {
+                Vec::new()
+            } else {
+                crate::tui::render::wrap(&e.hint, hint_w)
+            }
+        })
+        .collect();
+    let block_lines: Vec<usize> = hint_lines.iter().map(|h| h.len() + 1).collect();
+    let content_h: usize = block_lines.iter().sum();
+
+    // Scroll window: the selected entry's block must be fully visible.
     let mw = inner_w + 2;
-    let mh = n as u16 + 1 + bar_h + 2;
+    let max_mh = area.height.saturating_sub(2);
+    let want_mh = content_h as u16 + 1 + bar_h + 2;
+    let mh = want_mh.min(max_mh).max(5);
+    let visible_h = (mh as usize).saturating_sub(2 + 1 + bar_h as usize);
+    let mut scroll = m.scroll.min(content_h.saturating_sub(1));
+    let mut sel_start = 0;
+    for (i, &bl) in block_lines.iter().enumerate() {
+        if i == m.sel {
+            break;
+        }
+        sel_start += bl;
+    }
+    let sel_end = sel_start + block_lines.get(m.sel).copied().unwrap_or(1) - 1;
+    if sel_start < scroll {
+        scroll = sel_start;
+    }
+    if visible_h > 0 && sel_end >= scroll + visible_h {
+        scroll = sel_end + 1 - visible_h;
+    }
+    scroll = scroll.min(content_h.saturating_sub(visible_h.max(1)));
+
     let parea = Rect {
         x: area.x + area.width.saturating_sub(mw) / 2,
         y: area.y + area.height.saturating_sub(mh) / 2,
@@ -286,54 +336,76 @@ pub(crate) fn render_menu(f: &mut Frame, st: &mut State, area: Rect) {
         return; // terminal too small — nothing sane to draw
     }
 
-    // Entry rows: marker + label + hint, truncated to the inner width
-    // (no wrap — the registered row rects are one line each).
+    // Content lines: label (marker + selection style) + hint lines
+    // (indented, white — Kyo 12-17: hints readable, never DarkGray).
     let maxw = (mw - 4) as usize; // borders + marker slack
-    let lines: Vec<Line> = m
-        .entries
-        .iter()
-        .enumerate()
-        .map(|(i, e)| {
-            let marker = if i == m.sel { " ▸ " } else { "   " };
-            let mut text = format!("{}{}  — {}", marker, e.label, e.hint);
-            if text.chars().count() > maxw {
-                text = text.chars().take(maxw.saturating_sub(1)).collect::<String>() + "…";
-            }
-            let style = if !e.enabled {
-                Style::default().fg(Color::DarkGray)
-            } else if i == m.sel {
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default()
-            };
-            Line::from(Span::styled(text, style))
-        })
-        .collect();
+    let mut lines: Vec<Line> = Vec::new();
+    for (i, e) in m.entries.iter().enumerate() {
+        let marker = if i == m.sel { " ▸ " } else { "   " };
+        let mut label = format!("{marker}{}", e.label);
+        if label.chars().count() > maxw {
+            label = label.chars().take(maxw.saturating_sub(1)).collect::<String>() + "…";
+        }
+        let label_style = if !e.enabled {
+            Style::default().fg(Color::DarkGray)
+        } else if i == m.sel {
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Cyan)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::White).add_modifier(Modifier::BOLD)
+        };
+        lines.push(Line::from(Span::styled(label, label_style)));
+        let hint_style = if !e.enabled {
+            Style::default().fg(Color::DarkGray)
+        } else {
+            Style::default().fg(Color::White)
+        };
+        for h in &hint_lines[i] {
+            lines.push(Line::from(Span::styled(format!("    {h}"), hint_style)));
+        }
+    }
+
+    // Persist the scroll window (last use of the `m` borrow is above —
+    // NLL lets this mutable borrow through here).
+    if let Some(mm) = st.menu.as_mut() {
+        mm.scroll = scroll;
+    }
 
     let block = Block::bordered().title(format!(
         " KEEL BACKUP SUITE {} ",
         env!("CARGO_PKG_VERSION")
     ));
-    overlay(f, parea, block, lines, false, (0, 0));
+    overlay(f, parea, block, lines, false, (0, scroll as u16));
 
-    // Register the entry rows (click-to-select), then draw the button bar
-    // inside the modal (it clears its own rows — transparency rule).
-    for (i, _) in m.entries.iter().enumerate() {
+    // Register the entry rows (click-to-select) — each row covers its
+    // WHOLE block (label + hints), clipped to the visible window.
+    let mut abs = 0;
+    for (i, &bl) in block_lines.iter().enumerate() {
+        let start = abs;
+        let end = abs + bl;
+        abs = end;
+        if end <= scroll || start >= scroll + visible_h {
+            continue; // fully outside the window
+        }
+        let top = start.max(scroll) - scroll;
+        let bottom = end.min(scroll + visible_h) - scroll;
         crate::tui::mouse::register(
             &mut st.hits,
             crate::tui::buttons::RowKind::MenuEntry,
             i,
             Rect {
                 x: parea.x + 1,
-                y: parea.y + 1 + i as u16,
+                y: parea.y + 1 + top as u16,
                 width: mw - 2,
-                height: 1,
+                height: (bottom - top) as u16,
             },
         );
     }
+
+    // Button bar inside the modal (it clears its own rows — transparency
+    // rule), positioned below the (possibly scrolled) content window.
     let pressed = st.hits.pressed.clone();
     let hover = st.hits.hover.clone();
     crate::tui::buttons::draw_button_bar(
@@ -341,7 +413,7 @@ pub(crate) fn render_menu(f: &mut Frame, st: &mut State, area: Rect) {
         &mut st.hits,
         Rect {
             x: parea.x + 1,
-            y: parea.y + 1 + n as u16 + 1,
+            y: parea.y + mh - bar_h - 1,
             width: mw - 2,
             height: bar_h + 1,
         },
@@ -427,6 +499,82 @@ mod tests {
         activate_index(&mut st, idx);
         assert!(st.menu.is_none());
         assert_eq!(st.tab, 1);
+        // Kyo 14:14: the selection scopes the tab bar.
+        assert_eq!(st.tab_scope, TabScope::Backup);
+        assert_eq!(scope_tabs(st.tab_scope), &[1, 2]);
+    }
+
+    #[test]
+    fn hints_render_as_wrapped_lines_not_truncated() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        let mut st = State::new(None);
+        // A deliberately long hint that a one-line layout would truncate.
+        st.menu = Some(MenuState {
+            entries: vec![MenuEntry {
+                cmd: "browse".into(),
+                label: "Browse through a backup".into(),
+                hint: "pick a day and browse the files — btrfs-send days may need a temporary restore, so make sure there is room on the target device".into(),
+                enabled: true,
+            }],
+            sel: 0,
+            scroll: 0,
+        });
+        let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        term.draw(|f| crate::tui::render::render(f, &mut st)).unwrap();
+        let buf = term.backend().buffer();
+        let all: String = buf.content().iter().map(|c| c.symbol()).collect::<Vec<_>>().concat();
+        // No ellipsis truncation anywhere…
+        assert!(!all.contains('…'), "hints must wrap, not truncate");
+        // …and the hint tail lands on its own wrapped line.
+        assert!(all.contains("target device"), "wrapped hint tail missing");
+        // The row hit-rect covers the whole multi-line block.
+        let row = st.hits.rows.iter().find(|r| matches!(r.kind, crate::tui::buttons::RowKind::MenuEntry)).unwrap();
+        assert!(row.rect.height >= 2, "multi-line block, got height {}", row.rect.height);
+    }
+
+    #[test]
+    fn menu_open_clears_the_background() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        // Kyo 14:14: with the menu up, NOTHING behind it — no tab bar,
+        // no panel content, no footer.
+        let mut st = State::new(None);
+        st.menu = Some(MenuState::new());
+        let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        term.draw(|f| crate::tui::render::render(f, &mut st)).unwrap();
+        let buf = term.backend().buffer();
+        let all: String = buf.content().iter().map(|c| c.symbol()).collect::<Vec<_>>().concat();
+        assert!(!all.contains("capabilities"), "tab bar must not bleed through");
+        // ("backup plan" would false-positive on the "Manage backup
+        // plans" entry — use panel-only text.)
+        assert!(!all.contains("no profile found"), "panel content must not bleed through");
+        assert!(!all.contains("keys: 1-4"), "footer must not bleed through");
+        assert!(all.contains("KEEL BACKUP SUITE"), "menu itself present");
+    }
+
+    #[test]
+    fn button_corners_use_edge_characters() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        // Kyo 14:14: the right corners used to be clipped off (the top/
+        // bottom lines were one char too wide). Every drawn button must
+        // carry all four corners at its registered rect edges.
+        let mut st = State::new(None);
+        st.menu = Some(MenuState::new());
+        let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        term.draw(|f| crate::tui::render::render(f, &mut st)).unwrap();
+        let buf = term.backend().buffer();
+        let quit = st.hits.btns.iter().find(|b| b.cmd == "menu:quit").expect("quit button registered");
+        let r = quit.rect;
+        let sym = |x: u16, y: u16| buf[(x, y)].symbol().to_string();
+        assert_eq!(sym(r.x, r.y), "┌", "top-left corner");
+        assert_eq!(sym(r.x + r.width - 1, r.y), "┐", "top-right corner");
+        assert_eq!(sym(r.x, r.y + r.height - 1), "└", "bottom-left corner");
+        assert_eq!(sym(r.x + r.width - 1, r.y + r.height - 1), "┘", "bottom-right corner");
+        // No background fill on the interior (Kyo: coherent outlines).
+        let inner = &buf[(r.x + 1, r.y + 1)];
+        assert_eq!(inner.bg, ratatui::style::Color::Reset, "button interior must not be filled");
     }
 
     #[test]
@@ -486,9 +634,11 @@ mod tests {
                 enabled: false,
             }],
             sel: 0,
+            scroll: 0,
         });
         activate_current(&mut st);
         assert!(st.msg.contains("live environment"), "got: {}", st.msg);
         assert!(!st.quit_requested);
     }
 }
+

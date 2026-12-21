@@ -23,6 +23,34 @@ use crate::tui::srcfields::SrcFieldId;
 // "backup". 5 tabs → 4.
 pub(crate) const TABS: [&str; 4] = [" capabilities ", " plan ", " backup ", " restore "];
 
+/// Which tabs the menu selection makes relevant (Kyo 14:14: "depending on
+/// what's selected, the TUI should only show the relevant tabs"). Tab
+/// indices stay ABSOLUTE (0 caps, 1 plan, 2 backup, 3 restore) — the
+/// scope only filters what the bar shows and what ←/→/1-4 cycle through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum TabScope {
+    /// Nothing picked yet (the menu is up — the tab bar is hidden anyway).
+    #[default]
+    All,
+    /// "Manage backup plans" — detection feeds the plan's sources.
+    Plans,
+    /// "Start a Backup based on a plan" — the plan + its run log.
+    Backup,
+    /// "Restore" / "Browse" — the restore flow + the shared log (restore
+    /// output streams into it, `log_restore`).
+    Restore,
+}
+
+/// The visible tab indices for a scope (rvalue static promotion → 'static).
+pub(crate) fn scope_tabs(scope: TabScope) -> &'static [usize] {
+    match scope {
+        TabScope::All => &[0, 1, 2, 3],
+        TabScope::Plans => &[0, 1],
+        TabScope::Backup => &[1, 2],
+        TabScope::Restore => &[3, 2],
+    }
+}
+
 /// Open destination device picker (#5b): the candidate block devices
 /// plus the current selection/scroll.
 #[derive(Debug, Clone)]
@@ -373,7 +401,10 @@ pub(crate) struct State {
     // dialog set — run_loop checks it at the top of every iteration.
     pub(crate) menu: Option<MenuState>,
     pub(crate) dialog: Option<DialogState>,
-    pub(crate) quit_requested: bool
+    pub(crate) quit_requested: bool,
+    // Kyo 14:14: the menu selection scopes the tab bar (only relevant
+    // tabs show). Set by menu activation; `st.tab` stays absolute.
+    pub(crate) tab_scope: TabScope
 }
 
 impl State {
@@ -385,6 +416,7 @@ impl State {
             menu: Some(MenuState::new()),
             dialog: None,
             quit_requested: false,
+            tab_scope: TabScope::default(),
             // Plan tab first (Kyo, 2026-12-14): the plan is what users came
             // to see — capabilities stay one keypress away.
             tab: 1,
