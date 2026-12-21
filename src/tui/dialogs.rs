@@ -112,6 +112,43 @@ pub(crate) fn choice_activate_index(st: &mut State, idx: usize) {
         // ③: the Remove-profile confirm's destructive choice (the dialog
         // closes itself inside pv_remove_yes).
         "pv:rm-yes" => crate::tui::planview::pv_remove_yes(st),
+        // The unsaved-changes guard (Kyo 15:32): `save:<then>` writes the
+        // profile, `discard:<then>` reloads it; `then` = "menu" (ESC from
+        // the view) or "quit" (the greeting menu's Quit entry).
+        cmd if cmd.starts_with("save:") => {
+            let then = &cmd["save:".len()..];
+            crate::tui::profile_save::save_profile(st);
+            if st.name_prompt.is_some() {
+                // A completely new profile needs a name first — the prompt
+                // owns the screen from here; the menu (if any) would
+                // swallow its keys.
+                st.dialog = None;
+                st.menu = None;
+                return;
+            }
+            if st.profile_dirty {
+                // The save failed (its message says why) — the dialog
+                // stays so the user can cancel or retry.
+                return;
+            }
+            st.dialog = None;
+            if then == "quit" {
+                st.quit_requested = true;
+            } else {
+                crate::tui::menu::open(st);
+            }
+        }
+        cmd if cmd.starts_with("discard:") => {
+            let then = &cmd["discard:".len()..];
+            st.pv_edit = None;
+            st.reload();
+            st.dialog = None;
+            if then == "quit" {
+                st.quit_requested = true;
+            } else {
+                crate::tui::menu::open(st);
+            }
+        }
         other => st.msg = format!("dialog action `{other}` — not wired yet"),
     }
 }
@@ -273,6 +310,72 @@ mod tests {
         choice_activate_index(&mut st, 0); // "abort" — not wired yet
         assert!(st.msg.contains("not wired yet"), "got: {}", st.msg);
         assert!(st.dialog.is_some(), "an unknown action keeps the dialog open");
+    }
+
+    /// The unsaved-changes guard (Kyo 15:32): `save:<then>` writes the
+    /// profile and `discard:<then>` reloads it; both then honour `then`
+    /// ("menu" reopens the greeting menu, "quit" requests the exit).
+    /// A FAILED save keeps the dialog open (nothing is lost silently).
+    #[test]
+    fn guard_save_and_discard_choices_finish_and_leave() {
+        // A real profile on disk — the save path needs one.
+        let dir = std::env::temp_dir().join(format!("keel-tui-guard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pp = dir.join("profile.yaml");
+        std::fs::write(
+            &pp,
+            "name: guardtest\ndestination:\n  mount_point: /mnt/backup\n",
+        )
+        .unwrap();
+        let guard = |then: &str| {
+            DialogState::confirm(
+                "Unsaved profile changes",
+                &["Save, discard, or cancel?"],
+                &[
+                    ("Save changes", &format!("save:{then}")[..]),
+                    ("Discard changes", &format!("discard:{then}")[..]),
+                    ("Cancel", "close"),
+                ],
+            )
+        };
+        // save:menu — writes, clears dirty, opens the menu.
+        let mut st = State::new(Some(pp.display().to_string()));
+        st.menu = None;
+        st.profile_dirty = true;
+        st.profile_edited = true;
+        open(&mut st, guard("menu"));
+        choice_activate_index(&mut st, 0);
+        assert!(!st.profile_dirty, "the save must clear dirty");
+        assert!(st.dialog.is_none());
+        assert!(st.menu.is_some(), "save:menu reopens the greeting menu");
+        // discard:menu — reload clears dirty, opens the menu.
+        st.menu = None;
+        st.profile_dirty = true;
+        st.profile_edited = true;
+        open(&mut st, guard("menu"));
+        choice_activate_index(&mut st, 1);
+        assert!(!st.profile_dirty, "the discard must clear dirty");
+        assert!(st.menu.is_some());
+        // discard:quit — requests the exit instead.
+        st.menu = None;
+        st.profile_dirty = true;
+        st.profile_edited = true;
+        open(&mut st, guard("quit"));
+        choice_activate_index(&mut st, 1);
+        assert!(st.quit_requested, "discard:quit requests the exit");
+        assert!(st.dialog.is_none());
+        // A save with no profile loaded FAILS — the dialog stays open and
+        // nothing leaves the screen.
+        let mut st2 = State::new(None);
+        st2.menu = None;
+        st2.profile_dirty = true;
+        open(&mut st2, guard("menu"));
+        choice_activate_index(&mut st2, 0);
+        assert!(st2.dialog.is_some(), "a failed save keeps the dialog");
+        assert!(st2.menu.is_none(), "a failed save leaves nowhere");
+        assert!(!st2.quit_requested);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

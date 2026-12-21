@@ -298,6 +298,10 @@ pub(crate) struct State {
     pub(crate) pv_page: u8,
     pub(crate) pv_side_scroll: usize,
     pub(crate) pv_last_w: u16,
+    // Kyo 15:32: which WIDE-mode panel has focus (false = plan/left,
+    // true = options/right). Tab flips it; ↑↓ navigate within the focused
+    // panel. Narrow mode pages instead (`pv_page`), so this is inert there.
+    pub(crate) pv_focus_side: bool,
     // run
     pub(crate) events: Vec<Line<'static>>,
     pub(crate) bars: BTreeMap<usize, (u64, u64)>,
@@ -442,6 +446,7 @@ impl State {
             pv_page: 0,
             pv_side_scroll: 0,
             pv_last_w: 0,
+            pv_focus_side: false,
             // Plan tab first (Kyo, 2026-12-14): the plan is what users came
             // to see — capabilities stay one keypress away.
             tab: 1,
@@ -529,6 +534,7 @@ impl State {
         self.pv_edit = None;
         self.pv_borg_stage = None;
         self.pv_side_scroll = 0;
+        self.pv_focus_side = false;
         let ref_owned = self.active_ref.clone();
         match profile::load(ref_owned.as_deref()) {
             Ok((pp, prof)) => {

@@ -262,8 +262,17 @@ pub(crate) fn activate_index(st: &mut State, idx: usize) {
             st.msg = "connect the backup media, pick a day — Browse opens the file view".into();
         }
         "quit" => {
-            st.menu = None;
-            st.quit_requested = true;
+            // Unsaved-changes guard (Kyo 15:32): the menu's Quit must not
+            // bypass the same modal the ESC path shows — quitting used to
+            // drop unsaved edits silently (quit_requested skipped every
+            // guard). The dialog opens OVER the menu; its save/discard
+            // choices quit, Cancel stays.
+            if st.profile_dirty && st.profile_edited {
+                crate::tui::planview::pv_esc_guard(st, "quit");
+            } else {
+                st.menu = None;
+                st.quit_requested = true;
+            }
         }
         other => st.msg = format!("menu action `{other}` unknown"),
     }
@@ -488,6 +497,28 @@ mod tests {
         activate_quit(&mut st);
         assert!(st.quit_requested);
         assert!(st.menu.is_none());
+    }
+
+    /// Kyo 15:32: the menu's Quit must not bypass the unsaved-changes
+    /// guard — dirty+edited opens the save/discard/cancel modal (over the
+    /// menu); Cancel stays. Quitting with unsaved edits silently is gone.
+    #[test]
+    fn quit_entry_opens_the_guard_when_dirty() {
+        let mut st = State::new(None);
+        st.menu = Some(MenuState::new());
+        st.profile_dirty = true;
+        st.profile_edited = true;
+        activate_quit(&mut st);
+        assert!(!st.quit_requested, "the guard must hold the quit");
+        assert!(st.menu.is_some(), "the dialog opens OVER the menu");
+        let d = st.dialog.as_ref().expect("the guard dialog opens");
+        let cmds: Vec<&str> = d.choices.iter().map(|c| c.cmd.as_str()).collect();
+        assert_eq!(cmds, vec!["save:quit", "discard:quit", "close"]);
+        // Cancel → stay at the menu.
+        crate::tui::dialogs::choice_activate_index(&mut st, 2);
+        assert!(st.dialog.is_none());
+        assert!(!st.quit_requested);
+        assert!(st.menu.is_some());
     }
 
     #[test]

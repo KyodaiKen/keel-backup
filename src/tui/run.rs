@@ -239,6 +239,22 @@ pub(crate) fn run_loop(
             return Ok(LoopAction::Quit);
         }
 
+        // The generic dialog layer — same swallow-first pattern. AHEAD of
+        // the menu layer (Kyo 15:32): the unsaved-changes guard opens OVER
+        // the greeting menu, and a modal that can't receive keys is a trap.
+        if st.dialog.is_some() {
+            match ev.code {
+                KeyCode::Up => dialogs::choice_move(&mut st, -1),
+                KeyCode::Down => dialogs::choice_move(&mut st, 1),
+                KeyCode::Enter | KeyCode::Char('\r') | KeyCode::Char('\n') => {
+                    dialogs::choice_activate_current(&mut st)
+                }
+                KeyCode::Esc => st.dialog = None,
+                _ => {}
+            }
+            continue;
+        }
+
         // TUI rework 2026-12-21: the greeting menu is the root screen —
         // it swallows keys while open, ahead of every other layer.
         if st.menu.is_some() {
@@ -255,20 +271,6 @@ pub(crate) fn run_loop(
                 KeyCode::Char('q') | KeyCode::Char('Q') | KeyCode::Esc => {
                     menu::activate_quit(&mut st)
                 }
-                _ => {}
-            }
-            continue;
-        }
-
-        // The generic dialog layer — same swallow-first pattern.
-        if st.dialog.is_some() {
-            match ev.code {
-                KeyCode::Up => dialogs::choice_move(&mut st, -1),
-                KeyCode::Down => dialogs::choice_move(&mut st, 1),
-                KeyCode::Enter | KeyCode::Char('\r') | KeyCode::Char('\n') => {
-                    dialogs::choice_activate_current(&mut st)
-                }
-                KeyCode::Esc => st.dialog = None,
                 _ => {}
             }
             continue;
@@ -979,12 +981,13 @@ pub(crate) fn run_loop(
         }
 
         // TUI rework 2026-12-21: ESC from an idle mode screen returns to
-        // the greeting menu (concept: wrong-entry recovery). `q` keeps the
-        // existing quit-guard flow. Running/restore states keep the
-        // abort-confirm flow (Esc stays part of the quit guard there
-        // until the ESC-semantics dialog lands).
+        // the greeting menu (concept: wrong-entry recovery) — through
+        // pv_back, so unsaved profile changes raise the save/discard/
+        // cancel modal first (Kyo 15:32, inc ⑥). `q` keeps the existing
+        // quit-guard flow. Running/restore states keep the abort-confirm
+        // flow below.
         if ev.code == KeyCode::Esc && !st.running && !st.restore_running {
-            menu::open(&mut st);
+            crate::tui::planview::pv_back(&mut st);
             continue;
         }
 

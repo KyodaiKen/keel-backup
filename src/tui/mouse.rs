@@ -164,6 +164,9 @@ pub(crate) fn fire_command(st: &mut State, cmd: &str) {
         }
         "pv:run" => crate::tui::planview::pv_run(st),
         "pv:remove" => crate::tui::planview::pv_remove_confirm(st),
+        // Kyo 15:32: [Back (ESC)] — the way back to the greeting menu
+        // (same unsaved-changes guard as the ESC key).
+        "pv:back" => crate::tui::planview::pv_back(st),
         // Narrow terminals: the page switch button (mirrors `v`).
         "pv:page" => crate::tui::planview::pv_toggle_page(st),
         // Anything else (future screens' commands) says so honestly

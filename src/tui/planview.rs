@@ -260,15 +260,24 @@ fn pv_row_pages(rows: &[PvRow]) -> Vec<u8> {
     out
 }
 
-/// The row indices on the CURRENT page (headers included) — narrow mode;
-/// wide mode: every row.
+/// The page whose rows the cursor navigates: narrow → the open page;
+/// wide → the FOCUSED side panel (`pv_focus_side`, Tab flips it —
+/// Kyo 15:32).
+pub(crate) fn pv_cur_page(st: &State) -> u8 {
+    if pv_narrow(st) {
+        st.pv_page
+    } else {
+        st.pv_focus_side as u8
+    }
+}
+
+/// The row indices on the CURRENT page (headers included) — narrow:
+/// the open page; wide: the focused panel's rows.
 pub(crate) fn pv_page_indices(st: &State) -> Vec<usize> {
     let rows = pv_rows(st);
-    if !pv_narrow(st) {
-        return (0..rows.len()).collect();
-    }
     let pages = pv_row_pages(&rows);
-    (0..rows.len()).filter(|&i| pages[i] == st.pv_page).collect()
+    let cur = pv_cur_page(st);
+    (0..rows.len()).filter(|&i| pages[i] == cur).collect()
 }
 
 /// The SELECTABLE (non-header) indices on the current page — the cursor
@@ -279,6 +288,30 @@ fn pv_nav_indices(st: &State) -> Vec<usize> {
         .into_iter()
         .filter(|&i| !matches!(rows[i], PvRow::Header(_)))
         .collect()
+}
+
+/// Tab / BackTab (Kyo 15:32): flip focus between the plan and options
+/// panels — the wide layout's two side panels, the narrow layout's two
+/// pages (same as `v`). The cursor lands on the new panel's first
+/// selectable row; an open prompt closes (it targets a row that may live
+/// on the other side).
+pub(crate) fn pv_tab_panel(st: &mut State) {
+    if pv_narrow(st) {
+        pv_toggle_page(st);
+        return;
+    }
+    st.pv_focus_side = !st.pv_focus_side;
+    st.pv_edit = None;
+    // Land the cursor on the new panel's first selectable row + reset
+    // that panel's scroll to its top.
+    if let Some(&first) = pv_nav_indices(st).first() {
+        st.plan_sel = first;
+    }
+    if st.pv_focus_side {
+        st.pv_side_scroll = 0;
+    } else {
+        st.plan_scroll = 0;
+    }
 }
 
 /// `v` / the page button: flip between the plan and options pages. Only
@@ -315,8 +348,21 @@ pub(crate) fn pv_select(st: &mut State, idx: usize) {
     } else {
         st.plan_sel = idx;
     }
-    if st.plan_sel < st.plan_scroll {
-        st.plan_scroll = st.plan_sel;
+    // The clicked panel takes focus (Kyo 15:32) — navigation follows it.
+    let pages = pv_row_pages(&pv_rows(st));
+    st.pv_focus_side = pages.get(st.plan_sel).copied().unwrap_or(0) == 1;
+    // Keep the row visible — in ITS panel's scroll state.
+    let scroll = if pv_cur_page(st) == 1 {
+        st.pv_side_scroll
+    } else {
+        st.plan_scroll
+    };
+    if st.plan_sel < scroll {
+        if pv_cur_page(st) == 1 {
+            st.pv_side_scroll = st.plan_sel;
+        } else {
+            st.plan_scroll = st.plan_sel;
+        }
     }
 }
 
@@ -344,14 +390,20 @@ pub(crate) fn pv_up(st: &mut State) {
     }
     let next = match vis.iter().position(|&i| i == st.plan_sel) {
         Some(p) if p > 0 => vis[p - 1],
-        Some(_) => return, // already at the top of the page
+        Some(_) => return, // already at the top of the panel/page
         // Cursor off the nav list (header / stale after a rebuild): land
         // on the nearest selectable row above.
         None => *vis.iter().rev().find(|&&i| i < st.plan_sel).unwrap_or(&vis[0]),
     };
     st.plan_sel = next;
-    if st.plan_sel < st.plan_scroll {
-        st.plan_scroll = st.plan_sel;
+    let side = pv_cur_page(st) == 1;
+    let scroll = if side { st.pv_side_scroll } else { st.plan_scroll };
+    if st.plan_sel < scroll {
+        if side {
+            st.pv_side_scroll = st.plan_sel;
+        } else {
+            st.plan_scroll = st.plan_sel;
+        }
     }
 }
 
@@ -364,13 +416,19 @@ pub(crate) fn pv_down(st: &mut State) {
     let n = vis.len();
     let next = match vis.iter().position(|&i| i == st.plan_sel) {
         Some(p) if p + 1 < n => vis[p + 1],
-        Some(_) => return, // already at the bottom of the page
+        Some(_) => return, // already at the bottom of the panel/page
         None => *vis.iter().find(|&&i| i > st.plan_sel).unwrap_or(&vis[n - 1]),
     };
     st.plan_sel = next;
     let inner_h = 30; // heuristic; render clamps (house idiom)
-    if st.plan_sel >= st.plan_scroll + inner_h {
-        st.plan_scroll = st.plan_sel;
+    let side = pv_cur_page(st) == 1;
+    let scroll = if side { st.pv_side_scroll } else { st.plan_scroll };
+    if st.plan_sel >= scroll + inner_h {
+        if side {
+            st.pv_side_scroll = st.plan_sel;
+        } else {
+            st.plan_scroll = st.plan_sel;
+        }
     }
 }
 
@@ -612,6 +670,25 @@ pub(crate) fn pv_key(st: &mut State, code: KeyCode) -> bool {
             pv_toggle_page(st);
             true
         }
+        // Tab/BackTab (Kyo 15:32): wide → focus flips between the two
+        // side panels; narrow → same as `v` (pages). Consumed here so the
+        // global tab-cycling arm never sees it on this screen.
+        KeyCode::Tab | KeyCode::BackTab => {
+            pv_tab_panel(st);
+            true
+        }
+        // Run mode: `b` = start the backup (the ▶ Run button's key —
+        // Kyo 15:32 asked for a keyboard hint; `b` for backup is free on
+        // this screen: the restore tab's `b` = browse lives on another
+        // tab, and Manage mode declines the key).
+        KeyCode::Char('b') | KeyCode::Char('B') => {
+            if st.pv_mode == PvMode::Run && !st.running {
+                pv_run(st);
+                true
+            } else {
+                false
+            }
+        }
         _ => false,
     }
 }
@@ -813,6 +890,52 @@ fn apply_cands_csv(st: &mut State, raw: &str) {
 
 // ---- actions (buttons + menu wiring) ------------------------------------------
 
+/// ESC / [Back (ESC)] (Kyo 15:32): leave the view for the greeting menu
+/// — but not before the unsaved-changes guard has been answered. Clean
+/// profile: straight back. Edits pending: the save/discard/cancel modal.
+pub(crate) fn pv_back(st: &mut State) {
+    if st.profile_dirty && st.profile_edited {
+        pv_esc_guard(st, "menu");
+        return;
+    }
+    crate::tui::menu::open(st);
+}
+
+/// The unsaved-changes guard (Kyo 15:32 + the concept's ESC semantics):
+/// a modal asking save / discard / cancel before leaving. `then` says
+/// where an answered guard goes — "menu" (ESC from the view) or "quit"
+/// (the greeting menu's Quit entry). Fired from
+/// [`crate::tui::dialogs::choice_activate_index`] (`save:<then>` /
+/// `discard:<then>`).
+pub(crate) fn pv_esc_guard(st: &mut State, then: &str) {
+    use crate::tui::dialogs::{DialogChoice, DialogState};
+    dialogs::open(
+        st,
+        DialogState {
+            title: "Unsaved profile changes".into(),
+            body: vec![
+                "The profile has edits that are not written to disk.".into(),
+                "Save them, discard them, or cancel and keep editing?".into(),
+            ],
+            choices: vec![
+                DialogChoice {
+                    label: "Save changes".into(),
+                    cmd: format!("save:{then}"),
+                },
+                DialogChoice {
+                    label: "Discard changes".into(),
+                    cmd: format!("discard:{then}"),
+                },
+                DialogChoice {
+                    label: "Cancel".into(),
+                    cmd: "close".into(),
+                },
+            ],
+            sel: 0,
+        },
+    );
+}
+
 /// ▶ Run (Run mode): arm the confirm on the backup log — the existing
 /// y/n + sudo-elevation flow lives there; the view just hands over.
 pub(crate) fn pv_run(st: &mut State) {
@@ -910,6 +1033,9 @@ pub(crate) fn pv_remove_yes(st: &mut State) {
 fn pv_buttons(st: &State) -> Vec<BtnSpec> {
     let running = st.running;
     let mut v = vec![
+        // Kyo 15:32: the way back to the greeting menu is a real button
+        // FIRST in the row (it mirrors ESC — same unsaved-changes guard).
+        BtnSpec::new("pv:back", "Back (ESC)", None),
         BtnSpec::new("pv:edit", "Edit row", None),
         BtnSpec::new("pv:save", "Save", Some('s')),
         BtnSpec::new("pv:reload", "Reload", Some('r')),
@@ -918,7 +1044,7 @@ fn pv_buttons(st: &State) -> Vec<BtnSpec> {
         BtnSpec::new("pv:dest", "Dest", Some('d')),
     ];
     match st.pv_mode {
-        PvMode::Run => v.push(BtnSpec::new("pv:run", "▶ Run", None)),
+        PvMode::Run => v.push(BtnSpec::new("pv:run", "▶ Run", Some('b'))),
         PvMode::Manage => v.push(BtnSpec::new("pv:remove", "Remove", None)),
     }
     if running {
@@ -1066,7 +1192,7 @@ fn render_view_content(f: &mut Frame, st: &mut State, area: Rect) {
         } else {
             format!("{title}— options page (v: plan) ")
         };
-        render_pv_panel(f, st, area, &rows, &idxs, &t, true, false);
+        render_pv_panel(f, st, area, &rows, &idxs, &t, true, false, true);
     } else {
         // ---- wide: side panels (plan | options) ----
         let split = pages.iter().position(|&p| p == 1).unwrap_or(rows.len());
@@ -1076,9 +1202,11 @@ fn render_view_content(f: &mut Frame, st: &mut State, area: Rect) {
             .direction(ratatui::layout::Direction::Horizontal)
             .constraints([Constraint::Percentage(54), Constraint::Percentage(46)])
             .split(area);
-        render_pv_panel(f, st, cols[0], &rows, &left, title, true, false);
+        // The focused panel gets the bright border (Kyo 15:32 — Tab flips
+        // the focus; the border is the "you are here" cue).
+        render_pv_panel(f, st, cols[0], &rows, &left, title, true, false, !st.pv_focus_side);
         if !right.is_empty() {
-            render_pv_panel(f, st, cols[1], &rows, &right, " options ", false, true);
+            render_pv_panel(f, st, cols[1], &rows, &right, " options ", false, true, st.pv_focus_side);
         }
     }
 }
@@ -1101,6 +1229,7 @@ fn render_pv_panel(
     title: &str,
     with_context: bool,
     side: bool,
+    focused: bool,
 ) {
     if area.width < 10 || area.height < 4 {
         return;
@@ -1179,11 +1308,11 @@ fn render_pv_panel(
         }
         match st.pv_mode {
             PvMode::Run => lines.push(Line::styled(
-                "   ↑↓ rows · Enter edits · space toggles sources/methods · [▶ Run] starts the backup (confirm on the log)",
+                "   ↑↓ rows · Enter edits · space toggles · Tab switches panels · [b / ▶ Run] starts the backup (confirm on the log)",
                 Style::default().fg(Color::DarkGray),
             )),
             PvMode::Manage => lines.push(Line::styled(
-                "   ↑↓ rows · Enter edits · space toggles sources/methods · s saves · r reloads · ESC back to the menu",
+                "   ↑↓ rows · Enter edits · space toggles · Tab switches panels · s saves · r reloads · ESC back to the menu",
                 Style::default().fg(Color::DarkGray),
             )),
         }
@@ -1249,9 +1378,21 @@ fn render_pv_panel(
         cum += heights[li];
     }
 
+    // The focused panel's border is bright; the other one recedes (the
+    // Tab-focus cue — Kyo 15:32). Narrow mode has a single panel: bright.
+    let border_st = if focused {
+        Style::default().fg(Color::Cyan)
+    } else {
+        Style::default().fg(Color::DarkGray)
+    };
     f.render_widget(
         Paragraph::new(lines)
-            .block(Block::default().borders(Borders::ALL).title(title))
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(border_st)
+                    .title(title),
+            )
             .wrap(ratatui::widgets::Wrap { trim: false })
             .scroll((offset as u16, 0)),
         area,
@@ -1269,8 +1410,10 @@ fn pv_row_line(
 ) -> Line<'static> {
     let prof = st.profile.as_ref().map(|(_, p)| p);
     match (row, prof) {
+        // Kyo 15:32: every group box advertises the panel/page switch —
+        // the hint stays mixed-case so the section title stays the shout.
         (PvRow::Header(t), _) => Line::from(Span::styled(
-            format!("  {} ", t.to_uppercase()),
+            format!("  {} (press tab) ", t.to_uppercase()),
             Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
         )),
         (PvRow::Field { id }, Some(prof)) => {
@@ -2221,5 +2364,151 @@ sources:
         );
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // ---- Kyo 15:32: Tab panel focus, ESC guard, run key, Back button ----
+
+    /// Wide terminals: Tab flips the panel focus — the cursor lands on the
+    /// new panel's first selectable row, ↑↓ navigate WITHIN the focused
+    /// panel (up at its top stays put), Tab again returns.
+    #[test]
+    fn tab_flips_panel_focus_and_navigation_stays_in_the_panel() {
+        let dir = tmp_dir("tabfocus");
+        let pp = fixture(&dir);
+        let mut st = State::new(Some(pp.display().to_string()));
+        st.menu = None;
+        st.pv_last_w = 120; // wide — side panels
+        assert!(!st.pv_focus_side, "the plan panel starts focused");
+        let mount = |st: &State| {
+            row_idx(st, |r| matches!(r, PvRow::Field { id: FieldId::MountPoint })).unwrap()
+        };
+        let name = |st: &State| {
+            row_idx(st, |r| matches!(r, PvRow::Field { id: FieldId::Name })).unwrap()
+        };
+        // Tab → options panel: focus flips, cursor lands on its first row.
+        assert!(pv_key(&mut st, KeyCode::Tab), "Tab is consumed on this screen");
+        assert!(st.pv_focus_side);
+        assert_eq!(st.plan_sel, mount(&st), "the cursor lands on the first options row");
+        // Up at the panel top STAYS PUT (no jump into the plan panel).
+        pv_up(&mut st);
+        assert_eq!(st.plan_sel, mount(&st));
+        // Down moves within the options panel.
+        pv_down(&mut st);
+        assert!(
+            matches!(pv_rows(&st)[st.plan_sel], PvRow::Field { id: FieldId::BackupsDir }),
+            "got {:?}",
+            pv_rows(&st)[st.plan_sel]
+        );
+        // Tab again → back to the plan panel, cursor on its first row.
+        pv_key(&mut st, KeyCode::Tab);
+        assert!(!st.pv_focus_side);
+        assert_eq!(st.plan_sel, name(&st));
+        // Narrow terminals: Tab pages, exactly like `v`.
+        st.pv_last_w = 80;
+        st.pv_page = 0;
+        pv_key(&mut st, KeyCode::Tab);
+        assert_eq!(st.pv_page, 1, "narrow Tab flips the page");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Every group box advertises the switch (Kyo 15:32: "add (press tab)
+    /// to each group box labels").
+    #[test]
+    fn group_boxes_advertise_press_tab() {
+        let dir = tmp_dir("presstab");
+        let pp = fixture(&dir);
+        let mut st = State::new(Some(pp.display().to_string()));
+        let all = render_text(&mut st, 120, 40);
+        assert!(all.contains("SOURCES (press tab)"), "got:\n{all}");
+        assert!(all.contains("DESTINATION (press tab)"), "got:\n{all}");
+        assert!(all.contains("RETENTION (press tab)"), "got:\n{all}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// ESC / Back: a CLEAN profile goes straight to the greeting menu; a
+    /// dirty+edited one raises the save/discard/cancel modal instead
+    /// (Kyo 15:32 — the guard must never be skippable).
+    #[test]
+    fn esc_back_guard_opens_when_dirty_and_menu_when_clean() {
+        let dir = tmp_dir("escguard");
+        let pp = fixture(&dir);
+        let mut st = State::new(Some(pp.display().to_string()));
+        st.menu = None;
+        // Clean: straight back.
+        pv_back(&mut st);
+        assert!(st.menu.is_some(), "a clean profile goes straight to the menu");
+        assert!(st.dialog.is_none());
+        // Dirty + edited: the modal holds the screen.
+        st.menu = None;
+        st.profile_dirty = true;
+        st.profile_edited = true;
+        pv_back(&mut st);
+        assert!(st.menu.is_none(), "the guard must hold the screen");
+        let d = st.dialog.as_ref().expect("the guard dialog opens");
+        let cmds: Vec<&str> = d.choices.iter().map(|c| c.cmd.as_str()).collect();
+        assert_eq!(cmds, vec!["save:menu", "discard:menu", "close"]);
+        assert_eq!(d.sel, 0, "Save is the default choice");
+        // Seeding alone (dirty but NOT edited) must not nag — the quit
+        // guard's philosophy applies here too.
+        st.dialog = None;
+        st.menu = None;
+        st.profile_edited = false;
+        pv_back(&mut st);
+        assert!(st.menu.is_some(), "seed-only stays quiet");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Run mode: the ▶ Run button carries its key hint, and `b` arms the
+    /// confirm. Manage mode declines the key (no Run there).
+    #[test]
+    fn run_button_carries_the_b_key_and_the_key_arms_the_confirm() {
+        let dir = tmp_dir("runkey");
+        let pp = fixture(&dir);
+        let mut st = State::new(Some(pp.display().to_string()));
+        st.menu = None;
+        st.pv_mode = PvMode::Run;
+        let all = render_text(&mut st, 120, 40);
+        assert!(
+            all.contains("▶ Run (b)"),
+            "the Run button must show its key hint, got:\n{all}"
+        );
+        assert!(pv_key(&mut st, KeyCode::Char('b')));
+        assert!(st.confirm_start, "b arms the confirm");
+        let _ = std::fs::remove_dir_all(&dir);
+        // Manage mode: `b` falls through untouched.
+        let mut st2 = State::new(Some(pp.display().to_string()));
+        st2.menu = None;
+        st2.pv_mode = PvMode::Manage;
+        assert!(!pv_key(&mut st2, KeyCode::Char('b')));
+        assert!(!st2.confirm_start);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// [Back (ESC)] is the FIRST button in the row, registered as a hit,
+    /// and fires the same path the ESC key takes (Kyo 15:32).
+    #[test]
+    fn back_button_is_first_in_the_row_and_wired() {
+        let dir = tmp_dir("backbtn");
+        let pp = fixture(&dir);
+        let mut st = State::new(Some(pp.display().to_string()));
+        let all = render_text(&mut st, 120, 40);
+        assert!(all.contains("Back (ESC)"), "got:\n{all}");
+        assert!(
+            st.hits.btns.iter().any(|b| b.cmd == "pv:back"),
+            "pv:back must be registered"
+        );
+        // First in the row = topmost-then-leftmost hit.
+        let first = st
+            .hits
+            .btns
+            .iter()
+            .min_by_key(|b| (b.rect.y, b.rect.x))
+            .unwrap();
+        assert_eq!(first.cmd, "pv:back", "Back must be the first button");
+        // Firing it = the ESC path (clean profile → menu).
+        st.menu = None;
+        crate::tui::mouse::fire_command(&mut st, "pv:back");
+        assert!(st.menu.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
