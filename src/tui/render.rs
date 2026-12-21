@@ -204,14 +204,14 @@ pub(crate) fn render(f: &mut Frame, st: &mut State) {
 }
 
 /// One row of beveled tabs (Kyo 16:37: "diagonal block characters … more
-/// like tabs"). Each tab is `▙ label ▟` — three-quarter-block shoulders
-/// (full-height diagonal boxes, core block elements: every terminal font
-/// renders them). The notches face up-inward, so the shoulders flare at
-/// the base like a physical tab sitting on the content. The selected tab
-/// takes the house highlight (cyan bg + black bold); the others are white
-/// on an EXPLICIT black bg — Kyo 16:42: DarkGray-on-Reset vanished on his
-/// terminal, so the status bar's black-plaque idiom is the floor now.
-/// One space between tabs; the blocks do the separating.
+/// like tabs"). Each tab is `◤ label ◥` — the TALL upper-left/upper-right
+/// triangles (U+25E4/U+25E5, Kyo's pick after the ▙▟ blocks rendered
+/// backward on his terminal): the filled top corners are the tab's "ears",
+/// so the label reads as a physical tab. The selected tab takes the house
+/// highlight (cyan bg + black bold); the others are white on an EXPLICIT
+/// black bg — Kyo 16:42: DarkGray-on-Reset vanished on his terminal, so
+/// the status bar's black-plaque idiom is the floor now. One space between
+/// tabs; the triangles do the separating.
 ///
 /// Also registers the per-tab mouse hits — the geometry is ours now, no
 /// more mirroring ratatui's Tabs layout. Hits only exist while no
@@ -241,7 +241,7 @@ fn render_tab_bar(f: &mut Frame, st: &mut State, area: Rect, labels: &[&str], se
         let style = if i == sel { hi } else { dim };
         f.render_widget(
             Paragraph::new(Line::from(Span::styled(
-                format!("▙{label}▟"),
+                format!("◤{label}◥"),
                 style,
             ))),
             Rect {
@@ -856,7 +856,7 @@ mod tests {
         let rows = screen_rows(&mut st, 120, 40);
         assert!(rows[0].contains("keel"), "row0 = status bar, got:\n{}", rows[0]);
         assert!(
-            rows[1].contains("capabilities") && rows[1].contains('▙'),
+            rows[1].contains("capabilities") && rows[1].contains('◤'),
             "row1 = beveled tab bar, got:\n{}",
             rows[1]
         );
@@ -879,11 +879,11 @@ mod tests {
         let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
         term.draw(|f| render(f, &mut st)).unwrap();
         let buf = term.backend().buffer().clone();
-        // Row 1 = tabs. Segment 0 "▙ capabilities ▟" = 16 cols at x=0,
-        // one space, segment 1 "▙ plan+options ▟" starts at x=17.
-        assert_eq!(buf[(0, 1)].symbol(), "▙", "left shoulder");
-        assert_eq!(buf[(15, 1)].symbol(), "▟", "right shoulder of seg 0");
-        assert_eq!(buf[(17, 1)].symbol(), "▙", "selected tab starts at 17");
+        // Row 1 = tabs. Segment 0 "◤ capabilities ◥" = 16 cols at x=0,
+        // one space, segment 1 "◤ plan+options ◥" starts at x=17.
+        assert_eq!(buf[(0, 1)].symbol(), "◤", "left ear");
+        assert_eq!(buf[(15, 1)].symbol(), "◥", "right ear of seg 0");
+        assert_eq!(buf[(17, 1)].symbol(), "◤", "selected tab starts at 17");
         assert_eq!(
             buf[(17, 1)].bg,
             Color::Cyan,
