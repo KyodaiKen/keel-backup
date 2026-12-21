@@ -159,6 +159,11 @@ pub(crate) struct MountCandidate {
     /// lsblk FSTYPE ("ext4", "btrfs", …) — informational (mount detects
     /// the fs itself); kept for the report line.
     pub fstype: String,
+    /// lsblk LABEL (bug 3b1e608-2: the offline source picker shows it —
+    /// "which partition is my installed system" is a LABEL question).
+    pub label: String,
+    /// lsblk SIZE in bytes (`lsblk -b`; 0 when the column is absent).
+    pub size_bytes: u64,
 }
 
 /// Filesystem types that must NOT be auto-mounted: encrypted (no
@@ -199,10 +204,14 @@ pub(crate) fn parse_unmounted_fs(out: &str) -> Vec<MountCandidate> {
         if name.is_empty() || path.is_empty() {
             continue;
         }
+        let label = get("LABEL");
+        let size_bytes = get("SIZE").parse().unwrap_or(0);
         v.push(MountCandidate {
             dev: PathBuf::from(path),
             name,
             fstype,
+            label,
+            size_bytes,
         });
     }
     v
@@ -288,7 +297,7 @@ pub(crate) fn discover(
 
     if crate::mounts::is_root() {
         let out = std::process::Command::new("lsblk")
-            .args(["-P", "-o", "NAME,PATH,FSTYPE,LABEL,MOUNTPOINT,TYPE"])
+            .args(["-b", "-P", "-o", "NAME,PATH,FSTYPE,LABEL,SIZE,MOUNTPOINT,TYPE"])
             .output()
             .context("running lsblk (auto-mount phase)")?;
         let cands = parse_unmounted_fs(&String::from_utf8_lossy(&out.stdout));
@@ -454,22 +463,22 @@ malformed
 
     #[test]
     fn parse_unmounted_fs_picks_real_parts() {
-        let out = r#"NAME="sda" PATH="/dev/sda" FSTYPE="" LABEL="" MOUNTPOINT="" TYPE="disk"
-NAME="sda1" PATH="/dev/sda1" FSTYPE="vfat" LABEL="BOOT" MOUNTPOINT="" TYPE="part"
-NAME="sda2" PATH="/dev/sda2" FSTYPE="ext4" LABEL="Borg4T" MOUNTPOINT="" TYPE="part"
-NAME="sda3" PATH="/dev/sda3" FSTYPE="crypto_LUKS" LABEL="" MOUNTPOINT="" TYPE="part"
-NAME="sdb1" PATH="/dev/sdb1" FSTYPE="ext4" LABEL="mounted" MOUNTPOINT="/mnt/x" TYPE="part"
-NAME="sdc1" PATH="/dev/sdc1" FSTYPE="swap" LABEL="" MOUNTPOINT="" TYPE="part"
-NAME="nvme0n1" PATH="/dev/nvme0n1" FSTYPE="" LABEL="" MOUNTPOINT="" TYPE="disk"
-NAME="loop0" PATH="/dev/loop0" FSTYPE="squashfs" LABEL="" MOUNTPOINT="/snap/x" TYPE="loop"
-NAME="zram0" PATH="/dev/zram0" FSTYPE="swap" LABEL="" MOUNTPOINT="" TYPE="disk"
+        let out = r#"NAME="sda" PATH="/dev/sda" FSTYPE="" LABEL="" SIZE="0" MOUNTPOINT="" TYPE="disk"
+NAME="sda1" PATH="/dev/sda1" FSTYPE="vfat" LABEL="BOOT" SIZE="536870912" MOUNTPOINT="" TYPE="part"
+NAME="sda2" PATH="/dev/sda2" FSTYPE="ext4" LABEL="Borg4T" SIZE="2000400000000" MOUNTPOINT="" TYPE="part"
+NAME="sda3" PATH="/dev/sda3" FSTYPE="crypto_LUKS" LABEL="" SIZE="1000000000" MOUNTPOINT="" TYPE="part"
+NAME="sdb1" PATH="/dev/sdb1" FSTYPE="ext4" LABEL="mounted" SIZE="1000000000" MOUNTPOINT="/mnt/x" TYPE="part"
+NAME="sdc1" PATH="/dev/sdc1" FSTYPE="swap" LABEL="" SIZE="1000000000" MOUNTPOINT="" TYPE="part"
+NAME="nvme0n1" PATH="/dev/nvme0n1" FSTYPE="" LABEL="" SIZE="0" MOUNTPOINT="" TYPE="disk"
+NAME="loop0" PATH="/dev/loop0" FSTYPE="squashfs" LABEL="" SIZE="1000000000" MOUNTPOINT="/snap/x" TYPE="loop"
+NAME="zram0" PATH="/dev/zram0" FSTYPE="swap" LABEL="" SIZE="1000000000" MOUNTPOINT="" TYPE="disk"
 "#;
         let c = parse_unmounted_fs(out);
         assert_eq!(
             c,
             vec![
-                MountCandidate { dev: "/dev/sda1".into(), name: "sda1".into(), fstype: "vfat".into() },
-                MountCandidate { dev: "/dev/sda2".into(), name: "sda2".into(), fstype: "ext4".into() },
+                MountCandidate { dev: "/dev/sda1".into(), name: "sda1".into(), fstype: "vfat".into(), label: "BOOT".into(), size_bytes: 536870912 },
+                MountCandidate { dev: "/dev/sda2".into(), name: "sda2".into(), fstype: "ext4".into(), label: "Borg4T".into(), size_bytes: 2000400000000 },
             ],
             "only unmounted real-fs partitions; crypto/swap/mounted/loop/disk out"
         );

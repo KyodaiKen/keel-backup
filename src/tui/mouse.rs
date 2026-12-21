@@ -94,6 +94,11 @@ pub(crate) fn select_row(st: &mut State, kind: RowKind, idx: usize) {
         RowKind::PlanToggle => crate::tui::planview::pv_click_toggle(st, idx),
         RowKind::RestoreRow => crate::tui::restoretab::restore_select(st, idx),
         RowKind::RestoreToggle => crate::tui::restoretab::restore_click_toggle(st, idx),
+        RowKind::OfflineDisk => {
+            if let Some(p) = st.offline_picker.as_mut() {
+                p.sel = idx.min(p.disks.len().saturating_sub(1));
+            }
+        }
         RowKind::Tab => {
             // The bar only shows the SCOPE's tabs — idx is its position
             // within that scope; map back to the absolute tab index.
@@ -138,6 +143,20 @@ pub(crate) fn fire_command(st: &mut State, cmd: &str) {
             "load" => crate::tui::restoretab::scanpicker::scan_enter(st),
             "rescan" => crate::tui::restoretab::scanpicker::scan_rescan(st),
             "close" => crate::tui::restoretab::scanpicker::scan_close(st),
+            _ => {}
+        }
+        return;
+    }
+    // Bug 3b1e608-2: the offline source picker's OWN buttons fire while
+    // the picker owns the screen (same guard shape as the scan: block).
+    if let Some(verb) = cmd.strip_prefix("off:") {
+        if st.offline_picker.is_none() {
+            return;
+        }
+        match verb {
+            "mount" => crate::tui::offline::offline_pick_enter(st),
+            "rescan" => crate::tui::offline::offline_rescan(st),
+            "cancel" => crate::tui::offline::offline_close(st),
             _ => {}
         }
         return;

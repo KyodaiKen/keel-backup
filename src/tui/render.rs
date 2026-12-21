@@ -165,6 +165,12 @@ pub(crate) fn render(f: &mut Frame, st: &mut State) {
         crate::tui::restoretab::render_restore_confirm(f, st, chunks[2]);
     }
 
+    // Bug 3b1e608-2: the offline source picker — on top of the confirm
+    // overlay (it only ever opens FROM the confirm in a live env).
+    if st.offline_picker.is_some() {
+        crate::tui::offline::render_offline_picker(f, st, chunks[2]);
+    }
+
     // TUI rework 2026-12-21: the generic dialog sits on TOP of everything
     // (the menu early-returns above — this is the dialog-over-mode-screen
     // path).
@@ -306,6 +312,7 @@ pub(crate) fn overlays_open(st: &State) -> bool {
         || st.restore_disks.is_some()
         || st.restore_confirm.is_some()
         || st.browse.is_some()
+        || st.offline_picker.is_some()
 }
 
 #[cfg(test)]

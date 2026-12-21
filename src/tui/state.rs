@@ -15,6 +15,7 @@ use crate::tui::fields::FieldId;
 use crate::tui::menu::MenuState;
 use crate::tui::planview::{PvEdit, PvMode};
 use crate::tui::restoretab::{RestoreConfirm, RestoreDay, RestorePrompt};
+use crate::tui::offline::{OfflineMount, OfflineSourcePicker};
 use crate::tui::restoretab::disks::RestoreDiskPicker;
 use crate::tui::restoretab::scanpicker::RestoreScanPicker;
 use crate::tui::srcfields::SrcFieldId;
@@ -401,6 +402,12 @@ pub(crate) struct State {
     pub(crate) restore_baremetal: bool,
     pub(crate) restore_baremetal_disk: Option<PathBuf>,
     pub(crate) restore_disks: Option<RestoreDiskPicker>,
+    // Bug 3b1e608-2 — OFFLINE backup in a live env: the open source
+    // picker (unmounted partitions) and, after a successful pick, the
+    // mounted + remapped source. The mount guard lives in the discovery
+    // held-guards registry (the /mnt/keel-* sweep catches leaks).
+    pub(crate) offline_picker: Option<OfflineSourcePicker>,
+    pub(crate) offline_mount: Option<OfflineMount>,
     // P8 8e.2 — restore EXECUTION: the confirm overlay (Enter on the
     // restore tab; carries what `prepare` would skip so the user consents
     // with full knowledge), the running restore child's pid (for the
@@ -515,6 +522,8 @@ impl State {
             restore_baremetal: false,
             restore_baremetal_disk: None,
             restore_disks: None,
+            offline_picker: None,
+            offline_mount: None,
             restore_confirm: None,
             restore_running: false,
             log_restore: false,

@@ -660,6 +660,13 @@ pub(crate) fn key_restore_disks(st: &mut State, ev: KeyEvent) -> bool {
     true
 }
 
+/// Bug 3b1e608-2: the offline source picker (live env) swallows its own
+/// keys — ↑↓ move · Enter mounts + remaps · r rescans · Esc/q closes.
+/// The state machine lives in tui::offline; this is the chain delegate.
+pub(crate) fn key_offline(st: &mut State, ev: KeyEvent) -> bool {
+    crate::tui::offline::key_offline(st, ev)
+}
+
 /// P8 8e.3: the borg browse overlay swallows its own keys — and
 /// q/Esc/Ctrl+C CLOSE + unmount here, so no quit path can ever fall
 /// through to the global handlers with a FUSE mount still up.

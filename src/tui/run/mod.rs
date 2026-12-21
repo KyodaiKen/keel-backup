@@ -311,6 +311,7 @@ pub(crate) fn run_loop(
         // Overlay key layers (swallow-first, in the original order) —
         // each returns true when it consumed the event.
         if layers::key_dialog(&mut st, ev)
+            || layers::key_offline(&mut st, ev)
             || layers::key_menu(&mut st, ev)
             || layers::key_picker(&mut st, ev)
             || layers::key_switcher(&mut st, ev)
@@ -454,6 +455,17 @@ pub(crate) fn run_loop(
                             continue;
                         }
                         return Ok(LoopAction::Elevate);
+                    }
+                    // Bug 3b1e608-2: in a LIVE environment the plan's tree
+                    // sources point at the LIVE system — the offline source
+                    // picker must run first (mount ro + remap) unless an
+                    // offline source is already mounted. The picker sits on
+                    // top of the confirm layer (key_offline + render).
+                    if st.offline_mount.is_none()
+                        && crate::tui::restoretab::disks::live_env_reason().is_some()
+                    {
+                        crate::tui::offline::open_source_picker(&mut st);
+                        continue;
                     }
                     let shared_c = shared.clone();
                     drop(st);

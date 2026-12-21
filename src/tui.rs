@@ -37,6 +37,7 @@ mod planview;
 mod restoretab;
 mod render;
 mod modals;
+mod offline;
 mod run;
 
 pub use run::run_app;

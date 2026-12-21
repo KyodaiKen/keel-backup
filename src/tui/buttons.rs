@@ -135,6 +135,9 @@ pub(crate) enum RowKind {
     /// The CHECKBOX sub-area of a restore-tab source/method row — a click
     /// there selects AND flips the checkbox (planview idiom).
     RestoreToggle,
+    /// An offline source-picker partition row (bug 3b1e608-2) — click
+    /// selects (two lines per partition hit-test together).
+    OfflineDisk,
     /// The tab bar (render.rs) — click switches tab (Kyo 15:57). The idx is
     /// the position WITHIN the scoped bar; the handler maps it back through
     /// `scope_tabs`.
