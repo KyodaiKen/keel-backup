@@ -307,7 +307,9 @@ fn cmd_plan(profile_ref: Option<&str>) -> Result<()> {
 }
 
 fn cmd_run(profile_ref: Option<&str>, dry_run: bool, yes: bool, json_events: bool) -> Result<()> {
-    let (pp, prof) = profile::load(profile_ref)?;
+    // UX1: mount_destination can ADOPT an already-mounted destination and
+    // rewrite mount_point — the profile must stay mutable through the run.
+    let (pp, mut prof) = profile::load(profile_ref)?;
 
     // Persistent run log (Kyo, 2026-12-17): /var/log/keel on THIS machine +
     // <day>/keel-backup-run.log on the destination (per-kind name, Kyo
@@ -403,7 +405,7 @@ fn cmd_run(profile_ref: Option<&str>, dry_run: bool, yes: bool, json_events: boo
             }
         }));
         let sink = runlog::wrap(sink, runlog.clone());
-        let r = plan::run(&p, &prof, &sink, dry_run);
+        let r = plan::run(&p, &mut prof, &sink, dry_run);
         if let Err(e) = &r {
             if let Ok(mut l) = runlog.lock() {
                 l.note(&format!("RUN FAILED: {e:#}"));
@@ -718,7 +720,7 @@ fn cmd_run(profile_ref: Option<&str>, dry_run: bool, yes: bool, json_events: boo
     }));
 
     let sink = runlog::wrap(sink, runlog.clone());
-    let res = plan::run(&p, &prof, &sink, dry_run);
+    let res = plan::run(&p, &mut prof, &sink, dry_run);
     if let Err(e) = &res {
         if let Ok(mut l) = runlog.lock() {
             l.note(&format!("RUN FAILED: {e:#}"));

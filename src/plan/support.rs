@@ -221,6 +221,19 @@ fn mounted_targets(spec: &str) -> Option<Vec<String>> {
     Some(parse_findmnt_targets(&String::from_utf8_lossy(&out.stdout)))
 }
 
+/// UX1: can keel write into `p`? A probe file (created + removed) is the
+/// only honest answer — statvfs RO flags miss ACL/ownership refusals.
+fn is_writable_dir(p: &Path) -> bool {
+    let probe = p.join(format!(".keel-adopt-probe-{}", std::process::id()));
+    match std::fs::write(&probe, b"keel") {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
 /// Pure parser for `findmnt -n -o TARGET` output.
 fn parse_findmnt_targets(stdout: &str) -> Vec<String> {
     stdout
@@ -282,10 +295,16 @@ pub(crate) fn nested_send_targets(
 ///
 /// #12 guards (Kyo field test 2026-12-15): the write target is ALWAYS
 /// `mount_point` (day_dir is built from it), so every as-is path verifies
-/// it is not on the root filesystem; a candidate device already mounted at
-/// a DIFFERENT target is refused (the configured mount point must be free);
-/// and after a successful mount, `mountpoint -q` must agree.
-pub(crate) fn mount_destination(dest: &Destination, ev: &EventArc) -> Result<Option<()>> {
+/// it is not on the root filesystem; and after a successful mount,
+/// `mountpoint -q` must agree.
+///
+/// UX1 (Kyo df2315e): a candidate already mounted at a DIFFERENT target is
+/// no longer refused outright — it is ADOPTED when that mount is writable
+/// and verifiably not on the root filesystem (`dest.mount_point` is
+/// rewritten, callers must read it AFTER this call); otherwise it is
+/// unmounted so the configured mount point can be used. An unmount that
+/// fails still bails with guidance.
+pub(crate) fn mount_destination(dest: &mut Destination, ev: &EventArc) -> Result<Option<()>> {
     let mp = dest.mount_point.clone();
     if dest.candidates.is_empty() {
         // No candidates: the mount point is used as-is — it must carry a
@@ -354,11 +373,46 @@ pub(crate) fn mount_destination(dest: &Destination, ev: &EventArc) -> Result<Opt
                     return Ok(None);
                 }
                 if let Some(t) = targets.first() {
-                    bail!(
-                        "destination candidate {desc} is already mounted at {t} — \
-                         keel needs {} free for the configured mount point; unmount {t} first",
-                        mp.display()
+                    let tpath = Path::new(t);
+                    // UX1: adopt the existing mount when it is writable and
+                    // verifiably NOT the root filesystem — the write target
+                    // simply becomes `t` (day_dir is built from mount_point
+                    // AFTER this call, so callers pick the new value up).
+                    if is_writable_dir(tpath)
+                        && matches!(root_fs_verdict(tpath), RootFsVerdict::Ok)
+                    {
+                        emit(
+                            ev,
+                            &RunEvent::Destination(format!(
+                                "{desc} already mounted at {t} — adopting that mount point (writable, not the root filesystem)"
+                            )),
+                        );
+                        dest.mount_point = tpath.to_path_buf();
+                        return Ok(None);
+                    }
+                    // Not adoptable (unwritable, root fs, or unverifiable):
+                    // free the configured mount point by unmounting it.
+                    emit(
+                        ev,
+                        &RunEvent::Destination(format!(
+                            "{desc} is mounted at {t} — unmounting it to use the configured mount point {}",
+                            mp.display()
+                        )),
                     );
+                    match std::process::Command::new("umount").arg(t).output() {
+                        Ok(o) if o.status.success() => {} // fall through to the mount below
+                        Ok(o) => bail!(
+                            "destination candidate {desc} is already mounted at {t}, that \
+                             mount cannot be adopted (not writable / root filesystem / \
+                             unverifiable) and the unmount failed ({}) — unmount {t} \
+                             manually and re-run",
+                            String::from_utf8_lossy(&o.stderr).trim()
+                        ),
+                        Err(e) => bail!(
+                            "destination candidate {desc} is already mounted at {t} and the \
+                             unmount could not be started ({e}) — unmount {t} manually and re-run"
+                        ),
+                    }
                 }
             }
         }
@@ -613,7 +667,8 @@ mod tests {
             backups_dir: "backups".into(),
             min_free: None,
         };
-        let r = mount_destination(&dest, &ev);
+        let mut dest = dest;
+        let r = mount_destination(&mut dest, &ev);
         assert!(mp.is_dir(), "mount point must exist before mounting");
         // The bogus UUID cannot mount in the test environment — that is
         // fine; what matters is the directory was created first.
@@ -638,6 +693,23 @@ mod tests {
         let e = path_candidate(&missing, &ev).unwrap_err();
         assert!(e.contains("not a mount point") || e.contains("does not exist"), "{e}");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// UX1 (Kyo df2315e): the adoption gate's writability probe — an
+    /// existing directory is writable (probe created + removed, nothing
+    /// left behind); a missing path is not.
+    #[test]
+    fn adopt_probe_checks_writability_without_litter() {
+        let base = std::env::temp_dir().join(format!("keel-adopt-test-{}", std::process::id()));
+        assert!(!is_writable_dir(&base), "missing dir is not writable");
+        std::fs::create_dir_all(&base).unwrap();
+        assert!(is_writable_dir(&base), "existing dir is writable");
+        let leftovers: Vec<_> = std::fs::read_dir(&base)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .collect();
+        assert!(leftovers.is_empty(), "probe must clean up after itself");
+        std::fs::remove_dir_all(&base).ok();
     }
 
     #[test]

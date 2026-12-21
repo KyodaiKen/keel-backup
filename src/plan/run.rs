@@ -34,7 +34,7 @@ pub(crate) struct RunState {
     pub(crate) borg_bootstrapped: bool,
 }
 
-pub fn run(plan: &Plan, profile: &Profile, ev: &EventArc, dry_run: bool) -> Result<()> {
+pub fn run(plan: &Plan, profile: &mut Profile, ev: &EventArc, dry_run: bool) -> Result<()> {
     if euid() != 0 {
         bail!(
             "keel needs root (snapshots, mounting, umount) — re-run as: sudo keel run{}",
@@ -73,7 +73,9 @@ pub fn run(plan: &Plan, profile: &Profile, ev: &EventArc, dry_run: bool) -> Resu
     // ---- destination ---------------------------------------------------
     // mount_destination creates the mount point (`mkdir -p`) before its
     // first mount attempt, so it always exists by the time we get here.
-    let mounted = mount_destination(&profile.destination, ev)?;
+    // UX1 (Kyo df2315e): an already-mounted destination may be ADOPTED —
+    // mount_destination can rewrite `mount_point`, so read it AFTER the call.
+    let mounted = mount_destination(&mut profile.destination, ev)?;
     let mp = profile.destination.mount_point.clone();
 
     // Write test: prove writability BEFORE any snapshot exists.
