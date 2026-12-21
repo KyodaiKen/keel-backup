@@ -48,6 +48,11 @@ pub(crate) fn render(f: &mut Frame, st: &mut State) {
     // Kyo 14:14: only the tabs RELEVANT to the menu selection show — the
     // bar renders the scope's tabs; `st.tab` stays an absolute index.
     let vis = crate::tui::state::scope_tabs(st.tab_scope);
+    // Kyo 16:30: a single-tab scope (restore/browse) shows NO tab bar at
+    // all — the flow is self-contained (run output streams into the
+    // restore tab's live strip + the log file). The status bar stays as
+    // the identity/run-state strip.
+    let tabs_h = u16::from(vis.len() > 1);
     let labels: Vec<&str> = vis.iter().map(|&i| TABS[i]).collect();
     let sel_pos = vis.iter().position(|&i| i == st.tab).unwrap_or(0);
     let tabs = Tabs::new(labels.iter().copied()).select(sel_pos).style(
@@ -78,22 +83,24 @@ pub(crate) fn render(f: &mut Frame, st: &mut State) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(1), // tabs
-            Constraint::Length(1), // status bar (Kyo 15:57: up here)
-            Constraint::Min(8),    // content (+ every overlay)
+            Constraint::Length(tabs_h), // tabs (0 = single-tab scope: hidden)
+            Constraint::Length(1),      // status bar (Kyo 15:57: up here)
+            Constraint::Min(8),         // content (+ every overlay)
             Constraint::Length(bars_h),
             Constraint::Length(msg_h),
         ])
         .split(f.area());
 
-    f.render_widget(tabs, chunks[0]);
+    if tabs_h > 0 {
+        f.render_widget(tabs, chunks[0]);
+    }
 
     // Kyo 15:57: the tab bar answers the mouse. The geometry mirrors
     // ratatui's Tabs layout exactly: each tab = 1 space pad + title +
     // 1 space pad (+ a `|` divider between tabs, which stays a dead zone).
     // Hits only exist while no modal/overlay is up — the bar must never
     // switch tabs through a dialog.
-    if !overlays_open(st) {
+    if tabs_h > 0 && !overlays_open(st) {
         let mut x = chunks[0].x;
         for (i, label) in labels.iter().enumerate() {
             if x >= chunks[0].right() {

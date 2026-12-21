@@ -711,3 +711,74 @@ fn restore_load_day_live_probe_forces_and_installed_does_not() {
     assert!(!s.msg.contains("LIVE ENVIRONMENT"), "{}", s.msg);
     std::fs::remove_dir_all(&day).ok();
 }
+
+/// Full-screen render helper (Kyo 16:30 regressions): buffer as per-row
+/// symbol strings; the menu is cleared by design.
+fn screen_rows(st: &mut State, w: u16, h: u16) -> Vec<String> {
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+    st.menu = None;
+    let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+    term.draw(|f| crate::tui::render::render(f, st)).unwrap();
+    let buf = term.backend().buffer().clone();
+    (0..h)
+        .map(|y| {
+            (0..w)
+                .map(|x| buf[(x, y)].symbol())
+                .collect()
+        })
+        .collect()
+}
+
+/// Kyo 16:30: restore mode is self-contained — a single-tab scope shows
+/// NO tab bar at all (the status bar is the top row) and no tab hits
+/// exist to click through.
+#[test]
+fn restore_scope_hides_the_tab_bar() {
+    let mut s = st();
+    s.tab_scope = crate::tui::state::TabScope::Restore;
+    s.tab = 3;
+    let rows = screen_rows(&mut s, 120, 30);
+    assert!(rows[0].contains("keel"), "row0 = status bar, got:\n{}", rows[0]);
+    assert!(
+        !s.hits
+            .rows
+            .iter()
+            .any(|r| r.kind == crate::tui::buttons::RowKind::Tab),
+        "no tab hits in a single-tab scope"
+    );
+}
+
+/// Kyo 16:30: while a restore run streams, the restore tab grows a live
+/// output strip — the tail of the run events + the log-file pointer (the
+/// shared log tab is out of the restore scope now).
+#[test]
+fn restore_run_grows_a_live_output_strip() {
+    let day = synth("strip", MANIFEST, FILES);
+    let mut s = st();
+    loaded(&mut s, &day);
+    s.tab_scope = crate::tui::state::TabScope::Restore;
+    s.tab = 3;
+    s.running = true;
+    s.log_restore = true;
+    s.events.push(Line::from("restoring root …"));
+    s.events.push(Line::from("restoring home …"));
+    let rows = screen_rows(&mut s, 120, 40);
+    let all = rows.join("\n");
+    assert!(
+        all.contains("live run output"),
+        "strip title missing:\n{all}"
+    );
+    assert!(
+        all.contains("keel-restore-run.log"),
+        "log-file pointer missing:\n{all}"
+    );
+    assert!(
+        all.contains("restoring home …"),
+        "tail line missing:\n{all}"
+    );
+    // And the tab bar stays hidden while the strip runs.
+    assert!(rows[0].contains("keel"), "row0 = status bar, got:\n{}", rows[0]);
+    std::fs::remove_dir_all(&day).ok();
+}
+

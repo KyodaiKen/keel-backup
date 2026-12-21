@@ -536,9 +536,31 @@ fn expand_tilde(s: &str) -> String {
 // ---- rendering ---------------------------------------------------------------
 
 pub(crate) fn render_restore(f: &mut Frame, st: &State, area: ratatui::layout::Rect) {
+    // Kyo 16:30: restore mode is SELF-CONTAINED — the shared log tab is
+    // out of the restore scope, so a live restore run grows an output
+    // strip at the bottom of THIS tab. The full log still lands in
+    // keel-restore-run.log (named in the strip title).
+    let strip_h = if st.running && st.log_restore {
+        (10).min(area.height.saturating_sub(6))
+    } else {
+        0
+    };
+    let (main_area, strip_area) = if strip_h > 0 {
+        let c = ratatui::layout::Layout::default()
+            .direction(ratatui::layout::Direction::Vertical)
+            .constraints([
+                ratatui::layout::Constraint::Min(0),
+                ratatui::layout::Constraint::Length(strip_h),
+            ])
+            .split(area);
+        (c[0], Some(c[1]))
+    } else {
+        (area, None)
+    };
+
     // No day loaded (or the day-less placeholder) → guidance panel.
     let Some(rd) = st.restore.as_ref().filter(|rd| !rd.day.day_dir.as_os_str().is_empty()) else {
-        render_restore_guidance(f, area);
+        render_restore_guidance(f, main_area);
         return;
     };
 
@@ -667,7 +689,7 @@ pub(crate) fn render_restore(f: &mut Frame, st: &State, area: ratatui::layout::R
         lines.push(Line::from(spans));
     }
 
-    let inner_h = (area.height as usize).saturating_sub(4);
+    let inner_h = (main_area.height as usize).saturating_sub(4);
     let n = lines.len();
     let offset = rd
         .scroll
@@ -678,7 +700,7 @@ pub(crate) fn render_restore(f: &mut Frame, st: &State, area: ratatui::layout::R
             .block(Block::default().borders(ratatui::widgets::Borders::ALL).title(title))
             .wrap(ratatui::widgets::Wrap { trim: false })
             .scroll((offset as u16, 0)),
-        area,
+        main_area,
     );
 
     // Key hint pinned to the bottom line of the tab area.
@@ -687,14 +709,37 @@ pub(crate) fn render_restore(f: &mut Frame, st: &State, area: ratatui::layout::R
         if st.restore_baremetal { " (ON)" } else { "" },
     );
     let hint_area = ratatui::layout::Rect {
-        y: area.y + area.height.saturating_sub(1),
+        y: main_area.y + main_area.height.saturating_sub(1),
         height: 1,
-        ..area
+        ..main_area
     };
     f.render_widget(
         Paragraph::new(Line::styled(hint, dim)),
         hint_area,
     );
+
+    // The live tail (Kyo 16:30): the same event lines the log tab would
+    // show, titled for the restore run + the log file that keeps
+    // everything.
+    if let Some(sa) = strip_area {
+        let n = sa.height.saturating_sub(2) as usize;
+        let tail: Vec<Line> = st
+            .events
+            .iter()
+            .skip(st.events.len().saturating_sub(n))
+            .cloned()
+            .collect();
+        f.render_widget(
+            Paragraph::new(tail)
+                .block(
+                    Block::default()
+                        .borders(ratatui::widgets::Borders::ALL)
+                        .title(" restore — live run output · full log: keel-restore-run.log "),
+                )
+                .wrap(ratatui::widgets::Wrap { trim: false }),
+            sa,
+        );
+    }
 }
 
 /// Guidance panel — no day loaded yet.

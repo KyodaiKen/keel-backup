@@ -37,8 +37,10 @@ pub(crate) enum TabScope {
     Plans,
     /// "Start a Backup based on a plan" — the plan + its run log.
     Backup,
-    /// "Restore" / "Browse" — the restore flow + the shared log (restore
-    /// output streams into it, `log_restore`).
+    /// "Restore" / "Browse" — the restore flow ALONE (Kyo 16:30:
+    /// self-contained; the shared log tab no longer shows — restore run
+    /// output streams into the restore tab's live strip + the log file,
+    /// `log_restore` still titles the run).
     Restore,
 }
 
@@ -48,7 +50,7 @@ pub(crate) fn scope_tabs(scope: TabScope) -> &'static [usize] {
         TabScope::All => &[0, 1, 2, 3],
         TabScope::Plans => &[0, 1],
         TabScope::Backup => &[1, 2],
-        TabScope::Restore => &[3, 2],
+        TabScope::Restore => &[3],
     }
 }
 
