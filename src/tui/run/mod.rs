@@ -193,9 +193,18 @@ pub(crate) fn run_loop(
         // the snapshots open — deleting under them fails EBUSY), delete
         // the tracked snapshots, then QUIT (the run thread lives in this
         // process — there is no staying after an in-process abort).
+        // Read AND clear in one breath. A flag that stays set re-arms the
+        // interrupt forever: every path below `continue`s straight back to
+        // the top, so the loop would SIGINT the child and SPAWN A WATCHDOG
+        // THREAD on every pass — with no draw/poll/sleep in between, a
+        // tight loop at 100% CPU on one core (bug 3b1e608-6, Kyo's abort
+        // field test; latent since inc ⑥ — the Abort button was never
+        // fired until then).
         let abort = {
-            let st = shared.lock().expect("state lock");
-            st.pending_abort
+            let mut st = shared.lock().expect("state lock");
+            let a = st.pending_abort;
+            st.pending_abort = false;
+            a
         };
         if abort {
             let restore_running = shared.lock().expect("state lock").restore_running;
