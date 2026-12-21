@@ -352,6 +352,25 @@ pub(crate) fn hold_guards(guards: Vec<MountGuard>) {
     }
 }
 
+/// Release the held guards whose mountpoint matches (each drop tears its
+/// mount down — umount + untrack). Returns how many were released. Used
+/// when the user re-picks a DIFFERENT offline source (eb158ad#B3): the
+/// old mount must go before the new one is held. A busy mount fails its
+/// umount silently (same posture as [`teardown_held`]); the next restore
+/// run's `/mnt/keel-*` sweep retries what it could not tear down.
+pub(crate) fn release_held(mountpoint: &std::path::Path) -> usize {
+    let mut released = 0;
+    if let Ok(mut v) = HELD_GUARDS.lock() {
+        let (keep, rel): (Vec<MountGuard>, Vec<MountGuard>) = v
+            .drain(..)
+            .partition(|g| g.mountpoint() != mountpoint);
+        v.extend(keep);
+        released = rel.len();
+        drop(rel); // each MountGuard::drop tears its mount down
+    }
+    released
+}
+
 /// Tear down every held discovery guard (drain + drop → umount + untrack).
 /// Safe to call repeatedly / with nothing held.
 pub(crate) fn teardown_held() {

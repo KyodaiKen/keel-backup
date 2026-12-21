@@ -71,6 +71,17 @@ pub(crate) fn pv_run(st: &mut State) {
         return;
     }
     if st.plan.is_none() {
+        // eb158ad#B3 safety net: live environment with no valid plan —
+        // the seeded plan describes the LIVE root and fails to build
+        // (its GPT source auto-resolves to the overlay "/"). Instead of
+        // dead-ending the user here, open the offline source picker —
+        // picking a source re-seeds/remaps into a valid plan.
+        if st.offline_mount.is_none()
+            && crate::tui::restoretab::disks::live_env_reason().is_some()
+        {
+            crate::tui::offline::open_source_picker(st);
+            return;
+        }
         st.msg = "no plan loaded — fix the profile first (the error is shown above)".into();
         return;
     }

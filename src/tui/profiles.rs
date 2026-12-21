@@ -97,7 +97,15 @@ pub(crate) fn seed_suggested(st: &mut State) {
 /// key off the SAME file (#18). The Err string is the user-facing message.
 /// Shared by `o` (seed) and `n` (new named profile).
 pub(crate) fn load_suggested_into(st: &mut State, pp: PathBuf) -> Result<(), String> {
-    let sug = suggest::generate(None).map_err(|e| format!("onboarding failed: {e:#}"))?;
+    load_suggested_with(st, pp, None)
+}
+
+fn load_suggested_with(
+    st: &mut State,
+    pp: PathBuf,
+    offline: Option<&suggest::OfflineSeed>,
+) -> Result<(), String> {
+    let sug = suggest::generate_with(None, offline).map_err(|e| format!("onboarding failed: {e:#}"))?;
     let prof: profile::Profile = serde_yaml::from_str(&sug.yaml)
         .map_err(|e| format!("suggested profile failed to parse: {e}"))?;
     match plan::build_plan(&pp, &prof) {

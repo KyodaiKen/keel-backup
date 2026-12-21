@@ -22,14 +22,43 @@ pub struct Suggestion {
     pub notes: Vec<String>,
 }
 
+/// Offline seed context (live-USB offline backup — Kyo eb158ad#B3): every
+/// detection that reads the LIVE host's layout re-roots at the read-only
+/// mount of the source disk, and the GPT source names the whole disk that
+/// holds the mount (auto-detection would resolve "/" on the LIVE host —
+/// the wrong disk, and on an overlay live root it fails outright).
+#[derive(Debug, Clone)]
+pub struct OfflineSeed {
+    /// Read-only mount point of the offline source
+    /// (e.g. `/mnt/keel-offline-fedora`).
+    pub mount: std::path::PathBuf,
+    /// Whole-disk name holding the mount (e.g. `sda`, `nvme0n1`) — the
+    /// `kind: gpt` source device.
+    pub gpt_disk: String,
+}
+
 /// Generate a starting profile for this host. `dest` stamps the destination
 /// with the backup drive's filesystem UUID (CLI `--dest`; the TUI picker
 /// stamps candidates after seeding instead, so onboarding passes `None`).
 pub fn generate(dest: Option<&str>) -> Result<Suggestion> {
+    generate_with(dest, None)
+}
+
+/// [`generate`] with an optional OFFLINE source context: tree sources root
+/// at `offline.mount` and pin tar/squashfs — NEVER btrfs: the offline mount
+/// is read-only and the btrfs method needs write access for its snapshot.
+/// The GPT source names `offline.gpt_disk` explicitly; the live host's
+/// separate-/boot + ESP partition detection is skipped (it would describe
+/// the LIVE USB's own layout, not the source's).
+pub fn generate_with(dest: Option<&str>, offline: Option<&OfflineSeed>) -> Result<Suggestion> {
     let host = detect::hostname();
     let date = engine::date_local();
-    let root_fs = detect::fs_type(std::path::Path::new("/"));
-    let subs_all = detect::find_nested_subvolumes(&["/"]);
+    let root = offline
+        .map(|o| o.mount.clone())
+        .unwrap_or_else(|| std::path::PathBuf::from("/"));
+    let root_str = root.to_string_lossy().into_owned();
+    let root_fs = detect::fs_type(&root);
+    let subs_all = detect::find_nested_subvolumes(&[root_str.as_str()]);
     // Swap awareness (#4): never offer swap partitions/files/dirs as
     // sources — active swap, conventional root-level swap* paths, and fstab
     // swap entries with path specs.
@@ -47,58 +76,115 @@ pub fn generate(dest: Option<&str>) -> Result<Suggestion> {
     let tree_method = seeded_tree_method(sqfs_ok);
 
     let mut srcs = String::new();
-    if matches!(root_fs.as_deref(), Some("btrfs")) {
-        srcs.push_str("  - path: /\n    category: os\n    name: rootfs\n    methods: [btrfs]\n");
-        for s in &subs {
-            let name = s.trim_start_matches('/').replace('/', "_");
-            let cat = if s == "/home" { "home" } else { "extra" };
-            srcs.push_str(&format!("  - path: {s}\n    category: {cat}\n    name: {name}\n    methods: [btrfs]\n"));
-            if s == "/home" {
-                // P10a (Kyo, 2026-12-15): caches excluded out of the box,
-                // based on FELINE's start-backup HOME_EXCLUDES/BORG_HOME_EXCLUDES.
-                srcs.push_str(home_cache_excludes_yaml());
+    match offline {
+        None => {
+            if matches!(root_fs.as_deref(), Some("btrfs")) {
+                srcs.push_str("  - path: /\n    category: os\n    name: rootfs\n    methods: [btrfs]\n");
+                for s in &subs {
+                    let name = s.trim_start_matches('/').replace('/', "_");
+                    let cat = if s == "/home" { "home" } else { "extra" };
+                    srcs.push_str(&format!("  - path: {s}\n    category: {cat}\n    name: {name}\n    methods: [btrfs]\n"));
+                    if s == "/home" {
+                        // P10a (Kyo, 2026-12-15): caches excluded out of the box,
+                        // based on FELINE's start-backup HOME_EXCLUDES/BORG_HOME_EXCLUDES.
+                        srcs.push_str(home_cache_excludes_yaml());
+                    }
+                }
+            } else {
+                srcs.push_str(&format!(
+                    "  # No btrfs subvolumes detected — add your tree sources by hand.\n  # Best method on this host: {tree_method}{}\n  # (never borg for a local backup — offsite by design: repo + passphrase).\n  # e.g.  - path: /boot\n  #        category: boot\n  #        methods: [{tree_method}]\n",
+                    if sqfs_ok { " (mksquashfs on PATH)" } else { " (mksquashfs not on PATH — tar it is)" }
+                ));
             }
         }
-    } else {
-        srcs.push_str(&format!(
-            "  # No btrfs subvolumes detected — add your tree sources by hand.\n  # Best method on this host: {tree_method}{}\n  # (never borg for a local backup — offsite by design: repo + passphrase).\n  # e.g.  - path: /boot\n  #        category: boot\n  #        methods: [{tree_method}]\n",
-            if sqfs_ok { " (mksquashfs on PATH)" } else { " (mksquashfs not on PATH — tar it is)" }
-        ));
+        Some(o) => {
+            // eb158ad#B3: the offline mount root is the top-level subvolume
+            // (btrfs) or the whole filesystem — always the os source. The
+            // nested subvolumes (if any) follow. Methods are tar/squashfs
+            // ONLY: the mount is read-only and btrfs-send needs write.
+            srcs.push_str(&format!(
+                "  - path: {root_str}\n    category: os\n    name: rootfs\n    methods: [{tree_method}]\n"
+            ));
+            if matches!(root_fs.as_deref(), Some("btrfs")) {
+                for s in &subs {
+                    let rel = std::path::Path::new(s)
+                        .strip_prefix(o.mount.as_path())
+                        .map(|r| r.to_string_lossy().into_owned())
+                        .unwrap_or_else(|_| s.clone());
+                    let comp = rel.rsplit('/').next().unwrap_or("").to_string();
+                    let cat = if comp == "home" { "home" } else { "extra" };
+                    let mut name = if comp.is_empty() || comp == "@" {
+                        "rootfs".to_string()
+                    } else {
+                        comp
+                    };
+                    // `@` and backtick are YAML reserved indicators — a
+                    // plain scalar may not start with one (a subvolume
+                    // named e.g. "@home" would break the seed's parse).
+                    if name.starts_with('@') || name.starts_with('`') {
+                        name = format!("_{name}");
+                    }
+                    srcs.push_str(&format!("  - path: {s}\n    category: {cat}\n    name: {name}\n    methods: [{tree_method}]\n"));
+                    if cat == "home" {
+                        // P10a cache exclusions (same block as the online seed;
+                        // they apply — tar/squashfs honour excludes, btrfs would not).
+                        srcs.push_str(home_cache_excludes_yaml());
+                    }
+                }
+            }
+        }
     }
 
     // Bare-metal sources (#6): the generated RESTORE.sh hard-requires
     // the GPT dump (partition table + GUIDs) to recreate the layout on a
     // fresh disk, and a bootable clone needs the ESP / separate /boot trees.
     // Suggest them here instead of leaving them to be discovered by hand.
-    let root_dev = detect::device_of("/");
     let mut baremetal = String::new();
     let mut added_boot = false;
     let mut added_esp = false;
-    // Separate /boot partition? Same device as / means it is part of the root
-    // filesystem — already covered by the root source above.
-    if let Some(boot_dev) = detect::device_of("/boot") {
-        if root_dev.as_deref().map(|r| r != boot_dev).unwrap_or(true) {
+    match offline {
+        None => {
+            let root_dev = detect::device_of("/");
+            // Separate /boot partition? Same device as / means it is part of the root
+            // filesystem — already covered by the root source above.
+            if let Some(boot_dev) = detect::device_of("/boot") {
+                if root_dev.as_deref().map(|r| r != boot_dev).unwrap_or(true) {
+                    baremetal.push_str(&format!(
+                        "  # separate /boot partition ({boot_dev}) — not covered by the root source\n  - path: /boot\n    category: boot\n    name: boot\n    methods: [{tree_method}]\n"
+                    ));
+                    added_boot = true;
+                }
+            }
+            // EFI system partition (bootloader files themselves).
+            if let Some(esp_dev) = detect::device_of("/boot/efi") {
+                if root_dev.as_deref().map(|r| r != esp_dev).unwrap_or(true) {
+                    baremetal.push_str(&format!(
+                        "  # EFI system partition — the bootloader files themselves\n  - path: /boot/efi\n    category: boot\n    name: esp\n    methods: [{tree_method}]\n"
+                    ));
+                    added_esp = true;
+                }
+            }
+            // GPT layout of the root disk — always offered; RESTORE.sh needs it.
+            let root_disk = detect::disk_for_mountpoint("/").unwrap_or_else(|| "<auto>".into());
             baremetal.push_str(&format!(
-                "  # separate /boot partition ({boot_dev}) — not covered by the root source\n  - path: /boot\n    category: boot\n    name: boot\n    methods: [{tree_method}]\n"
+                "  # GPT partition layout of the disk holding / ({root_disk}) — RESTORE.sh\n  # hard-requires this dump to recreate the partition table.\n  - kind: gpt\n"
             ));
-            added_boot = true;
+        }
+        Some(o) => {
+            // eb158ad#B3: the separate-/boot + ESP detection above reads the
+            // LIVE host's layout (the live USB's own partitions) — skipped
+            // offline. The GPT dump names the offline source's disk
+            // explicitly; auto-detection would resolve "/" on the live USB
+            // (wrong disk — and it fails outright on an overlay root).
+            baremetal.push_str(&format!(
+                "  # GPT partition layout of the offline source's disk ({}) — RESTORE.sh\n  # hard-requires this dump to recreate the partition table.\n  - kind: gpt\n    device: /dev/{}\n",
+                o.gpt_disk, o.gpt_disk
+            ));
         }
     }
-    // EFI system partition (bootloader files themselves).
-    if let Some(esp_dev) = detect::device_of("/boot/efi") {
-        if root_dev.as_deref().map(|r| r != esp_dev).unwrap_or(true) {
-            baremetal.push_str(&format!(
-                "  # EFI system partition — the bootloader files themselves\n  - path: /boot/efi\n    category: boot\n    name: esp\n    methods: [{tree_method}]\n"
-            ));
-            added_esp = true;
-        }
-    }
-    // GPT layout of the root disk — always offered; RESTORE.sh needs it.
-    let root_disk = detect::disk_for_mountpoint("/").unwrap_or_else(|| "<auto>".into());
-    baremetal.push_str(&format!(
-        "  # GPT partition layout of the disk holding / ({root_disk}) — RESTORE.sh\n  # hard-requires this dump to recreate the partition table.\n  - kind: gpt\n"
-    ));
     // UEFI NVRAM boot variables — only meaningful with efibootmgr present.
+    // Same either way: efibootmgr reads the LIVE machine's NVRAM — which is
+    // the machine being cloned from (correct for the offline seed too).
     let has_efi = detect::which("efibootmgr").is_some();
     if has_efi {
         baremetal.push_str("  # UEFI NVRAM boot variables (efibootmgr -v)\n  - kind: efi\n");
@@ -125,8 +211,12 @@ pub fn generate(dest: Option<&str>) -> Result<Suggestion> {
         None => "  candidates: []\n".to_string(),
     };
 
+    let gen_line = match offline {
+        None => format!("generated by `keel suggest` on {host} ({date})"),
+        Some(_) => format!("generated by `keel suggest` in OFFLINE mode (source disk of a live-USB session) on {host} ({date})"),
+    };
     let yaml = format!(
-        r#"# keel profile — generated by `keel suggest` on {host} ({date}).
+        r#"# keel profile — {gen_line}.
 # Nothing here is personal to a machine: adjust paths/UUIDs to taste.
 # Secrets (e.g. borg passphrases) go into the env_file, NEVER into this file.
 
@@ -181,18 +271,28 @@ retention:
     );
 
     let mut notes = Vec::new();
-    if matches!(root_fs.as_deref(), Some("btrfs")) {
-        notes.push(format!(
-            "\n# detected btrfs on / — sources pre-filled ({} nested subvolume(s), methods: [btrfs])",
-            subs.len()
-        ));
-        if !subs_swap.is_empty() {
-            notes.push(format!("# skipped (swap-related): {}", subs_swap.join(", ")));
+    match offline {
+        None => {
+            if matches!(root_fs.as_deref(), Some("btrfs")) {
+                notes.push(format!(
+                    "\n# detected btrfs on / — sources pre-filled ({} nested subvolume(s), methods: [btrfs])",
+                    subs.len()
+                ));
+                if !subs_swap.is_empty() {
+                    notes.push(format!("# skipped (swap-related): {}", subs_swap.join(", ")));
+                }
+            } else {
+                notes.push(format!(
+                    "\n# no btrfs detected on / ({root_fs:?}) — best method for tree sources here: [{tree_method}]"
+                ));
+            }
         }
-    } else {
-        notes.push(format!(
-            "\n# no btrfs detected on / ({root_fs:?}) — best method for tree sources here: [{tree_method}]"
-        ));
+        Some(o) => {
+            notes.push(format!(
+                "\n# offline source {} — tree sources use [{tree_method}] (the offline mount is read-only; btrfs-send needs write access)",
+                o.mount.display()
+            ));
+        }
     }
     let mut bm = vec!["gpt"];
     if has_efi {
@@ -402,5 +502,59 @@ mod tests {
         let msg = format!("{e:#}");
         assert!(msg.contains("--dest"), "error must name the flag: {msg}");
         assert!(msg.contains("no filesystem UUID"), "error must explain: {msg}");
+    }
+
+    /// eb158ad#B3: the offline seed roots tree sources at the mount (never
+    /// the live "/"), pins tar/squashfs — NEVER btrfs (the offline mount is
+    /// read-only) — and names the GPT device explicitly (auto-detection
+    /// would resolve "/" on the live USB: wrong disk, and it fails outright
+    /// on an overlay root). `/etc` stands in for a mount: it is a plain
+    /// directory on every Linux host, so the non-btrfs branch seeds exactly
+    /// one tree source at the "mount" root.
+    #[test]
+    fn offline_seed_roots_at_the_mount_and_pins_safe_methods() {
+        let seed = OfflineSeed {
+            mount: std::path::PathBuf::from("/etc"),
+            gpt_disk: "sda".into(),
+        };
+        let s = generate_with(None, Some(&seed)).expect("offline seed must generate");
+        let prof: crate::profile::Profile =
+            serde_yaml::from_str(&s.yaml).expect("offline seed must parse");
+        let tree_method = if detect::which("mksquashfs").is_some() {
+            "squashfs"
+        } else {
+            "tar"
+        };
+        let mut roots = 0;
+        let mut gpt = 0;
+        for src in &prof.sources {
+            match src {
+                crate::profile::SourceSpec::Tree { path, methods, .. } => {
+                    roots += 1;
+                    assert_eq!(path, std::path::Path::new("/etc"), "tree must root at the mount");
+                    let m = methods.as_ref().expect("offline tree must pin methods");
+                    assert!(!m.iter().any(|x| x == "btrfs"), "offline seed must never pin btrfs (ro mount)");
+                    assert!(m.iter().any(|x| x == tree_method), "must pin the host tree method");
+                }
+                crate::profile::SourceSpec::Gpt { device, .. } => {
+                    gpt += 1;
+                    assert_eq!(
+                        device.as_deref(),
+                        Some(std::path::Path::new("/dev/sda")),
+                        "GPT must name the offline source disk explicitly"
+                    );
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(roots, 1, "non-btrfs offline mount seeds exactly one tree source");
+        assert_eq!(gpt, 1, "the GPT source must be seeded");
+        assert!(s.yaml.contains("device: /dev/sda"), "GPT device must appear in the YAML");
+        // The live-host "/" must not leak into the offline seed's tree paths.
+        assert!(
+            !prof.sources.iter().any(|src| matches!(src,
+                crate::profile::SourceSpec::Tree { path, .. } if path == std::path::Path::new("/"))),
+            "offline seed must not reference the live root"
+        );
     }
 }

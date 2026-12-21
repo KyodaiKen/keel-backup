@@ -38,6 +38,15 @@ fn pv_buttons(st: &State) -> Vec<BtnSpec> {
         BtnSpec::new("pv:new", "New", Some('n')),
         BtnSpec::new("pv:dest", "Dest", Some('d')),
     ];
+    // eb158ad#B3: the offline source picker — live environment (the seed
+    // describes the LIVE root; picking a source disk re-seeds/remaps the
+    // plan) or a source already mounted (switch to a different one). The
+    // `o` key mirrors it in both cases, so the hint is accurate.
+    if st.offline_mount.is_some()
+        || crate::tui::restoretab::disks::live_env_reason().is_some()
+    {
+        v.push(BtnSpec::new("pv:source", "Source", Some('o')));
+    }
     match st.pv_mode {
         // Kyo 2026-12-21: the ▶ glyph (U+25B6) renders DOUBLE-width on his
         // terminal but `button_width` counts it as one char → the box came

@@ -252,6 +252,9 @@ pub(crate) fn fire_command(st: &mut State, cmd: &str) {
                 crate::tui::profiles::open_picker(st);
             }
         }
+        // eb158ad#B3: the offline source picker (mirrors `o` in a live
+        // environment / with an offline source mounted).
+        "pv:source" => crate::tui::offline::open_source_picker(st),
         "pv:run" => crate::tui::planview::pv_run(st),
         "pv:remove" => crate::tui::planview::pv_remove_confirm(st),
         // Kyo 15:32: [Back (ESC)] — the way back to the greeting menu

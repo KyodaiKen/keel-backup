@@ -6,10 +6,17 @@
 //! every absolute tree source onto the mount point (method (a) — Kyo
 //! 2026-12-21: "the engine should use method (a)"). The profile on disk
 //! is never touched — the remap lives in the in-memory plan only.
+//!
+//! eb158ad#B3: a PRISTINE live-host seed (never edited) is RE-SEEDED
+//! against the mounted disk instead of remapped — its GPT source
+//! auto-resolves to "/" (the live USB's overlay root: the build fails
+//! outright, which is why `b` did nothing). The picker also opens at
+//! startup in a live environment (on top of the greeting menu) and via
+//! the [Source] button / `o`.
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use crossterm::event::KeyCode;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -19,6 +26,7 @@ use ratatui::Frame;
 use crate::engine::human;
 use crate::profile::{self, SourceSpec};
 use crate::restore::discover::{self, MountCandidate};
+use crate::suggest;
 use crate::tui::buttons;
 use crate::tui::modals::overlay;
 use crate::tui::state::State;
@@ -139,7 +147,7 @@ pub(crate) fn offline_pick_enter(st: &mut State) {
             // state — the fields are what a future status indicator shows).
             if let Some(m) = st.offline_mount.as_ref() {
                 st.msg = format!(
-                    "offline source {} mounted at {} — plan remapped (see the plan tab); y starts the backup",
+                    "offline source {} mounted at {} — plan rebuilt against the offline source (see the plan tab); y starts the backup",
                     m.dev.display(),
                     m.mnt.display()
                 );
@@ -186,16 +194,60 @@ fn mount_and_remap(st: &mut State, c: &MountCandidate) -> Result<()> {
         );
     }
     let guard = crate::mounts::MountGuard::new(mp.clone(), true);
+    // Re-pick (eb158ad#B3): release the previously held offline guard
+    // FIRST — the old source's mount must go before a new one is held
+    // (and before the session's teardown pass sees both).
+    if let Some(old) = st.offline_mount.as_ref() {
+        let old_mnt = old.mnt.clone();
+        discover::release_held(&old_mnt);
+    }
     // Remap + rebuild BEFORE holding the guard: a failed build must not
     // leave the mount held (dropping the guard tears it down).
     let Some((pp, prof)) = st.profile.as_ref().cloned() else {
         drop(guard);
         bail!("no profile loaded — the plan tab should have one");
     };
-    let remapped = remap_profile_paths(&prof, &mp);
+    // Re-seed vs remap (eb158ad#B3): a PRISTINE live-host seed (never
+    // edited) describes the LIVE root — its GPT source auto-resolves to
+    // "/" (the overlay root on a live USB: the build fails outright, which
+    // is exactly why `b` did nothing). Re-generate the seed against the
+    // offline mount instead: detection roots at the mount, the GPT names
+    // the source disk, methods are tar/squashfs (the ro mount forbids
+    // btrfs snapshots). A user-edited profile keeps the remap path — its
+    // explicit choices must survive.
+    let (reseeded_yaml, remapped) = if st.seeded.is_some() && !st.profile_edited {
+        let disk = crate::detect::disk_of(&c.dev.display().to_string());
+        let seed = suggest::OfflineSeed {
+            mount: mp.clone(),
+            gpt_disk: disk,
+        };
+        let sug = suggest::generate_with(None, Some(&seed))
+            .map_err(|e| anyhow!("offline re-seed failed: {e:#}"))?;
+        let p: profile::Profile = serde_yaml::from_str(&sug.yaml)
+            .context("offline re-seed failed to parse")?;
+        (Some(sug.yaml), p)
+    } else {
+        (None, remap_profile_paths(&prof, &mp))
+    };
     let plan = crate::plan::build_plan(&pp, &remapped)
         .context("plan rebuild against the mounted source failed")?;
     st.plan = Some(plan);
+    // The in-memory profile follows the plan — every edit path rebuilds
+    // the plan from `st.profile`, so a stale (live-root) profile here
+    // would silently undo the remap on the next edit.
+    st.profile = Some((pp.clone(), remapped));
+    if let Some(y) = reseeded_yaml {
+        st.seeded = Some(y);
+        st.profile_dirty = true; // re-seeded — not on disk until saved
+        st.profile_edited = false;
+        st.needs_name = true; // `s` asks for a name under profiles/
+        st.name_set_in_editor = false;
+        st.touched.insert("destination");
+    } else {
+        // Remapped user profile: the sources node now differs from the
+        // file — mark it so a targeted save rewrites it consistently.
+        st.touched.insert("sources");
+    }
     st.offline_mount = Some(OfflineMount {
         dev: c.dev.clone(),
         mnt: mp.clone(),
@@ -206,20 +258,34 @@ fn mount_and_remap(st: &mut State, c: &MountCandidate) -> Result<()> {
 }
 
 /// Pure: clone the profile, prepend `mnt` to every ABSOLUTE tree source
-/// path (`/` becomes the mount point itself). Everything else (relative
-/// creds paths, pg/podman/systemd-state sources, GPT devices) passes
-/// through untouched — the remap is for the live filesystem trees only.
+/// path (`/` becomes the mount point itself), and give a device-less GPT
+/// source the offline disk (eb158ad#B3: auto-detection resolves "/" on the
+/// LIVE host — wrong disk, and it fails outright on an overlay root). An
+/// EXPLICIT GPT device is a deliberate choice and passes through. Relative
+/// creds paths and pg/podman/systemd-state sources pass through untouched —
+/// the remap is for the live filesystem trees only.
 pub(crate) fn remap_profile_paths(prof: &profile::Profile, mnt: &Path) -> profile::Profile {
     let mut out = prof.clone();
+    let offline_disk = crate::detect::disk_for_mountpoint(&mnt.display().to_string());
     for s in out.sources.iter_mut() {
-        if let SourceSpec::Tree { path, .. } = s {
-            if path.is_absolute() {
-                *path = if path == Path::new("/") {
-                    mnt.to_path_buf()
-                } else {
-                    mnt.join(path.strip_prefix("/").unwrap_or(path.as_path()))
-                };
+        match s {
+            SourceSpec::Tree { path, .. } => {
+                if path.is_absolute() {
+                    *path = if path == Path::new("/") {
+                        mnt.to_path_buf()
+                    } else {
+                        mnt.join(path.strip_prefix("/").unwrap_or(path.as_path()))
+                    };
+                }
             }
+            SourceSpec::Gpt { device, .. } => {
+                if device.is_none() {
+                    if let Some(disk) = offline_disk.clone() {
+                        *device = Some(PathBuf::from(disk));
+                    }
+                }
+            }
+            _ => {}
         }
     }
     out

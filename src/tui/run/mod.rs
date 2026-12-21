@@ -69,6 +69,19 @@ pub fn run_app(profile_ref: Option<String>) -> Result<()> {
         seed_suggested(&mut guard);
     }
 
+    // eb158ad#B3: LIVE environment (live USB / container) — the auto-seed
+    // above describes the LIVE root, which is exactly what an offline
+    // backup must NOT capture (its GPT source even fails to build on an
+    // overlay root → invalid plan → `b` dead-ended). Open the offline
+    // source picker RIGHT AWAY, on top of the greeting menu: picking a
+    // source re-seeds (pristine, unedited) or remaps (user-edited) the
+    // plan against the mounted disk, so `b` works immediately after. The
+    // seed itself stays — mount_and_remap decides re-seed vs remap.
+    if crate::tui::restoretab::disks::live_env_reason().is_some() {
+        let mut guard = shared.lock().expect("state lock");
+        crate::tui::offline::open_source_picker(&mut guard);
+    }
+
     loop {
         enable_raw_mode().context("enabling raw mode (is this a terminal?)")?;
         let mut stdout: Stdout = io::stdout();
@@ -526,7 +539,18 @@ pub(crate) fn run_loop(
             }
             KeyCode::Char('o') | KeyCode::Char('O') => {
                 if !st.running {
-                    seed_suggested(&mut st);
+                    // eb158ad#B3: in a live environment (or with an offline
+                    // source already mounted) `o` opens the offline source
+                    // picker instead of seeding from the LIVE root — the
+                    // seed would describe the wrong machine. The new
+                    // [Source] button mirrors the key.
+                    if st.offline_mount.is_some()
+                        || crate::tui::restoretab::disks::live_env_reason().is_some()
+                    {
+                        crate::tui::offline::open_source_picker(&mut st);
+                    } else {
+                        seed_suggested(&mut st);
+                    }
                 }
             }
             // Profile switcher (#18): list + load another profile.
