@@ -16,6 +16,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Block;
 use ratatui::Frame;
 
+use crate::tui::buttons::{self, BtnSpec};
 use crate::tui::modals::overlay;
 use crate::tui::state::State;
 
@@ -244,94 +245,128 @@ fn gib(bytes: u64) -> String {
     }
 }
 
+/// Truncate to `max` chars with an ellipsis (display-only — the picker's
+/// disk rows must stay ONE display line: the scroll-window math and the
+/// row hit rects assume 1:1, and a wrapped line would break both).
+fn cut(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let t: String = s.chars().take(max.saturating_sub(1)).collect();
+    format!("{t}\u{2026}")
+}
+
 /// The open disk picker — centered, content-sized box (house pattern, same
 /// as the day-scan picker). One line per disk: name · size · model · flags;
 /// the cursor highlights the row. A red warning sits above the list: the
-/// picked disk WILL be wiped.
-pub(crate) fn render_disk_picker(f: &mut Frame, st: &State, area: ratatui::layout::Rect) {
-    let Some(p) = st.restore_disks.as_ref() else { return; };
-    let w = area.width.saturating_sub(4).clamp(64, 110);
-    let hint = "↑↓ move · Enter picks the target · Esc/q closes";
-    let hint_l = crate::tui::render::hint_lines_white(hint, w);
+/// picked disk WILL be wiped. eb158ad#B2: real buttons (Pick/Cancel) +
+/// click-to-select rows (the standing "buttons everywhere" directive);
+/// the keyboard shortcuts keep working in parallel.
+pub(crate) fn render_disk_picker(f: &mut Frame, st: &mut State, area: ratatui::layout::Rect) {
+    // Snapshot the layout state FIRST — the button bar at the end needs
+    // `&mut st.hits`, and the `st.restore_disks`/`st.restore` borrows must
+    // be dead by then (scan-picker / cand-builder idiom).
+    let (lines, n_disks, sel, w) = {
+        let Some(p) = st.restore_disks.as_ref() else { return };
+        let w = area.width.saturating_sub(4).clamp(64, 110);
+        let maxw = (w.saturating_sub(4)) as usize;
 
-    let mut lines: Vec<Line> = Vec::new();
-    lines.push(Line::styled(
-        " /!\\ BARE-METAL TARGET — the picked disk is WIPED (GPT + filesystems",
-        Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-    ));
-    lines.push(Line::styled(
-        "   re-provisioned from the capture). Everything on it is gone. ",
-        Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-    ));
-    lines.push(Line::from(Span::raw("")));
-    let dim = Style::default().fg(Color::DarkGray);
-    let sel_style = Style::default().bg(Color::Blue).fg(Color::White);
-    for (i, d) in p.disks.iter().enumerate() {
-        let sel = i == p.sel;
-        let base = if sel { sel_style } else { Style::default() };
-        let mut flags = Vec::new();
-        if d.ro {
-            flags.push("RO");
-        }
-        if d.rm {
-            flags.push("removable");
-        }
-        let flag_s = if flags.is_empty() {
-            String::new()
-        } else {
-            format!("  [{}]", flags.join(" "))
-        };
-        let model = if d.model.is_empty() {
-            String::new()
-        } else {
-            format!(" · {}", d.model)
-        };
+        let mut lines: Vec<Line> = Vec::new();
         lines.push(Line::styled(
-            format!(" {:>2}. {:<10} {:>8}{}{}{}", i + 1, d.name, gib(d.size_bytes), model, flag_s, format!("  ({})", d.path.display())),
-            base,
+            " /!\\ BARE-METAL TARGET — the picked disk is WIPED (GPT + filesystems",
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
         ));
-    }
-    lines.push(Line::from(Span::raw("")));
-    // Kyo 2026-12-21 (space safety net): show what the selection will write
-    // next to the disk sizes, so an under-sized target is visible BEFORE
-    // the pick (the confirm overlay additionally refuses a provably too
-    // small disk). After the list — the scroll-window math assumes the 3
-    // header lines stay put.
-    let payload_line = match &st.restore {
-        Some(rd) => {
-            let (payload, missing) = super::confirm::payload_bytes(rd, true);
-            let unknown = if missing > 0 {
-                format!(" (at least — {missing} size(s) unknown)")
-            } else {
+        lines.push(Line::styled(
+            "   re-provisioned from the capture). Everything on it is gone. ",
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        ));
+        lines.push(Line::from(Span::raw("")));
+        let dim = Style::default().fg(Color::DarkGray);
+        let sel_style = Style::default().bg(Color::Blue).fg(Color::White);
+        for (i, d) in p.disks.iter().enumerate() {
+            let is_sel = i == p.sel;
+            let base = if is_sel { sel_style } else { Style::default() };
+            let mut flags = Vec::new();
+            if d.ro {
+                flags.push("RO");
+            }
+            if d.rm {
+                flags.push("removable");
+            }
+            let flag_s = if flags.is_empty() {
                 String::new()
+            } else {
+                format!("  [{}]", flags.join(" "))
             };
-            format!(" payload to restore: ~{}{unknown} — must fit on the target", crate::engine::human(payload))
+            // The model is the only free-form part — it truncates so the
+            // row ALWAYS fits one display line (name/size/path stay whole).
+            let head = format!(" {:>2}. {:<10} {:>8}", i + 1, d.name, gib(d.size_bytes));
+            let path_s = format!("  ({})", d.path.display());
+            let tail = flag_s.chars().count() + path_s.chars().count();
+            let budget = maxw.saturating_sub(head.chars().count() + tail + 3); // " · "
+            let model = if d.model.is_empty() || budget < 4 {
+                String::new()
+            } else {
+                format!(" \u{b7} {}", cut(&d.model, budget))
+            };
+            let row = format!("{head}{model}{flag_s}{path_s}");
+            let row = if row.chars().count() > maxw { cut(&row, maxw) } else { row };
+            lines.push(Line::styled(row, base));
         }
-        None => " payload to restore: (no day loaded — unknown)".to_string(),
+        lines.push(Line::from(Span::raw("")));
+        // Kyo 2026-12-21 (space safety net): show what the selection will write
+        // next to the disk sizes, so an under-sized target is visible BEFORE
+        // the pick (the confirm overlay additionally refuses a provably too
+        // small disk). After the list — the scroll-window math assumes the 3
+        // header lines stay put.
+        let payload_line = match &st.restore {
+            Some(rd) => {
+                let (payload, missing) = super::confirm::payload_bytes(rd, true);
+                let unknown = if missing > 0 {
+                    format!(" (at least — {missing} size(s) unknown)")
+                } else {
+                    String::new()
+                };
+                format!(" payload to restore: ~{}{unknown} — must fit on the target", crate::engine::human(payload))
+            }
+            None => " payload to restore: (no day loaded — unknown)".to_string(),
+        };
+        lines.push(Line::styled(payload_line, dim));
+        lines.push(Line::styled(
+            " (the RUNNING system's disk is a valid target — this TUI is",
+            dim,
+        ));
+        lines.push(Line::styled(
+            "  about to erase itself if you pick it. Be sure.) ",
+            dim,
+        ));
+        lines.push(Line::from(Span::raw("")));
+        // The verb hints live on the BUTTONS now (eb158ad#B2) — the footer
+        // keeps only the non-interactive line (scan-picker idiom).
+        lines.push(Line::styled(" \u{2191}\u{2193} move · click a disk to select", dim));
+        (lines, p.disks.len(), p.sel, w)
     };
-    lines.push(Line::styled(payload_line, dim));
-    lines.push(Line::styled(
-        " (the RUNNING system's disk is a valid target — this TUI is",
-        dim,
-    ));
-    lines.push(Line::styled(
-        "  about to erase itself if you pick it. Be sure.) ",
-        dim,
-    ));
-    lines.push(Line::from(Span::raw("")));
-    lines.extend(hint_l);
 
-    let h = (lines.len() as u16).min(area.height.saturating_sub(2)).max(7);
+    // ---- buttons (eb158ad#B2) --------------------------------------------
+    let btns = vec![
+        BtnSpec::new("disk:pick", "Pick", None).with_hint(" (enter)"),
+        BtnSpec::new("disk:cancel", "Cancel", None).with_hint(" (esc/q)"),
+    ];
+    let bar_h = 3u16; // both fit one row even at min width: 16+18+2 gap = 36 ≤ 62
+
+    // Window around the cursor when the list is taller than the box (the
+    // selection sits after the 3 header lines, one line per disk).
+    let h = (lines.len() as u16 + bar_h + 2)
+        .min(area.height.saturating_sub(2))
+        .max(7);
     let parea = ratatui::layout::Rect {
         x: area.x + area.width.saturating_sub(w) / 2,
         y: area.y + area.height.saturating_sub(h) / 2,
         width: w,
         height: h,
     };
-    // Window around the cursor when the list is taller than the box (the
-    // selection sits after the 3 header lines, one line per disk).
-    let content_h = h.saturating_sub(2) as usize;
-    let sel_line = 3 + p.sel;
+    let content_h = h.saturating_sub(2 + bar_h) as usize;
+    let sel_line = 3 + sel;
     let start = sel_line
         .saturating_sub(content_h.saturating_sub(2))
         .min(lines.len().saturating_sub(content_h));
@@ -352,6 +387,41 @@ pub(crate) fn render_disk_picker(f: &mut Frame, st: &State, area: ratatui::layou
         visible,
         true,
         (0, 0),
+    );
+
+    // ---- clickable rows + button bar (eb158ad#B2) --------------------------
+    // Rows register as DiskEntry (click-to-select — the SELECT half of the
+    // contract); the bar fires the verbs (click-release inside).
+    for i in 0..n_disks {
+        let vis_idx = (3 + i).saturating_sub(start);
+        if vis_idx < content_h {
+            buttons::register_row(
+                &mut st.hits,
+                buttons::RowKind::DiskEntry,
+                i,
+                ratatui::layout::Rect {
+                    x: parea.x + 1,
+                    y: parea.y + 1 + vis_idx as u16,
+                    width: w.saturating_sub(2),
+                    height: 1,
+                },
+            );
+        }
+    }
+    let pressed = st.hits.pressed.clone();
+    let hover = st.hits.hover.clone();
+    buttons::draw_button_bar(
+        f,
+        &mut st.hits,
+        ratatui::layout::Rect {
+            x: parea.x + 1,
+            y: parea.y + parea.height - 1 - bar_h,
+            width: w.saturating_sub(2),
+            height: bar_h + 1,
+        },
+        &btns,
+        pressed.as_deref(),
+        hover.as_deref(),
     );
 }
 
@@ -474,5 +544,44 @@ mod tests {
         assert!(st.restore_disks.is_none());
         assert!(st.restore_baremetal, "mode survives a closed picker");
         assert!(st.msg.contains("Enter re-opens"), "{}", st.msg);
+    }
+
+    /// eb158ad#B2: the picker has real buttons (Pick/Cancel) and the disk
+    /// rows register as clickable DiskEntry hits — the standing "buttons
+    /// everywhere" directive, smoke-tested through the real render path.
+    #[test]
+    fn disk_picker_renders_buttons_and_rows() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        let mut st = State::new(None);
+        st.menu = None;
+        st.restore_disks = Some(RestoreDiskPicker {
+            disks: vec![
+                DiskInfo { name: "sda".into(), path: "/dev/sda".into(), size_bytes: 960_197_124_096, rm: false, ro: false, model: "Samsung SSD 970 EVO Plus".into() },
+                DiskInfo { name: "nvme0n1".into(), path: "/dev/nvme0n1".into(), size_bytes: 500_107_862_016, rm: false, ro: false, model: "Kingston SUV500".into() },
+            ],
+            sel: 0,
+        });
+        let mut term = Terminal::new(TestBackend::new(110, 30)).unwrap();
+        term.draw(|f| crate::tui::render::render(f, &mut st)).unwrap();
+        let buf = term.backend().buffer().clone();
+        let all: String = (0..30)
+            .map(|y| (0..110).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(all.contains("bare-metal target disk"), "overlay title missing:\n{all}");
+        for b in ["Pick", "Cancel"] {
+            assert!(all.contains(b), "button {b} missing:\n{all}");
+        }
+        assert!(all.contains("sda"), "disk row renders:\n{all}");
+        assert!(all.contains("nvme0n1"), "disk row renders:\n{all}");
+        assert!(
+            st
+                .hits
+                .rows
+                .iter()
+                .any(|r| r.kind == crate::tui::buttons::RowKind::DiskEntry),
+            "no DiskEntry hits registered"
+        );
     }
 }

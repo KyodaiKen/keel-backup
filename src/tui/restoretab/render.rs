@@ -177,15 +177,25 @@ pub(crate) fn render_restore(f: &mut Frame, st: &mut State, area: ratatui::layou
     // real button bar (the keys keep working in parallel; "Another day"
     // is a first-class button now). Bug 3b1e608-3: the ROWS are clickable
     // too (click selects; the checkbox sub-rect selects AND flips).
-    let btns = vec![
+    // eb158ad#Q1: "Change disk" only makes sense in bare-metal mode with a
+    // target already picked (the abort case) and nothing running. It clears
+    // the stuck disk and reopens the picker.
+    let show_change_disk =
+        st.restore_baremetal && st.restore_baremetal_disk.is_some() && !st.restore_running;
+    let mut btns = vec![
         buttons::BtnSpec::new("rst:back", "Back (ESC)", None),
         buttons::BtnSpec::new("rst:another", "Another day", Some('d')),
         buttons::BtnSpec::new("rst:browse", "Browse", Some('b')),
         buttons::BtnSpec::new("rst:bm", "Bare-metal", Some('E')),
+    ];
+    if show_change_disk {
+        btns.push(buttons::BtnSpec::new("rst:change-disk", "Change disk", Some('C')));
+    }
+    btns.push(
         // Kyo 17:46: the start action is Enter — the button must say so
         // (`key: Option<char>` can't express Enter → the literal hint).
         buttons::BtnSpec::new("rst:start", "Start restore", None).with_hint(" (enter)"),
-    ];
+    );
     let (rows_area, _bar_area) = split_off_button_bar(f, st, main_area, &btns);
 
     // ---- geometry: wrapped display rows (planview idiom) — the scroll

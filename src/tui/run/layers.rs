@@ -790,7 +790,65 @@ pub(crate) fn key_restore_tab(st: &mut State, ev: KeyEvent) -> bool {
             }
             true
         }
+        // eb158ad#Q1: after an abort the target sticks — `C` clears it and
+        // reopens the picker so the user can choose a DIFFERENT disk. Bare-
+        // metal only (a non-baremetal restore has no picked disk to change).
+        // 't'/'T' is the per-source target edit, 'd'/'D' the day scan — hence 'C'.
+        KeyCode::Char('C') => {
+            if !st.restore_baremetal {
+                st.msg = "bare-metal mode is off — nothing to change (press E)".into();
+            } else {
+                // Clear any stuck target (the abort case) and reopen the picker.
+                st.restore_baremetal_disk = None;
+                open_disk_picker(st);
+            }
+            true
+        }
         _ => false,
     };
     handled
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// eb158ad#Q1: in bare-metal mode with a target already picked (the
+    /// post-abort case), `C` clears the stuck disk so the picker can be
+    /// re-run for a DIFFERENT target. The clear is hermetic; whether the
+    /// picker re-opens depends on the host's lsblk, so we only assert the
+    /// clear + that we did NOT take the "mode is off" refusal branch.
+    #[test]
+    fn c_key_clears_a_picked_target_disk() {
+        let mut st = State::new(None);
+        st.menu = None;
+        st.tab = 3;
+        st.restore_baremetal = true;
+        st.restore_baremetal_disk = Some(std::path::PathBuf::from("/dev/sda"));
+        let ev = KeyEvent::new(KeyCode::Char('C'), KeyModifiers::NONE);
+        assert!(key_restore_tab(&mut st, ev), "C is consumed");
+        assert!(
+            st.restore_baremetal_disk.is_none(),
+            "stuck target cleared for re-pick"
+        );
+        assert!(
+            !st.msg.contains("bare-metal mode is off"),
+            "did not take the refusal branch: {}",
+            st.msg
+        );
+    }
+
+    /// eb158ad#Q1: outside bare-metal mode there is no target disk to
+    /// change — `C` is refused with guidance and opens nothing.
+    #[test]
+    fn c_key_without_baremetal_is_refused() {
+        let mut st = State::new(None);
+        st.menu = None;
+        st.tab = 3;
+        st.restore_baremetal = false;
+        let ev = KeyEvent::new(KeyCode::Char('C'), KeyModifiers::NONE);
+        assert!(key_restore_tab(&mut st, ev), "C is consumed");
+        assert!(st.restore_disks.is_none(), "no picker opened");
+        assert!(st.msg.contains("bare-metal"), "guidance shown: {}", st.msg);
+    }
 }

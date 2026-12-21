@@ -179,6 +179,20 @@ pub(crate) fn fire_command(st: &mut State, cmd: &str) {
         }
         return;
     }
+    // eb158ad#B2: the bare-metal disk picker's OWN buttons fire while it
+    // is open (same guard shape as the scan:/off: blocks); rows click-select
+    // via DiskEntry.
+    if let Some(verb) = cmd.strip_prefix("disk:") {
+        if st.restore_disks.is_none() {
+            return;
+        }
+        match verb {
+            "pick" => crate::tui::restoretab::disks::disk_enter(st),
+            "cancel" => crate::tui::restoretab::disks::disk_close(st),
+            _ => {}
+        }
+        return;
+    }
     // eb158ad#B5: the candidate builder's OWN buttons fire while the
     // builder modal is open (same guard shape as the scan:/off: blocks) —
     // they map straight onto the builder's keyboard vocabulary.
@@ -267,6 +281,15 @@ pub(crate) fn fire_command(st: &mut State, cmd: &str) {
             "bm" => {
                 if !st.restore_running {
                     crate::tui::restoretab::restore_toggle_baremetal(st);
+                }
+            }
+            // eb158ad#Q1: clear a stuck target disk and reopen the picker
+            // (only meaningful in bare-metal mode with a disk already picked).
+            "change-disk" => {
+                if !st.restore_running && st.restore_baremetal && st.restore_baremetal_disk.is_some()
+                {
+                    st.restore_baremetal_disk = None;
+                    crate::tui::restoretab::disks::open_disk_picker(st);
                 }
             }
             "start" => {
