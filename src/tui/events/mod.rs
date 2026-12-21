@@ -19,6 +19,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Line;
 use crate::plan::{self, EventArc, RunEvent};
 use crate::runlog;
+use crate::tui::dialogs::{self, DialogChoice, DialogState};
 use crate::tui::state::State;
 
 pub(crate) fn apply_event(st: &mut State, e: &RunEvent) {
@@ -219,6 +220,10 @@ pub(crate) fn spawn_run(shared: Arc<Mutex<State>>) -> Result<()> {
 ///   failed sources): Done set run_done=true, so the status bar said DONE
 ///   and the message ✔. An Err now overrides that — the run ended WITH
 ///   failures, and the log gets a red summary line explaining why.
+///
+/// Kyo df2315e#B3: a failed run ALSO opens the generic dialog with the
+/// full error chain and real buttons (OK / Main menu) — a failure used
+/// to leave the UI button-less with only a status line.
 pub(crate) fn finish_run(st: &mut State, result: &anyhow::Result<()>) {
     st.running = false;
     st.run_pid = None;
@@ -228,6 +233,30 @@ pub(crate) fn finish_run(st: &mut State, result: &anyhow::Result<()>) {
             Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
         ));
         st.run_done = Some(false);
+        // Kyo df2315e#B3: the failure dialog — one body line per anyhow
+        // chain element (the red log line keeps the joined one-liner).
+        let mut body: Vec<String> = vec!["The run ended with errors:".into()];
+        for (i, ctx) in e.chain().enumerate() {
+            body.push(if i == 0 {
+                format!("   error: {ctx}")
+            } else {
+                format!("   caused by: {ctx}")
+            });
+        }
+        body.push(String::new());
+        body.push("The full chain is also in the run log.".into());
+        dialogs::open(
+            st,
+            DialogState {
+                title: "Run failed".into(),
+                body,
+                choices: vec![
+                    DialogChoice { label: "OK".into(), cmd: "close".into() },
+                    DialogChoice { label: "Main menu".into(), cmd: "menu".into() },
+                ],
+                sel: 0,
+            },
+        );
     }
     if st.run_done.is_none() {
         // Defensive: Ok without a Done event (early return paths).
