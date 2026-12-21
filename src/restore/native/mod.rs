@@ -180,6 +180,42 @@ fn load_source(day_dir: &Path, s: &MSource) -> NativeSource {
     }
 }
 
+/// Resolve a captured borg repo path against the day's ACTUAL location.
+///
+/// The manifest stores the ABSOLUTE repo path from backup time (e.g.
+/// `/mnt/backup/borg-test`). On a live image the backup disk is mounted
+/// somewhere else (e.g. `/run/media/liveuser/<disk>`), so that absolute
+/// path no longer exists — yet the repo is still a direct child of the
+/// backup root, and the day dir lives under that same root. So: when the
+/// captured path is gone, walk up from the day dir and take the nearest
+/// ancestor that holds a directory with the repo's basename. This mirrors
+/// the restore script's `keel_borg_find_repo` (basename under a mountpoint)
+/// but anchored to the exact disk the day was found on — no global mount
+/// scan needed. If the captured path still exists (the normal case) or no
+/// ancestor matches, the captured path is returned unchanged.
+fn resolve_repo_path(day_dir: &Path, repo: &str) -> String {
+    let cap = Path::new(repo);
+    if cap.exists() {
+        return repo.to_string();
+    }
+    let Some(base) = cap.file_name().map(|f| f.to_string_lossy().to_string()) else {
+        return repo.to_string();
+    };
+    if base.is_empty() || base == "." || base == ".." {
+        return repo.to_string();
+    }
+    let start = day_dir.canonicalize().unwrap_or_else(|_| day_dir.to_path_buf());
+    let mut cur = start.parent();
+    while let Some(a) = cur {
+        let cand = a.join(&base);
+        if cand.is_dir() {
+            return cand.to_string_lossy().to_string();
+        }
+        cur = a.parent();
+    }
+    repo.to_string()
+}
+
 fn load_method(day_dir: &Path, m: &MMethod) -> NativeMethod {
     // Payload resolution: the stream/pack file when the method has one,
     // the borg repo when it's a borg method, else the capture dir from
@@ -187,7 +223,16 @@ fn load_method(day_dir: &Path, m: &MMethod) -> NativeMethod {
     let (payload, repo) = if let Some(rel) = &m.stream_rel {
         (Some(day_dir.join(rel)), None)
     } else if m.engine == "borg" {
-        (None, m.repo.clone())
+        // Kyo 2026-12-21 (live-USB field test): the manifest stores the
+        // ABSOLUTE repo path from backup time (`/mnt/backup/borg-test`).
+        // On a live image the backup disk is mounted elsewhere
+        // (`/run/media/liveuser/<disk>`), so that path is gone and every
+        // borg method would read as "payload missing (pruned?)". Resolve
+        // it against the day's ACTUAL location instead (see the helper).
+        match &m.repo {
+            Some(r) => (None, Some(resolve_repo_path(day_dir, r))),
+            None => (None, None),
+        }
     } else if let Some(rel) = m.extra.get("capture_rel") {
         (Some(day_dir.join(rel)), None)
     } else {
@@ -322,6 +367,43 @@ entries:
         // gpt kind = bare metal
         assert!(d.sources[3].bare_metal);
         std::fs::remove_dir_all(&day).ok();
+    }
+
+    /// Kyo 2026-12-21 (live-USB field test): the manifest's borg repo is
+    /// an ABSOLUTE backup-time path (`/mnt/backup/borg-test`); on a live
+    /// image the disk is mounted elsewhere. The repo must resolve against
+    /// the day's actual location (nearest ancestor holding `<basename>`),
+    /// not read as "payload missing".
+    #[test]
+    fn borg_repo_resolves_against_the_days_actual_location() {
+        let root = std::env::temp_dir().join(format!("keel-nativeresolve-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        // <root>/borg-test  = the repo (direct child of the backup root)
+        // <root>/backups/<date>/<host>/ = the day dir (under the same root)
+        let repo = root.join("borg-test");
+        std::fs::create_dir_all(&repo).unwrap();
+        let day = root.join("backups/2026-12-20/lab-pc");
+        std::fs::create_dir_all(&day).unwrap();
+        std::fs::write(
+            day.join("manifest.yaml"),
+            "host: lab-pc\ncompleted_utc: 2026-12-20T22:00:00Z\ncomplete: true\nentries:\n- name: home\n  source: /home\n  category: home\n  kind: tree\n  methods:\n  - engine: borg\n    ok: true\n    archive: home-2026-12-20\n    repo: /mnt/backup/borg-test\n    snapshot: /home\n",
+        ).unwrap();
+
+        let d = load_day(&day).unwrap();
+        let m = &d.sources[0].methods[0];
+        // The captured /mnt/backup/borg-test does not exist here; the repo
+        // resolves to <root>/borg-test instead → payload present.
+        let expected = repo.canonicalize().unwrap().to_string_lossy().into_owned();
+        assert_eq!(m.repo.as_deref(), Some(expected.as_str()), "got {:?}", m.repo);
+        assert!(m.payload_present, "resolved repo must count as present");
+        assert!(m.restorable());
+
+        // Captured path exists → used unchanged (no resolution needed).
+        assert_eq!(resolve_repo_path(&day, &repo.to_string_lossy()), repo.to_string_lossy());
+        // Nothing anywhere matches → captured path returned, not present.
+        assert_eq!(resolve_repo_path(&day, "/nonexistent/zzz-nope"), "/nonexistent/zzz-nope");
+
+        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]
