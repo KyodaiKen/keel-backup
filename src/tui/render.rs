@@ -203,15 +203,15 @@ pub(crate) fn render(f: &mut Frame, st: &mut State) {
     f.render_widget(status_line, chunks[0]);
 }
 
-/// One row of beveled tabs (Kyo 16:37: "diagonal block characters … more
-/// like tabs"). Each tab is `◤ label ◥` — the TALL upper-left/upper-right
-/// triangles (U+25E4/U+25E5, Kyo's pick after the ▙▟ blocks rendered
-/// backward on his terminal): the filled top corners are the tab's "ears",
-/// so the label reads as a physical tab. The selected tab takes the house
-/// highlight (cyan bg + black bold); the others are white on an EXPLICIT
-/// black bg — Kyo 16:42: DarkGray-on-Reset vanished on his terminal, so
-/// the status bar's black-plaque idiom is the floor now. One space between
-/// tabs; the triangles do the separating.
+/// One row of tab plaques (Kyo 16:37 wanted them "more like tabs").
+/// Glyph shoulders went through three rounds and died (Kyo 16:54): the
+/// ▙▟ blocks rendered backward and the ◤◥ triangles NOT full-height on
+/// his terminal — no decorative glyph is font-safe enough, so the tabs
+/// are plain padded labels now. The PALETTE carries the look (Kyo 16:54:
+/// "the new colors are nice"): every tab is white on an EXPLICIT black bg
+/// (the status bar's black-plaque idiom — Kyo 16:42: DarkGray-on-Reset
+/// vanished on his terminal); the selected tab takes the house highlight
+/// (cyan bg + black bold). One space between tabs.
 ///
 /// Also registers the per-tab mouse hits — the geometry is ours now, no
 /// more mirroring ratatui's Tabs layout. Hits only exist while no
@@ -233,15 +233,15 @@ fn render_tab_bar(f: &mut Frame, st: &mut State, area: Rect, labels: &[&str], se
         if i > 0 {
             x += 1; // one space between tabs
         }
-        let seg_w = label.chars().count() as u16 + 2; // ◢ + label + ◣
+        let seg_w = label.chars().count() as u16; // labels carry their own padding
         let w = seg_w.min(area.right().saturating_sub(x));
         if w < 4 {
-            break; // no room for even a wedge + a character
+            break; // no room for even a character + padding
         }
         let style = if i == sel { hi } else { dim };
         f.render_widget(
             Paragraph::new(Line::from(Span::styled(
-                format!("◤{label}◥"),
+                format!("{label}"),
                 style,
             ))),
             Rect {
@@ -856,8 +856,8 @@ mod tests {
         let rows = screen_rows(&mut st, 120, 40);
         assert!(rows[0].contains("keel"), "row0 = status bar, got:\n{}", rows[0]);
         assert!(
-            rows[1].contains("capabilities") && rows[1].contains('◤'),
-            "row1 = beveled tab bar, got:\n{}",
+            rows[1].contains("capabilities"),
+            "row1 = tab bar, got:\n{}",
             rows[1]
         );
         assert!(
@@ -867,8 +867,9 @@ mod tests {
         );
     }
 
-    /// Kyo 16:37: the selected tab carries the house highlight (cyan bg);
-    /// every tab gets its ◢/◣ shoulders.
+    /// Kyo 16:54: plain padded labels (no glyph shoulders — none are
+    /// font-safe on his terminal), but the palette stays: explicit black
+    /// bg + white fg per tab, cyan bg + black bold on the selected one.
     #[test]
     fn selected_tab_is_highlighted() {
         use ratatui::backend::TestBackend;
@@ -879,13 +880,12 @@ mod tests {
         let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
         term.draw(|f| render(f, &mut st)).unwrap();
         let buf = term.backend().buffer().clone();
-        // Row 1 = tabs. Segment 0 "◤ capabilities ◥" = 16 cols at x=0,
-        // one space, segment 1 "◤ plan+options ◥" starts at x=17.
-        assert_eq!(buf[(0, 1)].symbol(), "◤", "left ear");
-        assert_eq!(buf[(15, 1)].symbol(), "◥", "right ear of seg 0");
-        assert_eq!(buf[(17, 1)].symbol(), "◤", "selected tab starts at 17");
+        // Row 1 = tabs. Segment 0 " capabilities " = 14 cols at x=0,
+        // one space, segment 1 " plan+options " starts at x=15.
+        assert_eq!(buf[(1, 1)].symbol(), "c", "label starts after the pad");
+        assert_eq!(buf[(16, 1)].symbol(), "p", "selected label starts at 16");
         assert_eq!(
-            buf[(17, 1)].bg,
+            buf[(15, 1)].bg,
             Color::Cyan,
             "the selected tab is highlighted"
         );
@@ -907,10 +907,10 @@ mod tests {
     fn tab_click_switches_tab() {
         let mut st = State::new(None);
         let _ = screen_rows(&mut st, 120, 40); // draws + registers the hits
-        // Row 1 = the beveled bar: "◢ capabilities ◣" = 16 cols at x=0,
-        // one space → "◢ plan+options ◣" at 17, one space → "◢ backup ◣"
-        // at x=34.
-        crate::tui::mouse::mouse_down(&mut st, 35, 1);
+        // Row 1 = the plaque bar: " capabilities " = 14 cols at x=0,
+        // one space → " plan+options " at 15, one space → " backup "
+        // at x=30 (8 cols).
+        crate::tui::mouse::mouse_down(&mut st, 33, 1);
         assert_eq!(st.tab, 2, "click on the ' backup ' tab");
         crate::tui::mouse::mouse_down(&mut st, 3, 1);
         assert_eq!(st.tab, 0, "click on the first tab");
