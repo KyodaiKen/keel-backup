@@ -160,11 +160,12 @@ pub(crate) fn render_caps(f: &mut Frame, st: &State, area: ratatui::layout::Rect
     let mut lines: Vec<Line> = Vec::new();
     for (row, idx) in vis.iter().enumerate() {
         let c = &st.caps[*idx];
-        // [OK]/[ERROR] (Kyo 12-21, clearer than +/-); padded to width 7 so
-        // the titles line up in a column.
-        let mark = if c.applicable { "[OK]" } else { "[ERROR]" };
+        // [Supported]/[NOT supported] (Kyo 12-21 — matches the registry's
+        // own language; "ERROR" implied something broke, but a hidden cap
+        // is just unavailable here); padded so the titles align.
+        let mark = if c.applicable { "[Supported]" } else { "[NOT supported]" };
         let hidden = if c.applicable { "" } else { "   (hidden)" };
-        let text = format!("{mark:<7}  {}{}", c.title, hidden);
+        let text = format!("{mark:<15}  {}{}", c.title, hidden);
         let style = if row == st.cap_sel {
             Style::default().bg(Color::Blue).fg(Color::White)
         } else if c.applicable {
