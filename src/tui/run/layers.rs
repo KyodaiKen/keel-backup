@@ -18,9 +18,8 @@ use crate::tui::profiles::{
     create_profile_named, picker_stamp, switch_to_profile, valid_profile_name,
 };
 use crate::tui::restoretab::{
-    open_restore_day_prompt, restore_begin_confirm, restore_begin_target_edit, restore_down,
-    restore_prompt_submit, restore_reload_day, restore_toggle, restore_toggle_baremetal,
-    restore_up,
+    restore_begin_confirm, restore_begin_target_edit, restore_down, restore_prompt_submit,
+    restore_reload_day, restore_toggle, restore_toggle_baremetal, restore_up,
 };
 use crate::tui::restoretab::browse::{
     browse_back, browse_down, browse_enter, browse_refresh, browse_up, restore_begin_browse,
@@ -564,8 +563,8 @@ pub(crate) fn key_field_editor(st: &mut State, ev: KeyEvent) -> bool {
     true
 }
 
-/// P8 8e: the restore tab's text input (day-dir prompt / target
-/// edit) swallows keys first — same layer idiom as the picker.
+/// P8 8e: the restore tab's text input (target edit / ERASE arming)
+/// swallows keys first — same layer idiom as the picker.
 pub(crate) fn key_restore_prompt(st: &mut State, ev: KeyEvent) -> bool {
     if st.restore_prompt.is_none() {
         return false;
@@ -628,7 +627,7 @@ pub(crate) fn key_restore_prompt(st: &mut State, ev: KeyEvent) -> bool {
 /// P9: the day-scan picker swallows its own keys — ↑↓ move · Enter
 /// loads · r rescans · Esc/q closes (house pattern: the overlay owns
 /// its key block). Sits above the browse/confirm layers: it only ever
-/// opens from the day-dir prompt.
+/// opens from the discovery scan (`d`/`r`/rst:another).
 pub(crate) fn key_restore_scan(st: &mut State, ev: KeyEvent) -> bool {
     if st.restore_scan.is_none() {
         return false;
@@ -730,7 +729,10 @@ pub(crate) fn key_restore_tab(st: &mut State, ev: KeyEvent) -> bool {
             true
         }
         KeyCode::Char('d') | KeyCode::Char('D') => {
-            open_restore_day_prompt(st);
+            // Bug 3b1e608-1: `d` now runs the AUTOMATIC scan (the day-dir
+            // text prompt is retired — "the automatic scan is the best
+            // method", Kyo). Same action as `r` without a day loaded.
+            crate::tui::restoretab::scanpicker::restore_find_backups(st);
             true
         }
         // Inc ④: `r` is context-aware — with a day loaded it

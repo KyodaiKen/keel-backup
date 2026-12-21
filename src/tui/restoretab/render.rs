@@ -294,18 +294,9 @@ fn render_restore_guidance(f: &mut Frame, st: &mut State, area: ratatui::layout:
             Style::default().fg(Color::Green),
         )));
         lines.push(Line::from(Span::styled(
-            "     3.  [d]  or type a day dir / backup root manually",
+            "     3.  [d]  same — scan for backup days (alias of step 2)",
             Style::default().fg(Color::Green),
         )));
-        lines.push(Line::from(Span::raw("")));
-        lines.push(Line::styled(
-            "   (a day dir is what `keel run` wrote under the destination — or a",
-            Style::default().fg(Color::DarkGray),
-        ));
-        lines.push(Line::styled(
-            "    copied one from a rescue medium)",
-            Style::default().fg(Color::DarkGray),
-        ));
     } else {
         lines.push(Line::styled(
             "   No backup day loaded yet — pick a day to browse a day dir for",
@@ -321,17 +312,8 @@ fn render_restore_guidance(f: &mut Frame, st: &mut State, area: ratatui::layout:
             Style::default().fg(Color::Green),
         ));
         lines.push(Line::styled(
-            "   [d]  or type a day dir / backup root manually",
+            "   [d]  same — scan for backup days (the day-dir prompt is retired)",
             Style::default().fg(Color::Green),
-        ));
-        lines.push(Line::from(Span::raw("")));
-        lines.push(Line::styled(
-            "   (a day dir is what `keel run` wrote under the destination — or a",
-            Style::default().fg(Color::DarkGray),
-        ));
-        lines.push(Line::styled(
-            "    copied one from a rescue medium)",
-            Style::default().fg(Color::DarkGray),
         ));
     }
     lines.push(Line::from(Span::raw("")));
@@ -344,7 +326,9 @@ fn render_restore_guidance(f: &mut Frame, st: &mut State, area: ratatui::layout:
     let btns = vec![
         buttons::BtnSpec::new("rst:back", "Back (ESC)", None),
         buttons::BtnSpec::new("rst:find", "Search again", Some('r')),
-        buttons::BtnSpec::new("rst:day", "Type a path", Some('d')),
+        // Bug 3b1e608-1: "Type a path" retired — `d` now runs the same
+        // automatic scan as "Search again".
+        buttons::BtnSpec::new("rst:day", "Scan days", Some('d')),
     ];
     let (panel_area, _bar) = split_off_button_bar(f, st, area, &btns);
     f.render_widget(
@@ -366,7 +350,6 @@ pub(crate) fn render_restore_prompt(f: &mut Frame, st: &State, area: ratatui::la
     // The hint wraps (Kyo 2026-12-17: nothing gets cut off) and the box
     // sizes itself to it.
     let hint = match p.purpose {
-        RestorePurpose::DayDir => "a day dir (holds manifest.yaml) — or a backup root, which gets scanned for day dirs; ~ expands to $HOME",
         RestorePurpose::Target(_) => {
             "empty input resets to the captured path — ~ expands to $HOME"
         }
@@ -386,7 +369,6 @@ pub(crate) fn render_restore_prompt(f: &mut Frame, st: &State, area: ratatui::la
     };
 
     let verb = match p.purpose {
-        RestorePurpose::DayDir => "Enter loads the day (or scans a root) · Esc keeps the current day",
         RestorePurpose::Target(_) => "Enter sets the override · empty resets · Esc keeps",
         RestorePurpose::Erase => "Enter arms the wipe (exact word ERASE) · Esc cancels",
     };

@@ -381,15 +381,13 @@ pub(crate) struct State {
     pub(crate) is_root: bool,
     pub(crate) pending_elevated: bool,
     // P8 8e — restore tab: the loaded backup day + its selection state,
-    // the open text input (day-dir prompt / target edit — separate from the
-    // day so the prompt can open before any day exists), and the last-used
-    // day dir for prefilling the prompt.
+    // the open text input (target edit / ERASE arming — separate from the
+    // day), and the last-used day dir.
     pub(crate) restore: Option<RestoreDay>,
     pub(crate) restore_prompt: Option<RestorePrompt>,
     pub(crate) last_restore_day: Option<PathBuf>,
-    // P9 — the day-scan picker: the day-dir prompt got a path that is not
-    // a day dir itself, so keel scanned it for day dirs (the ISO front
-    // door: type the backup SSD's mount, pick a day).
+    // P9 — the day-scan picker: the automatic discovery scan (or a
+    // non-day-dir root) found day dirs, and the user picks one here.
     pub(crate) restore_scan: Option<RestoreScanPicker>,
     // Inc ④ (Kyo 12-21): restore mode is DAY-FIRST — entering the mode
     // runs discovery immediately; this flag is set when nothing was found

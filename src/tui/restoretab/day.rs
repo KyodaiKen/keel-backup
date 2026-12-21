@@ -34,30 +34,11 @@ pub(crate) fn restore_row_count(rd: &RestoreDay) -> usize {
 
 // ---- key actions (all no-ops without a loaded day) -------------------------
 
-/// `d`: open the day-dir prompt, prefilled with the last-used day dir.
-pub(crate) fn open_restore_day_prompt(st: &mut State) {
-    let prefill = st
-        .last_restore_day
-        .as_ref()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let title = if st
-        .restore
-        .as_ref()
-        .map(|rd| !rd.day.day_dir.as_os_str().is_empty())
-        .unwrap_or(false)
-    {
-        "restore — day dir or backup root (Enter loads / scans, Esc keeps)".to_string()
-    } else {
-        "restore — day dir, or a backup root to scan for days".to_string()
-    };
-    let chars: Vec<char> = prefill.chars().collect();
-    let cursor = chars.len();
-    st.restore_prompt = Some(RestorePrompt { title, chars, cursor, purpose: RestorePurpose::DayDir });
-    st.msg = "type the day dir and press Enter".into();
-}
+// Bug 3b1e608-1 (Kyo): `open_restore_day_prompt` + the DayDir purpose are
+// RETIRED — the automatic scan (`restore_find_backups`) is the best method;
+// `d`/"Another day"/rst:another all run it now.
 
-/// Load a day dir into the state (prompt submit). Returns whether a day
+/// Load a day dir into the state (scan picker Enter / submit). Returns whether a day
 /// loaded. A bad path / unreadable manifest sets the message and KEEPS the
 /// prompt open — the buffer survives, no retyping; a previously loaded day
 /// stays untouched.
@@ -139,7 +120,7 @@ pub(crate) fn restore_reload_day(st: &mut State) {
         .filter(|rd| !rd.day.day_dir.as_os_str().is_empty())
         .map(|rd| rd.day.day_dir.clone());
     let Some(dir) = dir else {
-        st.msg = "no day loaded — press d for the day-dir prompt".into();
+        st.msg = "no day loaded — press d to scan for backup days".into();
         return;
     };
     match load_day(&dir) {
@@ -151,8 +132,8 @@ pub(crate) fn restore_reload_day(st: &mut State) {
     }
 }
 
-/// Enter on the open prompt: DayDir loads (prompt clears on success),
-/// Target stores the override — empty input resets to the captured path.
+/// Enter on the open prompt: Target stores the override — empty input
+/// resets to the captured path; Erase arms the wipe.
 pub(crate) fn restore_prompt_submit(st: &mut State) {
     let Some((purpose, input)) = st.restore_prompt.as_ref().map(|p| {
         (p.purpose.clone(), p.chars.iter().collect::<String>())
@@ -160,9 +141,6 @@ pub(crate) fn restore_prompt_submit(st: &mut State) {
         return;
     };
     match purpose {
-        RestorePurpose::DayDir => {
-            restore_load_day(st, &input);
-        }
         RestorePurpose::Target(idx) => {
             let Some(rd) = st.restore.as_mut() else { return; };
             let trimmed = input.trim().to_string();

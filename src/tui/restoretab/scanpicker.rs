@@ -1,6 +1,6 @@
-//! P9: the day-scan picker — when the day-dir prompt gets a path that is
-//! NOT a day dir itself, keel scans it for day dirs (`restore::scan`) and
-//! offers them here instead of dead-ending on the manifest error. The ISO
+//! P9: the day-scan picker — the automatic discovery scan (or a root
+//! that is NOT a day dir itself) yields day dirs (`restore::scan`) and
+//! offers them here. The ISO
 //! front door: type the backup SSD's mount, pick a day from the results.
 //!
 //! House pattern: a centered, content-sized overlay that owns its key
@@ -34,10 +34,9 @@ pub(crate) struct RestoreScanPicker {
     pub(crate) sel: usize,
 }
 
-/// Scan `root` and open the picker — the day-dir prompt's Enter on a path
-/// that carries no `manifest.yaml` itself. Zero results (or a failed
-/// scan) keeps the prompt open with the reason in the message; results
-/// close the prompt and open the picker.
+/// Scan `root` and open the picker — a path that carries no
+/// `manifest.yaml` itself. Zero results (or a failed scan) message the
+/// reason; results open the picker.
 pub(crate) fn scan_and_offer(st: &mut State, root: &Path) {
     match scan_backups(root) {
         Ok(days) if !days.is_empty() => {
@@ -209,7 +208,7 @@ fn offer_days(st: &mut State, roots: Vec<crate::restore::discover::DiscoveredRoo
     if days.is_empty() {
         // Inc ④: the friendly "connect + mount" panel takes over the tab.
         st.restore_no_source = true;
-        st.msg = "no keel day dirs found — connect the backup drive and press r, or type its root with d".into();
+        st.msg = "no keel day dirs found — connect the backup drive and press r (or d) to search again".into();
         return;
     }
     st.restore_no_source = false;
@@ -224,11 +223,11 @@ fn offer_days(st: &mut State, roots: Vec<crate::restore::discover::DiscoveredRoo
     st.msg = format!("discovery found {n} day dir(s) — Enter loads · r rescans · Esc cancels");
 }
 
-/// Esc/q on the open picker: close it (the prompt does NOT reopen — the
-/// loaded day, if any, stays; `d` reopens the prompt, `r` re-searches).
+/// Esc/q on the open picker: close it (the loaded day, if any, stays;
+/// `r`/`d` re-run the automatic scan).
 pub(crate) fn scan_close(st: &mut State) {
     st.restore_scan = None;
-    st.msg = "day scan closed — press r to search again, or d to type a path".into();
+    st.msg = "day scan closed — press r (or d) to search again".into();
 }
 
 // ---- rendering ---------------------------------------------------------------
@@ -355,7 +354,7 @@ mod tests {
             title: "t".into(),
             chars: vec![],
             cursor: 0,
-            purpose: super::super::RestorePurpose::DayDir,
+            purpose: super::super::RestorePurpose::Target(0),
         });
         scan_and_offer(&mut st, &root);
         let p = st.restore_scan.as_ref().expect("picker open");
@@ -375,7 +374,7 @@ mod tests {
             title: "t".into(),
             chars: vec![],
             cursor: 0,
-            purpose: super::super::RestorePurpose::DayDir,
+            purpose: super::super::RestorePurpose::Target(0),
         });
         scan_and_offer(&mut st, &root);
         assert!(st.restore_scan.is_none());

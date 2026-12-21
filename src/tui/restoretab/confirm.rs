@@ -219,7 +219,7 @@ pub(crate) fn restore_begin_confirm(st: &mut State) {
         return;
     }
     let Some(rd) = st.restore.clone() else {
-        st.msg = "no day loaded — press d for the day-dir prompt".into();
+        st.msg = "no day loaded — press d to scan for backup days".into();
         return;
     };
     let sel = selection_from_day(&rd, st.restore_baremetal);

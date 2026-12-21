@@ -1,5 +1,5 @@
 //! Restore-tab tests (P8 Inc 8e): the flat-row model, the selection state
-//! (include / method / target), and the day-dir prompt. Hermetic — synth
+//! (include / method / target), and the day-load path. Hermetic — synth
 //! day dirs in temp, no binaries run.
 
 use super::*;
@@ -289,36 +289,21 @@ fn target_edit_override_and_reset() {
     std::fs::remove_dir_all(&day).ok();
 }
 
-/// Day-dir prompt: a bad path keeps the prompt open with the buffer intact;
-/// a valid dir loads, clears the prompt, and remembers the dir for prefill.
+/// Day load (the scan picker's Enter path; the day-dir TEXT PROMPT is
+/// retired — bug 3b1e608-1): a bad path reports and loads nothing; a
+/// valid dir loads and remembers the dir.
 #[test]
-fn day_prompt_loads_and_rejects() {
+fn day_load_rejects_and_accepts() {
     let day = synth("prompt", MANIFEST, FILES);
     let mut s = st();
-    open_restore_day_prompt(&mut s);
-    assert!(s.restore_prompt.is_some());
-    // bad path → prompt stays, buffer intact, message explains
-    let bad = "no/such/dir";
-    s.restore_prompt.as_mut().unwrap().chars = bad.chars().collect();
-    s.restore_prompt.as_mut().unwrap().cursor = bad.chars().count();
-    restore_prompt_submit(&mut s);
-    assert!(s.restore_prompt.is_some(), "bad path keeps the prompt open");
-    assert_eq!(s.restore_prompt.as_ref().unwrap().chars.len(), bad.chars().count(), "buffer survives");
+    // bad path → nothing loads, message explains
+    assert!(!restore_load_day_with_probe(&mut s, "no/such/dir", || None));
+    assert!(s.restore.is_none());
     assert!(s.msg.contains("not a directory"), "{}", s.msg);
-    // valid path → loads, prompt gone, last-used remembered
-    let path_str = day.to_string_lossy().to_string();
-    s.restore_prompt.as_mut().unwrap().chars = path_str.chars().collect();
-    s.restore_prompt.as_mut().unwrap().cursor = path_str.chars().count();
-    restore_prompt_submit(&mut s);
-    assert!(s.restore_prompt.is_none());
+    // valid path → loads, last-used remembered
+    assert!(restore_load_day_with_probe(&mut s, &day.to_string_lossy(), || None));
     assert_eq!(s.restore.as_ref().unwrap().day.host, "testbox");
     assert_eq!(s.last_restore_day, Some(day.clone()));
-    // reopening prefills the last-used day dir
-    open_restore_day_prompt(&mut s);
-    assert_eq!(
-        s.restore_prompt.as_ref().unwrap().chars.iter().collect::<String>(),
-        day.to_string_lossy()
-    );
     std::fs::remove_dir_all(&day).ok();
 }
 
@@ -850,7 +835,7 @@ fn no_source_panel_renders_the_connect_prompt() {
     );
     // The buttons (Kyo 17:05).
     assert!(all.contains("Search again (r)"), "search button missing:\n{all}");
-    assert!(all.contains("Type a path (d)"), "manual-path button missing:\n{all}");
+    assert!(all.contains("Scan days (d)"), "scan-days button missing:\n{all}");
     assert!(all.contains("Back (ESC)"), "back button missing:\n{all}");
     let cmds: Vec<&str> = s.hits.btns.iter().map(|b| b.cmd.as_str()).collect();
     for want in ["rst:back", "rst:find", "rst:day"] {
@@ -902,9 +887,10 @@ fn day_loaded_view_has_a_button_bar() {
     std::fs::remove_dir_all(&day).ok();
 }
 
-/// The `rst:` button commands mirror the keyboard (Kyo 17:05): `rst:day`
-/// opens the day-dir prompt; while an overlay owns the screen the buttons
-/// underneath must NOT fire.
+/// The `rst:` button commands mirror the keyboard (Kyo 17:05): `rst:another`
+/// runs the AUTOMATIC day scan (bug 3b1e608-1 — the day-dir text prompt is
+/// retired); while an overlay owns the screen the buttons underneath must
+/// NOT fire.
 #[test]
 fn rst_button_commands_mirror_the_keyboard() {
     let day = synth("rstbtn", MANIFEST, FILES);
@@ -912,14 +898,23 @@ fn rst_button_commands_mirror_the_keyboard() {
     loaded(&mut s, &day);
     s.tab_scope = crate::tui::state::TabScope::Restore;
     s.tab = 3;
-    // rst:another opens the day-dir prompt (same as `d`).
-    crate::tui::mouse::fire_command(&mut s, "rst:another");
-    assert!(s.restore_prompt.is_some(), "rst:another must open the day prompt");
-    // With the prompt open (an overlay), the buttons underneath are dead.
+    // With an overlay open (target-edit prompt), the buttons underneath
+    // are dead — INCLUDING rst:another (bug 3b1e608-1: it now runs the
+    // automatic discovery scan; the scan itself is non-hermetic — it
+    // probes real mounts — so its wiring is covered by the scanpicker
+    // tests + field test, not by firing it here).
+    s.restore_prompt = Some(RestorePrompt {
+        title: "t".into(),
+        chars: vec![],
+        cursor: 0,
+        purpose: RestorePurpose::Target(0),
+    });
     crate::tui::mouse::fire_command(&mut s, "rst:browse");
     assert!(s.browse.is_none(), "rst:browse must not fire under an overlay");
     crate::tui::mouse::fire_command(&mut s, "rst:start");
     assert!(s.restore_confirm.is_none(), "rst:start must not fire under an overlay");
+    crate::tui::mouse::fire_command(&mut s, "rst:another");
+    assert!(s.restore_scan.is_none(), "rst:another must not fire under an overlay");
     // Closing the prompt re-arms them.
     s.restore_prompt = None;
     crate::tui::mouse::fire_command(&mut s, "rst:bm");

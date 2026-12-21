@@ -13,8 +13,7 @@
 //!   q or Esc    quit (press twice while a run is going)
 //!
 //! The restore tab (4, P8 8e) has its own key set — day-first entry,
-//! d another day / manual path, space include, t target — see
-//! tui::restoretab.
+//! d scan for days, space include, t target — see tui::restoretab.
 
 mod state;
 mod buttons;

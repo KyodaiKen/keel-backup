@@ -142,7 +142,10 @@ pub(crate) fn fire_command(st: &mut State, cmd: &str) {
             }
             "day" | "another" => {
                 if !st.restore_running {
-                    crate::tui::restoretab::open_restore_day_prompt(st);
+                    // Bug 3b1e608-1 (Kyo): the day-dir TEXT PROMPT is retired
+                    // — the automatic scan is the best method. Both commands
+                    // run the discovery scan (same as `r`/`d`).
+                    crate::tui::restoretab::scanpicker::restore_find_backups(st);
                 }
             }
             "browse" => {

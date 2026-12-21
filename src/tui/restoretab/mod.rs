@@ -9,7 +9,7 @@
 //! nothing found shows the friendly "connect + mount the backup source"
 //! panel (the old `f` find key is retired; `r` re-runs discovery).
 //!
-//! Keys (restore tab only): `d` day-dir prompt / another day · ↑↓ cursor ·
+//! Keys (restore tab only): `d` scan for days / another day · ↑↓ cursor ·
 //! space/x include toggle — on a METHOD row it is a RADIO pick (the active
 //! method; ③ retired the old `m` cycle key) · `t` edit target path (empty =
 //! back to the captured path) · `r` reload the day (no day: re-search) ·
@@ -26,9 +26,8 @@
 //! the child's whole process group; the outcome is "interrupted — partial"
 //! (no rollback — Kyo's exit-code principle).
 //!
-//! The open text input (day-dir prompt / target edit) lives in
-//! `State::restore_prompt` — separate from the loaded day, so the prompt
-//! can open before any day exists.
+//! The open text input (target edit / ERASE arming) lives in
+//! `State::restore_prompt` — separate from the loaded day.
 //!
 //! Split (2026-12-21): this file keeps the shared TYPES + the re-exports
 //! and the small confirm-key helper; the row model / day load / key
@@ -50,8 +49,8 @@ pub(crate) use confirm::{
     write_selection_file, ConfirmKeyResult, RestoreConfirm,
 };
 pub(crate) use day::{
-    open_restore_day_prompt, restore_begin_target_edit, restore_down, restore_load_day,
-    restore_prompt_submit, restore_reload_day, restore_rows, restore_row_count, restore_toggle,
+    restore_begin_target_edit, restore_down, restore_load_day, restore_prompt_submit,
+    restore_reload_day, restore_rows, restore_row_count, restore_toggle,
     restore_toggle_baremetal, restore_up,
 };
 pub(crate) use render::{render_restore, render_restore_prompt};
@@ -84,8 +83,6 @@ pub(crate) struct RestoreSrc {
 /// What an open [`RestorePrompt`]'s Enter submits.
 #[derive(Debug, Clone)]
 pub(crate) enum RestorePurpose {
-    /// Day dir: load the day (a bad path keeps the prompt open).
-    DayDir,
     /// Target path of source `idx` — empty input resets to the captured
     /// path (the manifest default).
     Target(usize),
