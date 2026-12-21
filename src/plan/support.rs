@@ -33,7 +33,7 @@ pub(crate) fn write_restore_script(day: &Path, complete: bool, has_gpt: bool, fa
         emit(
             ev,
             &RunEvent::Note(
-                "[!!!]  PARTIAL RUN — RESTORE.sh generated WITH a PARTIAL banner: one or more \
+                "/!\\ /!\\ /!\\  PARTIAL RUN — RESTORE.sh generated WITH a PARTIAL banner: one or more \
                  sources have no successful method (see manifest.yaml). The script still works, \
                  but restoring from this day may leave the system missing data.".into(),
             ),

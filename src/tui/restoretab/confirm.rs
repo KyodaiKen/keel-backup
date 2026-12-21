@@ -252,7 +252,7 @@ pub(crate) fn restore_begin_confirm(st: &mut State) {
                 .map(|x| x.size_bytes)
         });
         if let Some(msg) = baremetal_capacity_block(payload, disk_size) {
-            st.msg = format!("[!] {msg}");
+            st.msg = format!("/!\\ {msg}");
             return;
         }
         let capacity_note = match disk_size {
@@ -381,7 +381,7 @@ pub(crate) fn render_restore_confirm(f: &mut Frame, st: &State, area: ratatui::l
     if c.baremetal {
         let red = Style::default().fg(Color::Red).add_modifier(Modifier::BOLD);
         lines.push(Line::styled(
-            " [!] BARE-METAL RESTORE — the target disk will be WIPED:",
+            " /!\\ BARE-METAL RESTORE — the target disk will be WIPED:",
             red,
         ));
         lines.push(Line::styled(
@@ -408,7 +408,7 @@ pub(crate) fn render_restore_confirm(f: &mut Frame, st: &State, area: ratatui::l
         lines.push(Line::from(Span::raw("")));
         lines.push(Line::styled(
             format!(
-                " [!] {} source(s) will be SKIPPED (target not writable as you):",
+                " /!\\ {} source(s) will be SKIPPED (target not writable as you):",
                 c.skipped.len()
             ),
             Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),

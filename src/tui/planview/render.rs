@@ -286,14 +286,14 @@ fn render_pv_panel(
             for it in p.items.iter() {
                 for w in plan::exclude_warnings(&it.excludes, &it.methods) {
                     lines.push(Line::styled(
-                        format!("   [!] {}: {}", it.name, w.replace('\n', " ")),
+                        format!("   /!\\ {}: {}", it.name, w.replace('\n', " ")),
                         Style::default().fg(Color::Yellow),
                     ));
                 }
             }
         } else if let Some(e) = st.plan_err.as_ref() {
             lines.push(Line::styled(
-                format!("   [!] plan failed to build: {e} — fields stay editable, fix + [s] to save"),
+                format!("   /!\\ plan failed to build: {e} — fields stay editable, fix + [s] to save"),
                 Style::default().fg(Color::Yellow),
             ));
         }
@@ -309,7 +309,7 @@ fn render_pv_panel(
         if let Some(p) = st.plan.as_ref() {
             if p.items.is_empty() && !p.skipped.is_empty() {
                 lines.push(Line::styled(
-                    "   [!] all sources are inactive — nothing will run until you activate one ([space]).",
+                    "   /!\\ all sources are inactive — nothing will run until you activate one ([space]).",
                     Style::default().fg(Color::Yellow),
                 ));
                 lines.push(Line::from(Span::raw("")));
@@ -317,11 +317,11 @@ fn render_pv_panel(
         }
         match st.pv_mode {
             PvMode::Run => lines.push(Line::styled(
-                "   up/down rows · Enter edits · space toggles · Tab switches panels · [b / Run] starts the backup (confirm on the log)",
+                "   ↑↓ rows · Enter edits · space toggles · Tab switches panels · [b / Run] starts the backup (confirm on the log)",
                 Style::default().fg(Color::DarkGray),
             )),
             PvMode::Manage => lines.push(Line::styled(
-                "   up/down rows · Enter edits · space toggles · Tab switches panels · s saves · r reloads · ESC back to the menu",
+                "   ↑↓ rows · Enter edits · space toggles · Tab switches panels · s saves · r reloads · ESC back to the menu",
                 Style::default().fg(Color::DarkGray),
             )),
         }

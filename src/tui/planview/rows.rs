@@ -374,7 +374,7 @@ pub(crate) fn pv_toggle(st: &mut State) {
         PvRow::Method { idx, name, .. } => toggle_method_at(st, *idx, name),
         PvRow::Field { id } => pv_open_edit(st, PvTarget::Field(*id)),
         PvRow::SrcField { idx, id } => pv_open_edit(st, PvTarget::SrcField { idx: *idx, id: *id }),
-        PvRow::Header(_) => st.msg = "section header — up/down onto a field row first".into(),
+        PvRow::Header(_) => st.msg = "section header — ↑↓ onto a field row first".into(),
     }
 }
 
@@ -387,7 +387,7 @@ pub(crate) fn pv_enter(st: &mut State) {
         return;
     };
     match row {
-        PvRow::Header(_) => st.msg = "section header — up/down onto a row, Enter edits it".into(),
+        PvRow::Header(_) => st.msg = "section header — ↑↓ onto a row, Enter edits it".into(),
         PvRow::Field { id } => pv_open_edit(st, PvTarget::Field(*id)),
         PvRow::Source { idx, .. } => {
             let has_main = st

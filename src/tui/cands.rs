@@ -523,7 +523,7 @@ pub(crate) fn render_cand_builder(f: &mut Frame, fe: &FieldEditor, area: ratatui
             ));
         }
         spans.push(Span::styled(
-            "(left/right cycle)".to_string(),
+            "(←/→ cycle)".to_string(),
             Style::default().fg(Color::White),
         ));
         lines.push(Line::from(spans));

@@ -288,7 +288,7 @@ pub(crate) fn finish_restore(
     st.running = false;
     if interrupted {
         st.events.push(Line::styled(
-            "   [!] restore interrupted — PARTIAL (no rollback; whatever landed stays)".to_string(),
+            "   /!\\ restore interrupted — PARTIAL (no rollback; whatever landed stays)".to_string(),
             Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
         ));
         st.run_done = Some(false);

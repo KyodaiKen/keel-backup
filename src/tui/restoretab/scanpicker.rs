@@ -241,7 +241,7 @@ pub(crate) fn scan_close(st: &mut State) {
 pub(crate) fn render_scan_picker(f: &mut Frame, st: &State, area: ratatui::layout::Rect) {
     let Some(p) = st.restore_scan.as_ref() else { return; };
     let w = area.width.saturating_sub(4).clamp(60, 110);
-    let hint = "up/down move · Enter loads the day · r rescans · Esc/q closes";
+    let hint = "↑↓ move · Enter loads the day · r rescans · Esc/q closes";
     let hint_l = crate::tui::render::hint_lines_white(hint, w);
 
     let mut lines: Vec<Line> = Vec::new();
