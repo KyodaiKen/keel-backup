@@ -135,7 +135,7 @@ pub(crate) fn write_profile_to_disk(st: &mut State) {
             st.profile_dirty = false;
             st.profile_edited = false;
             st.touched.clear();
-            st.msg = format!("profile saved → {}", pp.display());
+            st.msg = format!("profile saved -> {}", pp.display());
         }
         Err(e) => st.msg = format!("save failed: {e}"),
     }

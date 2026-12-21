@@ -311,7 +311,7 @@ fn delete_placeholder_subvol(path: &Path, name: &str, expected: &BTreeSet<String
                 top.display()
             );
         }
-        println!("  ✔ re-pointed default subvol to the FS top — placeholder '{name}' is deletable");
+        println!("  ok re-pointed default subvol to the FS top — placeholder '{name}' is deletable");
     }
     let out = Command::new("btrfs")
         .args(["subvolume", "delete"])
@@ -327,7 +327,7 @@ fn delete_placeholder_subvol(path: &Path, name: &str, expected: &BTreeSet<String
             String::from_utf8_lossy(&out.stderr).trim()
         );
     }
-    println!("  ✔ cleared placeholder subvolume {} (btrfs-send lands on the name)", path.display());
+    println!("  ok cleared placeholder subvolume {} (btrfs-send lands on the name)", path.display());
     Ok(())
 }
 
@@ -429,7 +429,7 @@ fn redefault_root_subvol(top: &Path, root_sv: &str) {
         .stderr(std::process::Stdio::piped())
         .status();
     match st {
-        Ok(s) if s.success() => println!("  ✔ default subvolume re-pointed at '{root_sv}' (ID {oid})"),
+        Ok(s) if s.success() => println!("  ok default subvolume re-pointed at '{root_sv}' (ID {oid})"),
         _ => eprintln!(
             "  WARN: `btrfs subvolume set-default {oid}` on {} failed — \
              a btrfs root WITHOUT a valid default does NOT boot",
@@ -600,7 +600,7 @@ pub(crate) fn run_content(
     for s in &manifest.entries {
         if let Some(part) = part_of.get(&s.name) {
             let sv = s.subvol.as_deref().filter(|x| !x.is_empty()).map(|x| format!("/{x}")).unwrap_or_default();
-            println!("  {} → p{}{sv}", s.name, part);
+            println!("  {} -> p{}{sv}", s.name, part);
         }
     }
     if !off_disk.is_empty() {
@@ -809,7 +809,7 @@ fn ensure_subvol_layout(disk: &Path, spec: &provision::ProvisionSpec) -> Result<
                 &["btrfs", "subvolume", "create", &target.display().to_string()],
                 &format!("btrfs subvolume create {name}"),
             )?;
-            println!("  ✔ subvol {name} (on {})", dev.display());
+            println!("  ok subvol {name} (on {})", dev.display());
         }
         drop(guard);
     }
@@ -877,7 +877,7 @@ fn mount_partitions(
         // exit leaked the mounts — E.0c field finding 2026-12-19.)
         let guard = crate::mounts::MountGuard::new(mnt.clone(), true);
         guards.push(guard);
-        println!("  ✔ p{} ({}) mounted at {}", m.num, m.fstype, mnt.display());
+        println!("  ok p{} ({}) mounted at {}", m.num, m.fstype, mnt.display());
         mounts.insert(m.num, mnt);
     }
     Ok((mounts, guards))

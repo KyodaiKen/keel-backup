@@ -571,7 +571,7 @@ fn note_log_paths(
         let lp = lp.map(|p| p.display().to_string()).unwrap_or_else(|| "(none)".into());
         match dest_log_err {
             Some(e) => format!(
-                "⚠ restore day-dir log could NOT be written ({e}) — only the local log exists: {lp}"
+                "[!] restore day-dir log could NOT be written ({e}) — only the local log exists: {lp}"
             ),
             None => {
                 let dp = dp.map(|p| p.display().to_string()).unwrap_or_else(|| "(none)".into());

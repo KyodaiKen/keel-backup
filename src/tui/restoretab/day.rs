@@ -109,7 +109,7 @@ pub(crate) fn restore_load_day_with_probe(
             let reason = force_baremetal_if_live(st, live_probe);
             st.msg = if let Some(reason) = reason {
                 format!(
-                    "day loaded: {n} source(s), {restorable} restorable — LIVE ENVIRONMENT ({reason}) → bare-metal mode FORCED; press Enter to pick the target disk · E = normal mode (bars need normal mode)"
+                    "day loaded: {n} source(s), {restorable} restorable — LIVE ENVIRONMENT ({reason}) -> bare-metal mode FORCED; press Enter to pick the target disk · E = normal mode (bars need normal mode)"
                 )
             } else if let Some(_r) = reason.as_ref() {
                 format!(

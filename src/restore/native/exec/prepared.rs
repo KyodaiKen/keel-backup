@@ -77,7 +77,7 @@ impl Prepared {
                 self.skipped.len()
             );
             for s in &self.skipped {
-                eprintln!("  ⊘ {} ({}) — {}", s.name, s.engine, s.reason);
+                eprintln!("  skip {} ({}) — {}", s.name, s.engine, s.reason);
             }
         }
     }
@@ -151,13 +151,13 @@ impl Prepared {
                 .iter()
                 .find(|(e, _)| *e == step.engine)
                 .expect("step classified deferred");
-            let msg = format!("✘ {} — {}: native execution lands in {inc}", step.name, step.engine);
+            let msg = format!("fail {} — {}: native execution lands in {inc}", step.name, step.engine);
             self.say(&msg);
             self.ev_emit(&RunEvent::Note(msg.clone()));
             deferred.push(step.name.clone());
         }
         for s in &self.skipped {
-            let msg = format!("⊘ {} ({}) — skipped: {}", s.name, s.engine, s.reason);
+            let msg = format!("skip {} ({}) — {}", s.name, s.engine, s.reason);
             self.say(&msg);
             self.ev_emit(&RunEvent::Note(msg.clone()));
         }
@@ -166,9 +166,9 @@ impl Prepared {
             // b1 (Kyo 2026-12-19): per-step start line — the TUI log panel
             // gets a "now working on X" anchor instead of silence between
             // status lines. Increment 2: the same anchor travels as
-            // SourceStart (the TUI renders the ▶ line + opens the bar).
+            // SourceStart (the TUI renders the > line + opens the bar).
             let start_msg = format!(
-                "▶ [{}/{}] {} ({}) → {}",
+                "> [{}/{}] {} ({}) -> {}",
                 i + 1,
                 total,
                 step.name,
@@ -198,7 +198,7 @@ impl Prepared {
                 "plain" => &["cp"],
                 other => {
                     let msg =
-                        format!("✘ {}: no native command known for engine '{other}'", step.name);
+                        format!("fail {}: no native command known for engine '{other}'", step.name);
                     self.say(&msg);
                     self.ev_emit(&RunEvent::SourceFail { idx: i, err: msg.clone() });
                     failed.push(step.name.clone());
@@ -206,7 +206,7 @@ impl Prepared {
                 }
             };
             if let Some(t) = need.iter().find(|t| which(t).is_none()) {
-                let msg = format!("✘ {}: required tool '{t}' not found in PATH", step.name);
+                let msg = format!("fail {}: required tool '{t}' not found in PATH", step.name);
                 self.say(&msg);
                 self.ev_emit(&RunEvent::SourceFail { idx: i, err: msg.clone() });
                 failed.push(step.name.clone());
@@ -225,7 +225,7 @@ impl Prepared {
                 } else {
                     "manifest lists no payload for this method"
                 };
-                let msg = format!("✘ {}: {reason}", step.name);
+                let msg = format!("fail {}: {reason}", step.name);
                 self.say(&msg);
                 self.ev_emit(&RunEvent::SourceFail { idx: i, err: msg.clone() });
                 failed.push(step.name.clone());
@@ -246,7 +246,7 @@ impl Prepared {
             match res {
                 Ok(bytes) => {
                     let msg = format!(
-                        "✔ {} ({}) → {} · {took}",
+                        "ok {} ({}) -> {} · {took}",
                         step.name,
                         step.engine,
                         step.target.display()
@@ -263,7 +263,7 @@ impl Prepared {
                     done.push(step.name.clone());
                 }
                 Err(e) => {
-                    let msg = format!("✘ {}: {e:#} · {took}", step.name);
+                    let msg = format!("fail {}: {e:#} · {took}", step.name);
                     self.say(&msg);
                     self.ev_emit(&RunEvent::SourceFail { idx: i, err: format!("{e:#}") });
                     failed.push(step.name.clone());

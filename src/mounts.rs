@@ -294,7 +294,10 @@ pub fn enter_restore_session() -> anyhow::Result<Option<crate::engine::cleanup::
     if n > 0 || !failed.is_empty() {
         eprintln!("keel: startup sweep — cleaned {n} stale mount point(s) under /mnt");
         for (p, e) in &failed {
-            eprintln!("  ✘ {}: {e}", p.display());
+            // ASCII prefix: this stderr stream is styled by the TUI's
+            // style_restore_line (fail = red); ✔✘ glyphs render
+            // double-width on emoji-fallback terminals (Kyo 2026-12-21).
+            eprintln!("  fail {}: {e}", p.display());
         }
         if !failed.is_empty() {
             eprintln!("  (continuing — the stale mounts stay; check them manually)");

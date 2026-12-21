@@ -126,7 +126,7 @@ pub(crate) fn key_picker(st: &mut State, ev: KeyEvent) -> bool {
         _ => {
             // Never swallow keys silently — the picker used to eat
             // everything, which made `s` look broken while it was open.
-            st.msg = "picker open — ↑↓ move · Enter stamps (unsaved, s to save) · Esc/q close".into();
+            st.msg = "picker open — up/down move · Enter stamps (unsaved, s to save) · Esc/q close".into();
         }
     }
     true
@@ -169,7 +169,7 @@ pub(crate) fn key_switcher(st: &mut State, ev: KeyEvent) -> bool {
             st.msg = "profile switcher closed".into();
         }
         _ => {
-            st.msg = "switcher open — ↑↓ move · Enter switches · Esc/q close".into();
+            st.msg = "switcher open — up/down move · Enter switches · Esc/q close".into();
         }
     }
     true

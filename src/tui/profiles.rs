@@ -77,7 +77,7 @@ pub(crate) fn picker_stamp(st: &mut State) {
         .map(|m| format!(" (device currently mounted at {m})"))
         .unwrap_or_default();
     st.msg = format!(
-        "destination → {}{note}  ·  UNSAVED — press s to save",
+        "destination -> {}{note}  ·  UNSAVED — press s to save",
         cand_desc(&cand)
     );
 }
@@ -205,7 +205,7 @@ pub(crate) fn switch_to_profile(st: &mut State) {
     st.switcher = None;
     st.active_ref = Some(new_ref);
     st.reload();
-    st.msg = format!("switched to profile `{name}` → {}", path.display());
+    st.msg = format!("switched to profile `{name}` -> {}", path.display());
 }
 
 /// Validate a typed profile name (#18): trim, then require a non-empty

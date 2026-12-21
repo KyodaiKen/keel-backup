@@ -43,7 +43,7 @@ pub(crate) fn render_bars(f: &mut Frame, st: &State, area: ratatui::layout::Rect
         let bar = progress::bar_glyphs(live_pct, bar_w);
         // C#2: fixed-width label column (21 chars) so every bar starts at
         // the same column — names truncate to 16, then space-pad.
-        let mut label = format!(" ▸ {} ", crate::engine::trunc(name, 16));
+        let mut label = format!(" > {} ", crate::engine::trunc(name, 16));
         let pad = 21usize.saturating_sub(label.chars().count());
         label.push_str(&" ".repeat(pad));
         let stats = match live_pct {
@@ -96,38 +96,51 @@ pub(crate) fn render_bars(f: &mut Frame, st: &State, area: ratatui::layout::Rect
         .sum();
     let done = st.run_done_raw.saturating_add(in_flight);
     let run_pct = progress::pct(done, st.run_total);
-    let bar = progress::bar_glyphs(run_pct, bar_w);
-    // C#2: same fixed label column as the per-source bars.
-    let mut label = " ▸ RUN TOTAL ".to_string();
-    let pad = 21usize.saturating_sub(label.chars().count());
-    label.push_str(&" ".repeat(pad));
-    let stats = match run_pct {
-        Some(p) => {
-            let eta_s = st
-                .run_start
-                .map(|s| {
-                    progress::eta(done, st.run_total, s.elapsed())
-                        .map(progress::fmt_duration)
-                        .unwrap_or_else(|| "—".into())
-                })
-                .unwrap_or_else(|| "—".into());
-            format!(
-                "  {p:>3.0}%  {} / {}  ETA {eta_s}",
-                human(done),
-                human(st.run_total)
-            )
-        }
-        None => {
-            format!("  {} moved  (no finite estimate)", human(done))
-        }
-    };
-    // Same dark-grey background track as the per-source bars ([m:3784]).
-    let base = Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD);
-    lines.push(Line::from(vec![
-        Span::styled(label, base),
-        Span::styled(bar, base.bg(Color::DarkGray)),
-        Span::styled(stats, base),
-    ]));
+    // Bare-metal restore (Kyo 2026-12-21): the content stage is done but
+    // the child still runs post-provisioning (boot setup, initramfs, NVRAM
+    // — no byte signal). A frozen 100% bar reads as "stuck" — drop the bar
+    // and say what is happening instead (the child's own stage banner says
+    // "post-provisioning").
+    if st.restore_baremetal && st.running && run_pct == Some(100.0) {
+        let base = Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD);
+        lines.push(Line::styled(
+            " > post-provisioning — setting up the restored system (boot, initramfs, NVRAM) …",
+            base,
+        ));
+    } else {
+        let bar = progress::bar_glyphs(run_pct, bar_w);
+        // C#2: same fixed label column as the per-source bars.
+        let mut label = " > RUN TOTAL ".to_string();
+        let pad = 21usize.saturating_sub(label.chars().count());
+        label.push_str(&" ".repeat(pad));
+        let stats = match run_pct {
+            Some(p) => {
+                let eta_s = st
+                    .run_start
+                    .map(|s| {
+                        progress::eta(done, st.run_total, s.elapsed())
+                            .map(progress::fmt_duration)
+                            .unwrap_or_else(|| "—".into())
+                    })
+                    .unwrap_or_else(|| "—".into());
+                format!(
+                    "  {p:>3.0}%  {} / {}  ETA {eta_s}",
+                    human(done),
+                    human(st.run_total)
+                )
+            }
+            None => {
+                format!("  {} moved  (no finite estimate)", human(done))
+            }
+        };
+        // Same dark-grey background track as the per-source bars ([m:3784]).
+        let base = Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD);
+        lines.push(Line::from(vec![
+            Span::styled(label, base),
+            Span::styled(bar, base.bg(Color::DarkGray)),
+            Span::styled(stats, base),
+        ]));
+    }
 
     // Top-align inside the (possibly taller than needed) bar area.
     let inner = ratatui::layout::Rect {
@@ -147,7 +160,7 @@ pub(crate) fn render_caps(f: &mut Frame, st: &State, area: ratatui::layout::Rect
     let mut lines: Vec<Line> = Vec::new();
     for (row, idx) in vis.iter().enumerate() {
         let c = &st.caps[*idx];
-        let mark = if c.applicable { "✓" } else { "✗" };
+        let mark = if c.applicable { "+" } else { "-" };
         let hidden = if c.applicable { "" } else { "   (hidden)" };
         let text = format!("{mark}  {}{}", c.title, hidden);
         let style = if row == st.cap_sel {
@@ -215,4 +228,48 @@ pub(crate) fn render_caps(f: &mut Frame, st: &State, area: ratatui::layout::Rect
             .wrap(ratatui::widgets::Wrap { trim: false }),
         cols[1],
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tui::state::State;
+
+    /// Render the bar panel into a TestBackend and return the buffer text.
+    fn bars_text(st: &State, w: u16, h: u16) -> String {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| render_bars(f, st, f.area())).unwrap();
+        term.backend().buffer().content().iter().map(|c| c.symbol()).collect()
+    }
+
+    /// Bare-metal restore, content stage done, child still running the
+    /// post-provisioning stages: a frozen 100% RUN TOTAL bar reads as
+    /// "stuck" — the bar is replaced by the post-provisioning line
+    /// (Kyo 2026-12-21).
+    #[test]
+    fn baremetal_restore_at_100_shows_post_provisioning_not_the_bar() {
+        let mut st = State::new(None);
+        st.restore_baremetal = true;
+        st.running = true;
+        st.run_total = 100;
+        st.run_done_raw = 100;
+        let text = bars_text(&st, 100, 3);
+        assert!(text.contains("post-provisioning"), "got: {text}");
+        assert!(!text.contains("RUN TOTAL"), "got: {text}");
+    }
+
+    /// Same state WITHOUT the bare-metal flag: the bar stays (a normal
+    /// restore's child exits right after the last source lands).
+    #[test]
+    fn normal_restore_at_100_keeps_the_run_total_bar() {
+        let mut st = State::new(None);
+        st.running = true;
+        st.run_total = 100;
+        st.run_done_raw = 100;
+        let text = bars_text(&st, 100, 3);
+        assert!(text.contains("RUN TOTAL"), "got: {text}");
+        assert!(!text.contains("post-provisioning"), "got: {text}");
+    }
 }

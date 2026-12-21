@@ -218,7 +218,7 @@ pub(crate) fn capture_source(
                             if let Some(c) = commit {
                                 extra.insert(
                                     "commit".into(),
-                                    format!("{} → {}", c.container, c.tag),
+                                    format!("{} -> {}", c.container, c.tag),
                                 );
                             }
                             if let Some(u) = run_as {

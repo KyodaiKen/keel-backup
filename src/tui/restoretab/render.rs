@@ -46,7 +46,7 @@ pub(crate) fn render_restore(f: &mut Frame, st: &mut State, area: ratatui::layou
     let restorable = d.sources.iter().filter(|s| s.restorable()).count();
     let bm_badge = if st.restore_baremetal {
         match &st.restore_baremetal_disk {
-            Some(p) => format!("  ·  BARE-METAL → {} ", p.display()),
+            Some(p) => format!("  ·  BARE-METAL -> {} ", p.display()),
             None => "  ·  BARE-METAL (no disk picked — Enter) ".to_string(),
         }
     } else {
@@ -105,7 +105,7 @@ pub(crate) fn render_restore(f: &mut Frame, st: &mut State, area: ratatui::layou
                         if shown_in { base.add_modifier(Modifier::BOLD) } else { base },
                     ),
                     Span::styled(
-                        format!("· {} · {} → {}", src.kind, src.category, target),
+                        format!("· {} · {} -> {}", src.kind, src.category, target),
                         if shown_in {
                             base.fg(Color::Cyan)
                         } else {
@@ -121,7 +121,7 @@ pub(crate) fn render_restore(f: &mut Frame, st: &mut State, area: ratatui::layou
                 let marker = if *active { "[x]" } else { "[ ]" };
                 let (mark, mcol, detail) = match m {
                     Some(m) if !m.ok => (
-                        "✘",
+                        "fail",
                         Color::Red,
                         format!(
                             " failed at backup time{}",
@@ -129,7 +129,7 @@ pub(crate) fn render_restore(f: &mut Frame, st: &mut State, area: ratatui::layou
                         ),
                     ),
                     Some(m) if !m.payload_present => (
-                        "⚠",
+                        "warn",
                         Color::Yellow,
                         " payload missing (pruned?)".to_string(),
                     ),
@@ -145,7 +145,7 @@ pub(crate) fn render_restore(f: &mut Frame, st: &mut State, area: ratatui::layou
                         } else {
                             String::new()
                         };
-                        ("✔", Color::Green, detail)
+                        ("ok", Color::Green, detail)
                     }
                     None => ("?", Color::DarkGray, String::new()),
                 };
@@ -155,7 +155,9 @@ pub(crate) fn render_restore(f: &mut Frame, st: &mut State, area: ratatui::layou
                         format!("    {marker} "),
                         base.add_modifier(if *active { Modifier::BOLD } else { Modifier::empty() }),
                     ),
-                    Span::styled(format!("{mark} {engine}"), base.fg(mcol)),
+                    // ASCII status words, padded to a fixed column (Kyo
+                    // 2026-12-21: ✔✘⚠ render double-width on his terminal).
+                    Span::styled(format!("{mark:<4} {engine}"), base.fg(mcol)),
                     Span::styled(detail, base.fg(Color::DarkGray)),
                 ]
             }

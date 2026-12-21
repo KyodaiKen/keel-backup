@@ -28,11 +28,11 @@ pub(crate) fn apply_event(st: &mut State, e: &RunEvent) {
             .push(Line::styled(format!("   · {s}"), Style::default().fg(Color::DarkGray))),
         RunEvent::Destination(s) => st
             .events
-            .push(Line::styled(format!("   ▸ {s}"), Style::default().fg(Color::Cyan))),
+            .push(Line::styled(format!("   > {s}"), Style::default().fg(Color::Cyan))),
         RunEvent::DayDir(s) => st
             .events
             .push(Line::styled(
-                format!("   ▸ day dir: {s}"),
+                format!("   > day dir: {s}"),
                 Style::default().fg(Color::Cyan),
             )),
         RunEvent::Sizing { done, total } => {
@@ -52,7 +52,7 @@ pub(crate) fn apply_event(st: &mut State, e: &RunEvent) {
             st.bars.entry(*idx).or_insert((0, 0));
             st.starts.entry(*idx).or_insert_with(Instant::now);
             st.events.push(Line::styled(
-                format!("   ▶ {label}  →  {out_rel}   [{engine}]"),
+                format!("   > {label}  ->  {out_rel}   [{engine}]"),
                 Style::default().fg(Color::Yellow),
             ));
         }
@@ -75,7 +75,7 @@ pub(crate) fn apply_event(st: &mut State, e: &RunEvent) {
         // (multi-subvolume sources emit this once per stream).
         RunEvent::SourceOk { engine, note, .. } => {
             st.events.push(Line::styled(
-                format!("   ✔ done [{engine}]: {note}"),
+                format!("   done [{engine}]: {note}"),
                 Style::default().fg(Color::Green),
             ));
         }
@@ -84,7 +84,7 @@ pub(crate) fn apply_event(st: &mut State, e: &RunEvent) {
             st.totals.remove(idx);
             st.starts.remove(idx);
             st.live.remove(idx);
-            st.events.push(Line::styled(format!("   ✘ failed: {err}"), Style::default().fg(Color::Red)));
+            st.events.push(Line::styled(format!("   failed: {err}"), Style::default().fg(Color::Red)));
         }
         RunEvent::SourceDone { idx, raw, .. } => {
             // Kyo 2026-12-19 (total-bar fix): only sources that were
@@ -105,13 +105,13 @@ pub(crate) fn apply_event(st: &mut State, e: &RunEvent) {
         }
         RunEvent::Manifest(s) => st
             .events
-            .push(Line::styled(format!("   ▸ manifest: {s}"), Style::default().fg(Color::Cyan))),
+            .push(Line::styled(format!("   > manifest: {s}"), Style::default().fg(Color::Cyan))),
         RunEvent::Retained(s) => st
             .events
-            .push(Line::styled(format!("   ▸ {s}"), Style::default().fg(Color::Cyan))),
+            .push(Line::styled(format!("   > {s}"), Style::default().fg(Color::Cyan))),
         RunEvent::Done => {
             st.events
-                .push(Line::styled("   ✔ run complete", Style::default().fg(Color::Green)));
+                .push(Line::styled("   run complete", Style::default().fg(Color::Green)));
             st.run_done = Some(true);
         }
     }
@@ -146,7 +146,7 @@ pub(crate) fn spawn_run(shared: Arc<Mutex<State>>) -> Result<()> {
         Err(e) => {
             let mut st = shared.lock().expect("state lock");
             st.events.push(Line::styled(
-                format!("   ✘ run not started — {e:#}"),
+                format!("   run not started — {e:#}"),
                 Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
             ));
             st.msg = "run not started — see log".into();
@@ -180,7 +180,7 @@ pub(crate) fn spawn_run(shared: Arc<Mutex<State>>) -> Result<()> {
         let _lock = lock;
         // #7a (2026-12-13): this Err used to be dropped (`let _ =`), so a
         // run failing before the first event (e.g. the root check) ended
-        // with "run finished with errors ✘ — see log" over an EMPTY log.
+        // with "run finished with errors — see log" over an EMPTY log.
         // Capture it; finish_run renders the full context chain.
         let result = plan::run(&p, &prof, &ev, false);
         if let Err(e) = &result {
@@ -224,7 +224,7 @@ pub(crate) fn finish_run(st: &mut State, result: &anyhow::Result<()>) {
     st.run_pid = None;
     if let Err(e) = result {
         st.events.push(Line::styled(
-            format!("   ✘ run failed: {e:#}"),
+            format!("   run failed: {e:#}"),
             Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
         ));
         st.run_done = Some(false);
@@ -234,9 +234,9 @@ pub(crate) fn finish_run(st: &mut State, result: &anyhow::Result<()>) {
         st.run_done = Some(result.is_ok());
     }
     st.msg = if st.run_done == Some(true) {
-        "run finished ✔ — see log".into()
+        "run finished — see log".into()
     } else {
-        "run finished with errors ✘ — see log".into()
+        "run finished with errors — see log".into()
     };
 }
 
@@ -245,7 +245,7 @@ pub(crate) fn finish_run(st: &mut State, result: &anyhow::Result<()>) {
 pub(crate) fn fail_log(shared: &Arc<Mutex<State>>, text: &str) {
     if let Ok(mut st) = shared.lock() {
         st.events.push(Line::styled(
-            format!("   ✘ {text}"),
+            format!("   {text}"),
             Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
         ));
         st.msg = "elevation failed — see log".into();
@@ -563,13 +563,13 @@ mod tests {
 
     /// `plan::run` emits `Done` BEFORE it bails on failed sources. Done sets
     /// run_done=true, so without the Err override the status bar would say
-    /// DONE and the message ✔ over a run that actually failed. Err wins.
+    /// DONE and the clean-run message over a run that actually failed. Err wins.
     #[test]
     fn finish_run_err_overrides_a_preceding_done_event() {
         let mut st = State::new(None);
         // Simulate apply_event having already seen RunEvent::Done.
         st.run_done = Some(true);
-        st.events.push(Line::from("   ✔ run complete"));
+        st.events.push(Line::from("   run complete"));
 
         let err: anyhow::Result<()> =
             Err(anyhow!("one or more sources have no successful method"));
@@ -578,11 +578,11 @@ mod tests {
         assert_eq!(st.run_done, Some(false), "Err must override the Done flag");
         let text = line_text(st.events.last().unwrap());
         assert!(text.contains("run failed"), "got: {text}");
-        assert!(st.msg.contains("errors"), "msg must be the ✘ variant, got: {}", st.msg);
+        assert!(st.msg.contains("errors"), "msg must be the errors variant, got: {}", st.msg);
     }
 
-    /// A clean run (Done seen, Ok) stays DONE / ✔ — the fix must not turn
-    /// successes into failures.
+    /// A clean run (Done seen, Ok) stays DONE / "run finished" — the fix
+    /// must not turn successes into failures.
     #[test]
     fn finish_run_ok_after_done_stays_done() {
         let mut st = State::new(None);
@@ -590,7 +590,7 @@ mod tests {
         let ok: anyhow::Result<()> = Ok(());
         finish_run(&mut st, &ok);
         assert_eq!(st.run_done, Some(true));
-        assert!(st.msg.contains("✔"), "got: {}", st.msg);
+        assert_eq!(st.msg, "run finished — see log", "got: {}", st.msg);
     }
 
     /// Defensive: Ok with no Done event at all (early-return path) still
@@ -602,6 +602,6 @@ mod tests {
         let ok: anyhow::Result<()> = Ok(());
         finish_run(&mut st, &ok);
         assert_eq!(st.run_done, Some(true));
-        assert!(st.msg.contains("✔"), "got: {}", st.msg);
+        assert_eq!(st.msg, "run finished — see log", "got: {}", st.msg);
     }
 }

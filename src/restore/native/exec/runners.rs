@@ -112,7 +112,7 @@ impl LineProgress {
             return;
         }
         let line = fmt_tick(raw, self.total, self.start.elapsed());
-        println!("  ▸ {} — {line}", self.label);
+        println!("  > {} — {line}", self.label);
     }
     /// Throttled text tick (borg's progress line verbatim).
     fn tick_text(&mut self, text: &str) {
@@ -129,7 +129,7 @@ impl LineProgress {
         if !self.piped {
             return;
         }
-        println!("  ▸ {} — {}", self.label, t);
+        println!("  > {} — {}", self.label, t);
     }
     /// Final line (always emitted in piped mode): bytes moved + elapsed.
     fn finish(&mut self, raw: Option<u64>) {
@@ -144,7 +144,7 @@ impl LineProgress {
             Some(n) => format!("{} in {took}", super::dryrun::human_bytes(n)),
             None => format!("done in {took}"),
         };
-        println!("  ▸ {} — {body}", self.label);
+        println!("  > {} — {body}", self.label);
     }
     fn allow(&mut self) -> bool {
         let now = Instant::now();
@@ -532,7 +532,7 @@ pub(super) fn run_btrfs(step: &Step, mp: &MultiProgress, ev: Option<&StepEvents>
         .context("failed to spawn `btrfs subvolume snapshot`")?;
     if !snap.status.success() {
         bail!(
-            "rename of received subvolume '{new}' → '{sv}' failed: {}",
+            "rename of received subvolume '{new}' -> '{sv}' failed: {}",
             String::from_utf8_lossy(&snap.stderr).trim()
         );
     }

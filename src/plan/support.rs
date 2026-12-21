@@ -33,7 +33,7 @@ pub(crate) fn write_restore_script(day: &Path, complete: bool, has_gpt: bool, fa
         emit(
             ev,
             &RunEvent::Note(
-                "⚠⚠⚠  PARTIAL RUN — RESTORE.sh generated WITH a PARTIAL banner: one or more \
+                "[!!!]  PARTIAL RUN — RESTORE.sh generated WITH a PARTIAL banner: one or more \
                  sources have no successful method (see manifest.yaml). The script still works, \
                  but restoring from this day may leave the system missing data.".into(),
             ),
@@ -374,7 +374,7 @@ pub(crate) fn mount_destination(dest: &Destination, ev: &EventArc) -> Result<Opt
                         mp.display()
                     );
                 }
-                emit(ev, &RunEvent::Destination(format!("mounted {desc} → {}", mp.display())));
+                emit(ev, &RunEvent::Destination(format!("mounted {desc} -> {}", mp.display())));
                 return Ok(Some(()));
             }
             Ok(o) => last_err = format!("{desc}: {}", String::from_utf8_lossy(&o.stderr).trim()),
@@ -437,7 +437,7 @@ pub(crate) fn seal_artifacts(day: &Path, entries: &[crate::manifest::MethodEntry
         }
         match res {
             Ok(()) => sealed.push(format!(
-                "{rel} → {mode:o}{}",
+                "{rel} -> {mode:o}{}",
                 if owner.is_some() { " (owner restored)" } else { "" }
             )),
             Err(err) => warnings.push(format!("{rel}: {err} (artifact kept as-is)")),
@@ -489,7 +489,7 @@ pub(crate) fn seal_artifacts(day: &Path, entries: &[crate::manifest::MethodEntry
         }
         match res {
             Ok(()) => sealed.push(format!(
-                "{rel}/ (capture dir → 700){}",
+                "{rel}/ (capture dir -> 700){}",
                 if owner.is_some() { " (owner restored)" } else { "" }
             )),
             Err(err) => warnings.push(format!("{rel}: {err} (capture dir kept as-is)")),
@@ -499,7 +499,7 @@ pub(crate) fn seal_artifacts(day: &Path, entries: &[crate::manifest::MethodEntry
         emit(ev, &RunEvent::Note(format!("sealed: {}", sealed.join("; "))));
     }
     for w in warnings {
-        emit(ev, &RunEvent::Note(format!("⚠ seal failed: {w}")));
+        emit(ev, &RunEvent::Note(format!("[!] seal failed: {w}")));
     }
 }
 

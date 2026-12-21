@@ -251,12 +251,12 @@ fn gib(bytes: u64) -> String {
 pub(crate) fn render_disk_picker(f: &mut Frame, st: &State, area: ratatui::layout::Rect) {
     let Some(p) = st.restore_disks.as_ref() else { return; };
     let w = area.width.saturating_sub(4).clamp(64, 110);
-    let hint = "↑↓ move · Enter picks the target · Esc/q closes";
+    let hint = "up/down move · Enter picks the target · Esc/q closes";
     let hint_l = crate::tui::render::hint_lines_white(hint, w);
 
     let mut lines: Vec<Line> = Vec::new();
     lines.push(Line::styled(
-        " ⚠ BARE-METAL TARGET — the picked disk is WIPED (GPT + filesystems",
+        " [!] BARE-METAL TARGET — the picked disk is WIPED (GPT + filesystems",
         Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
     ));
     lines.push(Line::styled(

@@ -312,9 +312,9 @@ pub(crate) fn run_finalize(day_dir: &Path, disk: &Path, yes: bool) -> Result<()>
         .as_deref()
         .map(|sv| format!("subvol {sv}"))
         .unwrap_or_else(|| "top level".to_string());
-    println!("  root:  p{root_part} ({root_fstype}) → fresh mount, {sv_desc}");
+    println!("  root:  p{root_part} ({root_fstype}) -> fresh mount, {sv_desc}");
     for (part, path) in &boot_mounts {
-        println!("  boot:  p{part} → <root>{path}");
+        println!("  boot:  p{part} -> <root>{path}");
     }
     println!("  then:  chroot — initramfs rebuild, boot config, SELinux relabel");
     println!("  then:  EFI NVRAM replay (when the day carries one)");
@@ -348,7 +348,7 @@ pub(crate) fn run_finalize(day_dir: &Path, disk: &Path, yes: bool) -> Result<()>
         );
     }
     let _root_guard = crate::mounts::MountGuard::new(root_mnt.clone(), true);
-    println!("  ✔ root (p{root_part}, {sv_desc}) mounted at {}", root_mnt.display());
+    println!("  ok root (p{root_part}, {sv_desc}) mounted at {}", root_mnt.display());
 
     // --- fstab sanity (WARN only) ----------------------------------------
     let fstab_path = root_mnt.join("etc/fstab");
@@ -369,7 +369,7 @@ pub(crate) fn run_finalize(day_dir: &Path, disk: &Path, yes: bool) -> Result<()>
             .with_context(|| format!("creating {}", target.display()))?;
         let args = vec![dev.display().to_string(), target.display().to_string()];
         run_mount(&args).with_context(|| format!("mounting p{part} at {target:?}"))?;
-        println!("  ✔ p{part} mounted at {} (in-tree {path})", target.display());
+        println!("  ok p{part} mounted at {} (in-tree {path})", target.display());
         _boot_guards.push(crate::mounts::MountGuard::new(target, true));
     }
 

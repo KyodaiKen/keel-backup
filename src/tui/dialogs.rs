@@ -289,7 +289,7 @@ pub(crate) fn render_dialog(f: &mut Frame, st: &mut State, area: Rect) {
         lines.push(Line::from(Span::styled(text, Style::default())));
     }
     for (i, c) in d.choices.iter().enumerate() {
-        let marker = if i == d.sel { " ▸ " } else { "   " };
+        let marker = if i == d.sel { " > " } else { "   " };
         let mut text = format!("{marker}{}", c.label);
         if text.chars().count() > maxw {
             text = text.chars().take(maxw.saturating_sub(1)).collect::<String>() + "…";

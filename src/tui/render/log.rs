@@ -46,7 +46,7 @@ pub(crate) fn render_log(f: &mut Frame, st: &mut State, area: ratatui::layout::R
             "compressed"
         };
         let mut text = format!(
-            "   … source #{idx}: {} raw → {} {label}",
+            "   … source #{idx}: {} raw -> {} {label}",
             human(*raw),
             human(*written)
         );

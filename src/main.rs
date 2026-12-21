@@ -221,7 +221,7 @@ fn cmd_doctor() -> Result<()> {
     let caps = detect::registry();
     println!("keel doctor — capabilities on this system\n");
     for c in &caps {
-        let mark = if c.applicable { "✓" } else { "✗" };
+        let mark = if c.applicable { "+" } else { "-" };
         let state = if c.applicable {
             if c.implemented { "ready" } else { "detected — no engine yet" }
         } else {

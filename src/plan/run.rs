@@ -157,7 +157,7 @@ pub fn run(plan: &Plan, profile: &Profile, ev: &EventArc, dry_run: bool) -> Resu
     let est_total: u64 = sizing.values().filter_map(|pf| pf.total).sum();
     let est_known = sizing.values().any(|pf| pf.total.is_some());
     if let Some(w) = space_warning(est_known.then_some(est_total), free_bytes(&mp)) {
-        emit(ev, &RunEvent::Note(format!("⚠ {w}")));
+        emit(ev, &RunEvent::Note(format!("[!] {w}")));
     }
 
     // ---- sources --------------------------------------------------------
@@ -281,7 +281,7 @@ pub fn run(plan: &Plan, profile: &Profile, ev: &EventArc, dry_run: bool) -> Resu
             sizing.get(&it.idx).and_then(|pf| pf.total),
             free_bytes(&mp),
         ) {
-            emit(ev, &RunEvent::Note(format!("⚠ source #{}: {w}", it.idx)));
+            emit(ev, &RunEvent::Note(format!("[!] source #{}: {w}", it.idx)));
         }
 
         // Cumulative raw bytes across this source's streams — every method,
@@ -366,7 +366,7 @@ pub fn run(plan: &Plan, profile: &Profile, ev: &EventArc, dry_run: bool) -> Resu
         Ok(_) => {}
         Err(e) => {
             state.any_fail = true;
-            emit(ev, &RunEvent::Note(format!("⚠ RESTORE.sh FAILED: {e}")));
+            emit(ev, &RunEvent::Note(format!("[!] RESTORE.sh FAILED: {e}")));
         }
     }
 
@@ -411,7 +411,7 @@ pub fn run(plan: &Plan, profile: &Profile, ev: &EventArc, dry_run: bool) -> Resu
                 Err(e) => emit(
                     ev,
                     &RunEvent::Note(format!(
-                        "⚠ borg prune FAILED (archives kept, retention NOT applied): {e:#}"
+                        "[!] borg prune FAILED (archives kept, retention NOT applied): {e:#}"
                     )),
                 ),
             }
@@ -433,7 +433,7 @@ pub fn run(plan: &Plan, profile: &Profile, ev: &EventArc, dry_run: bool) -> Resu
 
     if state.borg_bootstrapped {
         // Re-emit the safety notice at the end, where it is most visible.
-        emit(ev, &RunEvent::Note("⚠ this run generated a NEW borg passphrase — see the notice above; the old one (if any) no longer exists".to_string()));
+        emit(ev, &RunEvent::Note("[!] this run generated a NEW borg passphrase — see the notice above; the old one (if any) no longer exists".to_string()));
     }
 
     emit(ev, &RunEvent::Done);

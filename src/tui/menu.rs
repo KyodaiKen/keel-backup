@@ -365,7 +365,7 @@ pub(crate) fn render_menu(f: &mut Frame, st: &mut State, area: Rect) {
     let maxw = (mw - 4) as usize; // borders + marker slack
     let mut lines: Vec<Line> = Vec::new();
     for (i, e) in m.entries.iter().enumerate() {
-        let marker = if i == m.sel { " ▸ " } else { "   " };
+        let marker = if i == m.sel { " > " } else { "   " };
         let mut label = format!("{marker}{}", e.label);
         if label.chars().count() > maxw {
             label = label.chars().take(maxw.saturating_sub(1)).collect::<String>() + "…";

@@ -79,7 +79,7 @@ struct Step {
 /// Increment 2 (Kyo 2026-12-19): JSON event context for ONE step — the
 /// sink + this step's index. When Some, the runner reports progress as
 /// `RunEvent::Progress` (the TUI draws the bars, capture parity) instead of
-/// the ▸ text lines, and stdout stays JSON-clean; the runner also RETURNS
+/// the > text lines, and stdout stays JSON-clean; the runner also RETURNS
 /// the bytes moved so `Prepared` can emit `SourceDone` (the run-total bar's
 /// numerator). None = the b1 text-line mode or the TTY bars.
 pub(crate) struct StepEvents {

@@ -502,8 +502,11 @@ fn describe_destination(d: &Destination) -> String {
             DestinationCandidate::Label { label } => format!("label {label}"),
         })
         .collect();
+    // ASCII arrow: this description travels in the `destination ready`
+    // Destination event into the TUI log (Kyo 2026-12-21: no ambiguous-
+    // width glyphs in TUI-rendered strings).
     format!(
-        "{} → {}{}",
+        "{} -> {}{}",
         if cands.is_empty() {
             "no candidates (using mount point as-is)".to_string()
         } else {
@@ -524,7 +527,7 @@ pub(crate) fn resolve_gpt_disk(idx: usize, device: Option<&std::path::Path>) -> 
         Some(d) => crate::engine::disk_name(d.to_str().unwrap_or("")),
         None => crate::detect::disk_for_mountpoint("/").ok_or_else(|| {
             anyhow::anyhow!(
-                "sources[{}]: could not auto-detect the disk holding / (mountinfo → /sys/dev/block failed) — set `device: /dev/…` explicitly",
+                "sources[{}]: could not auto-detect the disk holding / (mountinfo -> /sys/dev/block failed) — set `device: /dev/…` explicitly",
                 idx
             )
         })?,

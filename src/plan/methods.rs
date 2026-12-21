@@ -208,7 +208,7 @@ pub(crate) fn run_methods(
                                 idx: it.idx,
                                 engine: "btrfs-send".into(),
                                 note: format!(
-                                    "{} raw → {} compressed ({})",
+                                    "{} raw -> {} compressed ({})",
                                     engine::human(s.raw_bytes),
                                     engine::human(s.size_bytes),
                                     m.artifact
@@ -342,7 +342,7 @@ pub(crate) fn run_methods(
                                             idx: it.idx,
                                             engine: "btrfs-send".into(),
                                             note: format!(
-                                                "subvolume {}: {} raw → {} compressed ({})",
+                                                "subvolume {}: {} raw -> {} compressed ({})",
                                                 t.name,
                                                 engine::human(s.raw_bytes),
                                                 engine::human(s.size_bytes),
@@ -439,7 +439,7 @@ pub(crate) fn run_methods(
                                 idx: it.idx,
                                 engine: "tar".into(),
                                 note: format!(
-                                    "{} raw → {} compressed ({})",
+                                    "{} raw -> {} compressed ({})",
                                     engine::human(s.raw_bytes),
                                     engine::human(s.size_bytes),
                                     m.artifact
@@ -526,7 +526,7 @@ pub(crate) fn run_methods(
                             emit(
                                 ev,
                                 &RunEvent::Note(format!(
-                                    "⚠ NEW borg passphrase generated at {} (0400) — it is the \
+                                    "[!] NEW borg passphrase generated at {} (0400) — it is the \
                                      only key to this repo alongside the drive; store it safely",
                                     bc.passphrase_file.display()
                                 )),
@@ -555,7 +555,7 @@ pub(crate) fn run_methods(
                                     // (other methods show artifact size —
                                     // same semantic).
                                     Some(s) => format!(
-                                        "{} raw → {} stored (archive {})",
+                                        "{} raw -> {} stored (archive {})",
                                         engine::human(s.original_size),
                                         engine::human(s.deduplicated_size),
                                         m.artifact
@@ -648,7 +648,7 @@ pub(crate) fn run_methods(
                                 idx: it.idx,
                                 engine: "squashfs".into(),
                                 note: format!(
-                                    "{} raw → {} imaged ({})",
+                                    "{} raw -> {} imaged ({})",
                                     engine::human(s.raw_bytes),
                                     engine::human(s.size_bytes),
                                     m.artifact

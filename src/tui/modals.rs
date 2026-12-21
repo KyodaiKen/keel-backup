@@ -63,7 +63,7 @@ pub(crate) fn render_picker(f: &mut Frame, st: &State, area: ratatui::layout::Re
         let dim = if sel { Color::White } else { Color::DarkGray };
         let mut spans: Vec<Span> = Vec::new();
         spans.push(Span::styled(
-            if sel { "▸  " } else { "   " },
+            if sel { ">  " } else { "   " },
             Style::default().fg(Color::Yellow),
         ));
         if d.is_disk {
@@ -119,8 +119,8 @@ pub(crate) fn render_picker(f: &mut Frame, st: &State, area: ratatui::layout::Re
     // Live preview of what Enter would stamp for the selected device.
     let dev = &pick.devices[pick.sel.min(pick.devices.len().saturating_sub(1))];
     let preview = match detect::candidate_for(dev, &pick.devices) {
-        Some(c) => format!(" Enter → stamp `kind: {}` ({}) into the profile", cand_kind(&c), cand_desc(&c)),
-        None => " Enter → nothing stable to stamp here (no fs UUID)".to_string(),
+        Some(c) => format!(" Enter -> stamp `kind: {}` ({}) into the profile", cand_kind(&c), cand_desc(&c)),
+        None => " Enter -> nothing stable to stamp here (no fs UUID)".to_string(),
     };
     lines.push(Line::from(Span::raw("")));
     lines.push(Line::styled(preview, Style::default().fg(Color::Cyan)));
@@ -170,7 +170,7 @@ pub(crate) fn render_switcher(f: &mut Frame, st: &State, area: ratatui::layout::
         let is_active = active_path.as_ref() == Some(&e.path);
         let mut spans: Vec<Span> = Vec::new();
         spans.push(Span::styled(
-            if sel { "▸  " } else { "   " },
+            if sel { ">  " } else { "   " },
             Style::default().fg(Color::Yellow),
         ));
         spans.push(Span::styled(
@@ -415,7 +415,7 @@ pub(crate) fn render_field_editor(f: &mut Frame, st: &State, area: ratatui::layo
             let val_shown = if unset { "(unset)".to_string() } else { val };
             let mut spans: Vec<Span> = Vec::new();
             spans.push(Span::styled(
-                if sel { "▸  " } else { "   " },
+                if sel { ">  " } else { "   " },
                 Style::default().fg(Color::Yellow),
             ));
             spans.push(Span::styled(
@@ -461,7 +461,7 @@ pub(crate) fn render_field_editor(f: &mut Frame, st: &State, area: ratatui::layo
             let val_shown = if unset { "(unset)".to_string() } else { val };
             let mut spans: Vec<Span> = Vec::new();
             spans.push(Span::styled(
-                if sel { "▸  " } else { "   " },
+                if sel { ">  " } else { "   " },
                 Style::default().fg(Color::Yellow),
             ));
             spans.push(Span::styled(
@@ -499,7 +499,7 @@ pub(crate) fn render_field_editor(f: &mut Frame, st: &State, area: ratatui::layo
                 let sel = fields.len() + si == fe.sel;
                 let mut spans: Vec<Span> = Vec::new();
                 spans.push(Span::styled(
-                    if sel { "▸  " } else { "   " },
+                    if sel { ">  " } else { "   " },
                     Style::default().fg(Color::Yellow),
                 ));
                 spans.push(Span::styled(
@@ -595,7 +595,7 @@ pub(crate) fn render_list_picker(f: &mut Frame, fe: &FieldEditor, area: ratatui:
         let sel = oi == le.sel;
         let mut spans: Vec<Span> = Vec::new();
         spans.push(Span::styled(
-            if sel { "▸  " } else { "   " },
+            if sel { ">  " } else { "   " },
             Style::default().fg(Color::Yellow),
         ));
         let marker = if le.multi {
@@ -657,7 +657,7 @@ pub(crate) fn render_excl_builder(f: &mut Frame, fe: &FieldEditor, area: ratatui
         } else {
             norm.join(", ")
         };
-        let msg = format!("→ normalized: {preview}");
+        let msg = format!("-> normalized: {preview}");
         hint_lines(&msg, w, Style::default().fg(Color::Green))
     } else {
         Vec::new()
@@ -702,7 +702,7 @@ pub(crate) fn render_excl_builder(f: &mut Frame, fe: &FieldEditor, area: ratatui
         let sel = ii == ee.sel && !prompt_open;
         let mut spans: Vec<Span> = Vec::new();
         spans.push(Span::styled(
-            if sel { "▸  " } else { "   " },
+            if sel { ">  " } else { "   " },
             Style::default().fg(Color::Yellow),
         ));
         spans.push(Span::styled(

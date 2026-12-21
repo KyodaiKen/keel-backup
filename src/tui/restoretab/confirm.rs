@@ -252,7 +252,7 @@ pub(crate) fn restore_begin_confirm(st: &mut State) {
                 .map(|x| x.size_bytes)
         });
         if let Some(msg) = baremetal_capacity_block(payload, disk_size) {
-            st.msg = format!("⚠ {msg}");
+            st.msg = format!("[!] {msg}");
             return;
         }
         let capacity_note = match disk_size {
@@ -264,7 +264,7 @@ pub(crate) fn restore_begin_confirm(st: &mut State) {
                     String::new()
                 };
                 Some(format!(
-                    " payload ~{}{unknown} → target disk ~{} ({pct}%)",
+                    " payload ~{}{unknown} -> target disk ~{} ({pct}%)",
                     crate::engine::human(payload),
                     crate::engine::human(size)
                 ))
@@ -285,7 +285,7 @@ pub(crate) fn restore_begin_confirm(st: &mut State) {
                         .find(|x| x.name == s.name)
                         .map(|x| x.captured.clone())
                         .unwrap_or_else(|| "?".to_string());
-                    (s.name.clone(), s.method.clone(), format!("{disk:?} → {captured}"))
+                    (s.name.clone(), s.method.clone(), format!("{disk:?} -> {captured}"))
                 })
                 .collect(),
             skipped: vec![],
@@ -381,7 +381,7 @@ pub(crate) fn render_restore_confirm(f: &mut Frame, st: &State, area: ratatui::l
     if c.baremetal {
         let red = Style::default().fg(Color::Red).add_modifier(Modifier::BOLD);
         lines.push(Line::styled(
-            " ⚠ BARE-METAL RESTORE — the target disk will be WIPED:",
+            " [!] BARE-METAL RESTORE — the target disk will be WIPED:",
             red,
         ));
         lines.push(Line::styled(
@@ -400,7 +400,7 @@ pub(crate) fn render_restore_confirm(f: &mut Frame, st: &State, area: ratatui::l
     ));
     for (name, engine, target) in &c.included {
         lines.push(Line::styled(
-            format!("   ✔ {name} [{engine}] → {target}"),
+            format!("   {name} [{engine}] -> {target}"),
             Style::default().fg(Color::Green),
         ));
     }
@@ -408,14 +408,14 @@ pub(crate) fn render_restore_confirm(f: &mut Frame, st: &State, area: ratatui::l
         lines.push(Line::from(Span::raw("")));
         lines.push(Line::styled(
             format!(
-                " ⚠ {} source(s) will be SKIPPED (target not writable as you):",
+                " [!] {} source(s) will be SKIPPED (target not writable as you):",
                 c.skipped.len()
             ),
             Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
         ));
         for (name, engine, reason) in &c.skipped {
             lines.push(Line::styled(
-                format!("   ⊘ {name} [{engine}] — {reason}"),
+                format!("   {name} [{engine}] — {reason}"),
                 Style::default().fg(Color::Yellow),
             ));
         }

@@ -250,7 +250,7 @@ pub(crate) fn render_browse(f: &mut Frame, st: &State, area: Rect) {
     let maxw = w.saturating_sub(4) as usize;
     // The footer hint wraps (white, Kyo 2026-12-17) and the box grows.
     let footer = crate::tui::render::hint_lines_white(
-        "↑↓ move · Enter open · Backspace up/close · r refresh · q/Esc/^C close+unmount",
+        "up/down move · Enter open · Backspace up/close · r refresh · q/Esc/^C close+unmount",
         w,
     );
     let h = (rows as u16 + 5 + footer.len() as u16).min(area.height);

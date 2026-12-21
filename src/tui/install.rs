@@ -146,7 +146,7 @@ fn perform_install() -> String {
     if exe == Path::new(BIN_PATH) {
         "repaired: app-drawer entry refreshed (binary already in place)".into()
     } else {
-        format!("installed: {} → {BIN_PATH} + app-drawer entry", exe.display())
+        format!("installed: {} -> {BIN_PATH} + app-drawer entry", exe.display())
     }
 }
 

@@ -31,7 +31,7 @@ fn pv_buttons(st: &State) -> Vec<BtnSpec> {
         // Kyo 15:32: the way back to the greeting menu is a real button
         // FIRST in the row (it mirrors ESC — same unsaved-changes guard).
         BtnSpec::new("pv:back", "Back (ESC)", None),
-        BtnSpec::new("pv:edit", "Edit row", None),
+        BtnSpec::new("pv:edit", "Edit row", None).with_hint(" (enter)"),
         BtnSpec::new("pv:save", "Save", Some('s')),
         BtnSpec::new("pv:reload", "Reload", Some('r')),
         BtnSpec::new("pv:switch", "Switch", Some('p')),
@@ -286,14 +286,14 @@ fn render_pv_panel(
             for it in p.items.iter() {
                 for w in plan::exclude_warnings(&it.excludes, &it.methods) {
                     lines.push(Line::styled(
-                        format!("   ⚠ {}: {}", it.name, w.replace('\n', " ")),
+                        format!("   [!] {}: {}", it.name, w.replace('\n', " ")),
                         Style::default().fg(Color::Yellow),
                     ));
                 }
             }
         } else if let Some(e) = st.plan_err.as_ref() {
             lines.push(Line::styled(
-                format!("   ⚠ plan failed to build: {e} — fields stay editable, fix + [s] to save"),
+                format!("   [!] plan failed to build: {e} — fields stay editable, fix + [s] to save"),
                 Style::default().fg(Color::Yellow),
             ));
         }
@@ -309,7 +309,7 @@ fn render_pv_panel(
         if let Some(p) = st.plan.as_ref() {
             if p.items.is_empty() && !p.skipped.is_empty() {
                 lines.push(Line::styled(
-                    "   ⚠ all sources are inactive — nothing will run until you activate one ([space]).",
+                    "   [!] all sources are inactive — nothing will run until you activate one ([space]).",
                     Style::default().fg(Color::Yellow),
                 ));
                 lines.push(Line::from(Span::raw("")));
@@ -317,11 +317,11 @@ fn render_pv_panel(
         }
         match st.pv_mode {
             PvMode::Run => lines.push(Line::styled(
-                "   ↑↓ rows · Enter edits · space toggles · Tab switches panels · [b / ▶ Run] starts the backup (confirm on the log)",
+                "   up/down rows · Enter edits · space toggles · Tab switches panels · [b / Run] starts the backup (confirm on the log)",
                 Style::default().fg(Color::DarkGray),
             )),
             PvMode::Manage => lines.push(Line::styled(
-                "   ↑↓ rows · Enter edits · space toggles · Tab switches panels · s saves · r reloads · ESC back to the menu",
+                "   up/down rows · Enter edits · space toggles · Tab switches panels · s saves · r reloads · ESC back to the menu",
                 Style::default().fg(Color::DarkGray),
             )),
         }
@@ -553,7 +553,7 @@ fn pv_row_line(
 /// the house idiom.
 fn marker_span(sel: bool) -> Span<'static> {
     Span::styled(
-        if sel { "▸  " } else { "   " },
+        if sel { ">  " } else { "   " },
         Style::default().fg(if sel { Color::Yellow } else { Color::DarkGray }),
     )
 }

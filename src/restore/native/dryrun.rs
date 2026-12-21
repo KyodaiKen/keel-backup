@@ -180,7 +180,7 @@ pub(crate) fn render(day: &NativeDay, opts: &NativeOpts) -> Result<String> {
     }
 
     let mut out = String::new();
-    let warn = if day.complete { "" } else { "  ⚠ day marked INCOMPLETE — partial backup\n" };
+    let warn = if day.complete { "" } else { "  [!] day marked INCOMPLETE — partial backup\n" };
     out.push_str(&format!(
         "keel restore --native — plan for {}\nhost: {} · completed: {} · sources: {}{}\n",
         day.day_dir.display(),
@@ -229,11 +229,11 @@ pub(crate) fn render(day: &NativeDay, opts: &NativeOpts) -> Result<String> {
                 }
             }
             shown_method = true;
-            let mark = if preferred == Some(m) { "→" } else { " " };
+            let mark = if preferred == Some(m) { "*" } else { " " };
             let state = if !m.ok {
-                format!("✘ failed{}", m.error.as_deref().map(|e| format!(" ({e})")).unwrap_or_default())
+                format!("failed{}", m.error.as_deref().map(|e| format!(" ({e})")).unwrap_or_default())
             } else if !m.payload_present {
-                "✘ payload missing (pruned?)".to_string()
+                "payload missing (pruned?)".to_string()
             } else {
                 // Deferred engines get their increment right on the state
                 // line — the plan must not promise what this build cannot run.
@@ -242,7 +242,7 @@ pub(crate) fn render(day: &NativeDay, opts: &NativeOpts) -> Result<String> {
                     .find(|(e, _)| *e == m.engine)
                     .map(|(_, inc)| format!(" · exec: {inc}"))
                     .unwrap_or_default();
-                format!("✔ ok{deferred}")
+                format!("ok{deferred}")
             };
             out.push_str(&format!("    {mark} method: {:<11}{state}\n", m.engine));
             match (&m.payload, &m.repo) {
@@ -467,9 +467,9 @@ entries:
         let d = load_day(&dir).unwrap();
         let text = render(&d, &NativeOpts::default()).unwrap();
         assert!(text.contains("payload missing"));
-        assert!(text.contains("✘ failed (repo unreachable)"));
+        assert!(text.contains("failed (repo unreachable)"));
         // btrfs-send still preferred and restorable
-        assert!(text.contains("method: btrfs-send ✔ ok"));
+        assert!(text.contains("method: btrfs-send ok"));
         std::fs::remove_dir_all(&dir).ok();
     }
 

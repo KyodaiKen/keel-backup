@@ -437,7 +437,7 @@ pub(crate) fn run_provision(day_dir: &Path, disk: &Path, yes: bool) -> Result<()
         .unwrap_or_else(|| disk.display().to_string());
     println!();
     println!("===============================================================");
-    println!("  ⚠  THIS WILL DESTROY EVERYTHING ON  {disk:?}  ⚠");
+    println!("  [!]  THIS WILL DESTROY EVERYTHING ON  {disk:?}  [!]");
     println!("  The captured layout came from {} ({}).", spec.info.disk,
         spec.info.size_bytes.map(crate::engine::human).unwrap_or_else(|| "?".into()));
     println!("===============================================================");
@@ -509,7 +509,7 @@ pub(crate) fn run_provision(day_dir: &Path, disk: &Path, yes: bool) -> Result<()
                 }
                 let argv: Vec<&str> = mkfs.iter().map(|x| x.as_str()).collect();
                 run_must(&argv, &format!("mkfs of {}", dev.display()))?;
-                println!("  ✔ {} ({})", dev.display(), s.fstype);
+                println!("  ok {} ({})", dev.display(), s.fstype);
                 if let Some(st) = &stamp {
                     let sargv: Vec<&str> = st.iter().map(|x| x.as_str()).collect();
                     let ok = Command::new(sargv[0])
@@ -607,7 +607,7 @@ pub(crate) fn run_subvol_layout(disk: &Path, subvols: &[SubvolSpec]) -> Result<(
                 &["btrfs", "subvolume", "create", &target.display().to_string()],
                 &format!("btrfs subvolume create {name}"),
             )?;
-            println!("  ✔ subvol {name} (on {})", dev.display());
+            println!("  ok subvol {name} (on {})", dev.display());
         }
         if names.contains(&"@") {
             let list = Command::new("btrfs")
@@ -626,7 +626,7 @@ pub(crate) fn run_subvol_layout(disk: &Path, subvols: &[SubvolSpec]) -> Result<(
                         &["btrfs", "subvolume", "set-default", &oid.to_string(), &mnt.display().to_string()],
                         "btrfs subvolume set-default",
                     )?;
-                    println!("  ✔ default subvolume set to @ (ID {oid})");
+                    println!("  ok default subvolume set to @ (ID {oid})");
                 }
                 None => bail!(
                     "@ was created but `btrfs subvolume list` does not show it — cannot set the default subvolume (a btrfs root without a default does NOT boot)"

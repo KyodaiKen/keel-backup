@@ -17,7 +17,7 @@ use super::{apply_event, kill, parse_run_event, reset_run_view, SIGINT, SIGKILL}
 // ---- P8 8e.2: the restore child ---------------------------------------------
 
 /// Start a native restore as a CHILD process. Why a child and not an
-/// in-process thread: the runners print (plan render, ✔/✘/⊘ status lines)
+/// in-process thread: the runners print (plan render, ok/fail/skip status lines)
 /// and drive indicatif — both would garble the alt screen. The child owns
 /// the terminal-free work; its plain-text output streams into the backup tab
 /// here, one styled line per output line.
@@ -199,7 +199,7 @@ fn pump_restore_events(shared: Arc<Mutex<State>>, pipe: impl Read) {
             Err(_) => {
                 if let Ok(mut st) = shared.lock() {
                     st.events.push(Line::styled(
-                        format!("   ✘ restore child emitted a non-JSON line: {line}"),
+                        format!("   restore child emitted a non-JSON line: {line}"),
                         Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
                     ));
                 }
@@ -250,13 +250,16 @@ fn pump_child_output(shared: Arc<Mutex<State>>, pipe: impl Read) {
 /// prefix — anything else stays default so the plan stays readable.
 fn style_restore_line(line: &str) -> Line<'static> {
     let t = line.trim_start();
-    let style = if t.starts_with('✔') {
+    // ASCII status prefixes (Kyo 2026-12-21): the child's lines start with
+    // `ok`/`fail`/`skip`/`>` — emoji-fallback terminal fonts render the old
+    // ✔✘⊘▶ glyphs double-width and drift the whole frame right.
+    let style = if t.starts_with("ok") {
         Style::default().fg(Color::Green)
-    } else if t.starts_with('✘') || t.starts_with("Error:") {
+    } else if t.starts_with("fail") || t.starts_with("Error:") {
         Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
-    } else if t.starts_with('⊘') {
+    } else if t.starts_with("skip") {
         Style::default().fg(Color::Yellow)
-    } else if t.starts_with('▶') || t.starts_with('▸') {
+    } else if t.starts_with('>') {
         Style::default().fg(Color::Cyan)
     } else if t.starts_with("warning:") || t.starts_with("WARN") {
         Style::default().fg(Color::Yellow)
@@ -274,7 +277,7 @@ fn style_restore_line(line: &str) -> Line<'static> {
 /// exit-code principle: interrupted = PARTIAL, non-zero, NO rollback —
 /// whatever landed stays (a half-restored system is the user's call to
 /// finish or redo, not keel's to unwind). Ok = complete; anything else =
-/// errors (the per-source ✘ lines above already say which).
+/// errors (the per-source fail lines above already say which).
 pub(crate) fn finish_restore(
     st: &mut State,
     status: std::io::Result<std::process::ExitStatus>,
@@ -285,7 +288,7 @@ pub(crate) fn finish_restore(
     st.running = false;
     if interrupted {
         st.events.push(Line::styled(
-            "   ⚠ restore interrupted — PARTIAL (no rollback; whatever landed stays)".to_string(),
+            "   [!] restore interrupted — PARTIAL (no rollback; whatever landed stays)".to_string(),
             Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
         ));
         st.run_done = Some(false);
@@ -295,25 +298,25 @@ pub(crate) fn finish_restore(
     match status {
         Ok(s) if s.success() => {
             st.events
-                .push(Line::styled("   ✔ restore complete", Style::default().fg(Color::Green)));
+                .push(Line::styled("   restore complete", Style::default().fg(Color::Green)));
             st.run_done = Some(true);
-            st.msg = "restore complete ✔ — see log".into();
+            st.msg = "restore complete — see log".into();
         }
         Ok(s) => {
             st.events.push(Line::styled(
-                format!("   ✘ restore finished with errors — exit {s}"),
+                format!("   restore finished with errors — exit {s}"),
                 Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
             ));
             st.run_done = Some(false);
-            st.msg = "restore finished with errors ✘ — see log".into();
+            st.msg = "restore finished with errors — see log".into();
         }
         Err(e) => {
             st.events.push(Line::styled(
-                format!("   ✘ restore: waiting for the child failed: {e}"),
+                format!("   restore: waiting for the child failed: {e}"),
                 Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
             ));
             st.run_done = Some(false);
-            st.msg = "restore finished with errors ✘ — see log".into();
+            st.msg = "restore finished with errors — see log".into();
         }
     }
 }
@@ -324,7 +327,7 @@ pub(crate) fn finish_restore(
 fn fail_restore_log(shared: &Arc<Mutex<State>>, text: &str) {
     if let Ok(mut st) = shared.lock() {
         st.events.push(Line::styled(
-            format!("   ✘ {text}"),
+            format!("   {text}"),
             Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
         ));
         st.restore_running = false;
@@ -511,12 +514,12 @@ mod tests {
         // ratatui 0.29: `Line::styled` sets the LINE-level style (spans stay
         // default; they're patched at render time) — assert on `line.style`.
         let fg = |l: &str| style_restore_line(l).style.fg;
-        assert_eq!(fg("   ✔ root restored"), Some(Color::Green));
-        assert_eq!(fg("    ✔ ok"), Some(Color::Green), "leading space trimmed");
-        assert_eq!(fg("✘ home failed"), Some(Color::Red));
+        assert_eq!(fg("   ok root restored"), Some(Color::Green));
+        assert_eq!(fg("    ok root"), Some(Color::Green), "leading space trimmed");
+        assert_eq!(fg("fail home failed"), Some(Color::Red));
         assert_eq!(fg("Error: boom"), Some(Color::Red));
-        assert_eq!(fg("⊘ home skipped — needs root"), Some(Color::Yellow));
-        assert_eq!(fg("▶ root …"), Some(Color::Cyan));
+        assert_eq!(fg("skip home — needs root"), Some(Color::Yellow));
+        assert_eq!(fg("> root …"), Some(Color::Cyan));
         assert_eq!(fg("warning: something"), Some(Color::Yellow));
         assert_eq!(fg("note: hint-ish"), Some(Color::DarkGray));
         assert_eq!(fg("keel restore --native — plan for /x"), None, "plain stays default");

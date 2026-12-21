@@ -491,7 +491,7 @@ pub(crate) fn render_cand_builder(f: &mut Frame, fe: &FieldEditor, area: ratatui
         let sel = ii == ce.sel && !prompt_open;
         let mut spans: Vec<Span> = Vec::new();
         spans.push(Span::styled(
-            if sel { "▸  " } else { "   " },
+            if sel { ">  " } else { "   " },
             Style::default().fg(Color::Yellow),
         ));
         spans.push(Span::styled(
@@ -523,7 +523,7 @@ pub(crate) fn render_cand_builder(f: &mut Frame, fe: &FieldEditor, area: ratatui
             ));
         }
         spans.push(Span::styled(
-            "(←/→ cycle)".to_string(),
+            "(left/right cycle)".to_string(),
             Style::default().fg(Color::White),
         ));
         lines.push(Line::from(spans));
