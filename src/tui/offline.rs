@@ -330,7 +330,15 @@ fn mount_and_remap(st: &mut State, c: &OfflineSource) -> Result<()> {
             .context("offline re-seed failed to parse")?;
         (Some(sug.yaml), p)
     } else {
-        (None, remap_profile_paths(&prof, &mp, &c.disk))
+        (
+            None,
+            remap_profile_paths(
+                &prof,
+                &mp,
+                &c.disk,
+                crate::detect::which("mksquashfs").is_some(),
+            ),
+        )
     };
     let plan = crate::plan::build_plan(&pp, &remapped)
         .context("plan rebuild against the mounted source failed")?;
@@ -360,32 +368,59 @@ fn mount_and_remap(st: &mut State, c: &OfflineSource) -> Result<()> {
     Ok(())
 }
 
-/// Pure: clone the profile, prepend `mnt` to every ABSOLUTE tree source
-/// path (`/` becomes the mount point itself), and give a device-less GPT
+/// Pure: clone the profile, re-root every ABSOLUTE tree source path at
+/// `mnt` (`/` becomes the mount point itself), give a device-less GPT
 /// source the offline disk (eb158ad#B3: auto-detection resolves "/" on the
-/// LIVE host — wrong disk, and it fails outright on an overlay root). An
-/// EXPLICIT GPT device is a deliberate choice and passes through. Relative
-/// creds paths and pg/podman/systemd-state sources pass through untouched —
-/// the remap is for the live filesystem trees only.
+/// LIVE host — wrong disk, and it fails outright on an overlay root), and
+/// swap the tree methods for the read-only offline world (df2315e#B2).
+/// An EXPLICIT GPT device is a deliberate choice and passes through.
+/// Relative creds paths and pg/podman/systemd-state sources pass through
+/// untouched — the remap is for the live filesystem trees only.
 ///
 /// Kyo 1aaca6d#B2: `disk` is the picker row's WHOLE disk (passed in, not
 /// re-derived from the mountinfo — the round-trip could hand back the
 /// partition name, which fails the plan's /sys/block check).
+///
+/// Kyo df2315e#B1: a plan may ALREADY carry paths from a previous offline
+/// remap (saved after mounting) — those get the stale `/mnt/keel-offline-*`
+/// prefix REPLACED with `mnt`, not prepended onto (the old behaviour built
+/// a nonexistent nested path and the plan could not run).
+///
+/// Kyo df2315e#B2: `btrfs` leaves the method list — the ro mount can never
+/// satisfy a snapshot stream, and the btrfs PACKAGER needs one. Replaced
+/// by the seed rule: squashfs when `sqfs_ok` (mksquashfs on PATH), tar
+/// otherwise. Other methods (borg, tar, …) pass through.
 pub(crate) fn remap_profile_paths(
     prof: &profile::Profile,
     mnt: &Path,
     disk: &str,
+    sqfs_ok: bool,
 ) -> profile::Profile {
     let mut out = prof.clone();
     for s in out.sources.iter_mut() {
         match s {
-            SourceSpec::Tree { path, .. } => {
+            SourceSpec::Tree {
+                path,
+                methods,
+                ..
+            } => {
                 if path.is_absolute() {
-                    *path = if path == Path::new("/") {
-                        mnt.to_path_buf()
-                    } else {
-                        mnt.join(path.strip_prefix("/").unwrap_or(path.as_path()))
-                    };
+                    *path = remap_tree_path(path, mnt);
+                }
+                if let Some(mlist) = methods {
+                    if mlist.iter().any(|m| m.eq_ignore_ascii_case("btrfs")) {
+                        let mut kept: Vec<String> = mlist
+                            .iter()
+                            .filter(|m| !m.eq_ignore_ascii_case("btrfs"))
+                            .cloned()
+                            .collect();
+                        if kept.is_empty() {
+                            kept.push(
+                                if sqfs_ok { "squashfs" } else { "tar" }.to_string(),
+                            );
+                        }
+                        *methods = Some(kept);
+                    }
                 }
             }
             SourceSpec::Gpt { device, .. } => {
@@ -397,6 +432,27 @@ pub(crate) fn remap_profile_paths(
         }
     }
     out
+}
+
+/// Re-root ONE absolute tree path at the offline mount (df2315e#B1):
+/// `/` becomes the mount itself; a path already under a stale
+/// `/mnt/keel-offline-*` mount gets that prefix REPLACED (saved plans
+/// carry the previous remap); any other absolute path is relative to `/`.
+fn remap_tree_path(path: &Path, mnt: &Path) -> PathBuf {
+    if path == Path::new("/") {
+        return mnt.to_path_buf();
+    }
+    let s = path.to_string_lossy().into_owned();
+    const PREFIX: &str = "/mnt/keel-offline-";
+    if let Some(rest) = s.strip_prefix(PREFIX) {
+        // `rest` = `<old-disk-segment>/<in-disk path>` — or the whole old
+        // mount point when there is no separator (re-root at `mnt`).
+        return match rest.find('/') {
+            Some(i) => mnt.join(&rest[i + 1..]),
+            None => mnt.to_path_buf(),
+        };
+    }
+    mnt.join(s.strip_prefix('/').unwrap_or(s.as_str()))
 }
 
 // ---- rendering -------------------------------------------------------------------
@@ -615,7 +671,7 @@ mod tests {
             },
         ]);
         let mnt = Path::new("/mnt/keel-offline-sda2");
-        let out = remap_profile_paths(&p, mnt, "sda");
+        let out = remap_profile_paths(&p, mnt, "sda", false);
         let paths: Vec<String> = out
             .sources
             .iter()
@@ -632,11 +688,89 @@ mod tests {
         // A relative tree path (not a live-fs absolute) passes through —
         // the remap only rewrites ABSOLUTE paths.
         let p = prof_with(vec![tree("relative/path")]);
-        let out = remap_profile_paths(&p, Path::new("/mnt/x"), "sda");
+        let out = remap_profile_paths(&p, Path::new("/mnt/x"), "sda", false);
         match &out.sources[0] {
             SourceSpec::Tree { path, .. } => assert_eq!(path, Path::new("relative/path")),
             _ => unreachable!(),
         }
+    }
+
+    fn tree_methods(path: &str, methods: Vec<String>) -> SourceSpec {
+        SourceSpec::Tree {
+            active: true,
+            path: PathBuf::from(path),
+            category: "os".into(),
+            name: None,
+            methods: Some(methods),
+            excludes: Vec::new(),
+            subvolumes: crate::profile::SubvolumeSelection::All,
+            per: Vec::new(),
+        }
+    }
+
+    /// Kyo df2315e#B2: offline backups do not need snapshots — a saved plan
+    /// pinned `btrfs` (the live host's method) gets the seed-rule replacement
+    /// (squashfs when mksquashfs is on PATH, tar otherwise); other methods
+    /// pass through.
+    #[test]
+    fn remap_swaps_btrfs_method_for_offline() {
+        let p = prof_with(vec![
+            tree_methods("/", vec!["btrfs".into()]),
+            tree_methods("/home", vec!["btrfs".into(), "borg".into()]),
+            tree_methods("/etc", vec!["tar".into()]),
+        ]);
+        let out =
+            remap_profile_paths(&p, Path::new("/mnt/keel-offline-sda"), "sda", false);
+        let m: Vec<Vec<String>> = out
+            .sources
+            .iter()
+            .filter_map(|s| match s {
+                SourceSpec::Tree { methods, .. } => methods.clone(),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(m[0], vec!["tar".to_string()], "[btrfs] -> [tar] (no mksquashfs)");
+        assert_eq!(m[1], vec!["borg".to_string()], "[btrfs, borg] -> [borg]");
+        assert_eq!(m[2], vec!["tar".to_string()], "tar passes through");
+        let out2 =
+            remap_profile_paths(&p, Path::new("/mnt/keel-offline-sda"), "sda", true);
+        match &out2.sources[0] {
+            SourceSpec::Tree { methods, .. } => assert_eq!(
+                methods,
+                &Some(vec!["squashfs".to_string()]),
+                "[btrfs] -> [squashfs] (mksquashfs present)"
+            ),
+            _ => unreachable!(),
+        }
+    }
+
+    /// Kyo df2315e#B1: a saved plan carries the PREVIOUS remap — the stale
+    /// `/mnt/keel-offline-*` prefix gets REPLACED, not prepended onto (the
+    /// old behaviour built a nonexistent nested path).
+    #[test]
+    fn remap_replaces_stale_offline_prefix() {
+        let p = prof_with(vec![
+            tree("/mnt/keel-offline-sdb/home"),
+            tree("/mnt/keel-offline-sdb"),
+            tree("/var"),
+        ]);
+        let out = remap_profile_paths(&p, Path::new("/mnt/keel-offline-sda"), "sda", false);
+        let paths: Vec<String> = out
+            .sources
+            .iter()
+            .filter_map(|s| match s {
+                SourceSpec::Tree { path, .. } => Some(path.display().to_string()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            paths,
+            vec![
+                "/mnt/keel-offline-sda/home",
+                "/mnt/keel-offline-sda",
+                "/mnt/keel-offline-sda/var",
+            ]
+        );
     }
 
     #[test]

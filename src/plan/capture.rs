@@ -93,7 +93,13 @@ pub(crate) fn capture_source(
             // as designed.
             let snap_failed = matches!(&snap_res, Some(Err(_)));
             if let (true, Some(t)) = (snap_failed, it.tree.as_deref()) {
-                if crate::detect::is_btrfs_subvolume_root(t) {
+                // Kyo df2315e#B2: OFFLINE backups do not need snapshots.
+                // A READ-ONLY filesystem (the live-USB ro-mount of the
+                // backup source) can never satisfy a btrfs snapshot — and
+                // its tree is STATIC (no /proc-style live-tree hazard), so
+                // capturing it directly is safe. The guard below only
+                // matters on WRITABLE (live) filesystems.
+                if crate::detect::is_btrfs_subvolume_root(t) && !crate::detect::is_read_only(t) {
                     let e = snap_res
                         .as_ref()
                         .and_then(|r| r.as_ref().err())

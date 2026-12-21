@@ -30,6 +30,30 @@ pub fn fs_type(path: &Path) -> Option<String> {
     best.map(|(_, fs)| fs)
 }
 
+/// True when the filesystem holding `path` is mounted READ-ONLY (statvfs
+/// ST_RDONLY — authoritative, no /proc/mounts parsing edge cases).
+///
+/// Kyo df2315e#B2: the offline-source check — the live-USB ro-mount of the
+/// backup source can never satisfy a btrfs snapshot, and capturing its
+/// static tree directly is safe (no /proc-style live-tree hazard).
+pub fn is_read_only(path: &Path) -> bool {
+    let Some(s) = path.to_str() else {
+        return false;
+    };
+    let Ok(c) = std::ffi::CString::new(s) else {
+        return false;
+    };
+    // SAFETY: `c` is a valid NUL-terminated CString; `st` is a zeroed
+    // statvfs the libc call fills. Same unsafe-FFI pattern as mounts.rs.
+    unsafe {
+        let mut st: libc::statvfs = std::mem::zeroed();
+        if libc::statvfs(c.as_ptr(), &mut st) != 0 {
+            return false;
+        }
+        (st.f_flag & libc::ST_RDONLY) != 0
+    }
+}
+
 /// Locate a binary on PATH.
 pub fn which(bin: &str) -> Option<String> {
     let path = std::env::var_os("PATH")?;
