@@ -10,9 +10,16 @@
 //! eb158ad#B3: a PRISTINE live-host seed (never edited) is RE-SEEDED
 //! against the mounted disk instead of remapped — its GPT source
 //! auto-resolves to "/" (the live USB's overlay root: the build fails
-//! outright, which is why `b` did nothing). The picker also opens at
-//! startup in a live environment (on top of the greeting menu) and via
-//! the [Source] button / `o`.
+//! outright, which is why `b` did nothing).
+//!
+//! Kyo 1aaca6d#B1: the picker opens when the greeting menu's Manage/Start
+//! entries fire in a live environment (NOT at startup — that covered the
+//! menu with keys going to the invisible picker underneath), plus the
+//! [Source] button / `o` and the start-confirm `y` path.
+//! Kyo 1aaca6d#B2: the picker lists DISKS, not partitions — the plan's
+//! GPT source needs the whole disk name (a partition like nvme0n1p2
+//! fails the /sys/block check), so each row is a disk whose largest
+//! unmounted fs partition is the ro-mount target.
 
 use std::path::{Path, PathBuf};
 
@@ -31,11 +38,27 @@ use crate::tui::buttons;
 use crate::tui::modals::overlay;
 use crate::tui::state::State;
 
-/// The open offline source picker: candidate partitions (lsblk order) +
+/// One offline SOURCE (Kyo 1aaca6d#B2): a whole disk + the filesystem
+/// partition that carries it. The picker lists DISKS because the plan's
+/// GPT source needs the whole disk name — a partition (`nvme0n1p2`)
+/// fails the /sys/block check ("wrong device name?"). The disk's LARGEST
+/// unmounted fs partition is the ro-mount target (the root fs dwarfs the
+/// EFI/boot partitions).
+#[derive(Debug, Clone)]
+pub(crate) struct OfflineSource {
+    /// Whole-disk kernel name (`nvme0n1`).
+    pub(crate) disk: String,
+    /// lsblk MODEL of the disk — display only.
+    pub(crate) model: String,
+    /// The mount target: the disk's largest unmounted fs partition.
+    pub(crate) part: MountCandidate,
+}
+
+/// The open offline source picker: candidate disks (lsblk order) +
 /// the cursor.
 #[derive(Debug, Clone)]
 pub(crate) struct OfflineSourcePicker {
-    pub(crate) disks: Vec<MountCandidate>,
+    pub(crate) disks: Vec<OfflineSource>,
     pub(crate) sel: usize,
     /// The live-env reason that opened the picker (shown in the header).
     pub(crate) reason: String,
@@ -62,7 +85,7 @@ pub(crate) fn open_source_picker(st: &mut State) {
             let n = disks.len();
             st.offline_picker = Some(OfflineSourcePicker { disks, sel: 0, reason });
             st.msg = format!(
-                "live environment detected — pick the partition to back up ({n} found); Enter mounts + remaps the plan"
+                "live environment detected — pick the disk to back up ({n} found); Enter mounts its filesystem ro + remaps the plan"
             );
         }
         Ok(_) => {
@@ -74,11 +97,11 @@ pub(crate) fn open_source_picker(st: &mut State) {
     }
 }
 
-/// lsblk → unmounted real-filesystem partitions (the discovery parser —
-/// crypto/LVM/swap/mounted/loop/disk out).
-pub(crate) fn fetch_source_disks() -> Result<Vec<MountCandidate>> {
+/// lsblk → one row per disk that carries an unmounted real-filesystem
+/// partition (Kyo 1aaca6d#B2: DISKS, not partitions — see OfflineSource).
+pub(crate) fn fetch_source_disks() -> Result<Vec<OfflineSource>> {
     let out = std::process::Command::new("lsblk")
-        .args(["-b", "-P", "-o", "NAME,PATH,FSTYPE,LABEL,SIZE,MOUNTPOINT,TYPE"])
+        .args(["-b", "-P", "-o", "NAME,PATH,FSTYPE,LABEL,SIZE,MOUNTPOINT,TYPE,MODEL"])
         .output()
         .context("running lsblk")?;
     if !out.status.success() {
@@ -87,7 +110,85 @@ pub(crate) fn fetch_source_disks() -> Result<Vec<MountCandidate>> {
             String::from_utf8_lossy(&out.stderr).trim()
         );
     }
-    Ok(discover::parse_unmounted_fs(&String::from_utf8_lossy(&out.stdout)))
+    Ok(parse_offline_sources(&String::from_utf8_lossy(&out.stdout)))
+}
+
+/// Pure: lsblk -P output → the offline source rows (disks + their best
+/// partition). A disk qualifies when at least one of its partitions
+/// carries a real, unmounted filesystem (crypto/LVM/swap/mounted/loop
+/// stay out — the same SKIP_FSTYPES the discovery parser uses). Child
+/// matching: the partition name continues the disk name and the rest
+/// starts with a digit or `p` (sda → sda1, nvme0n1 → nvme0n1p2; sdaa1 is
+/// NOT sda's child). The LARGEST qualifying partition is the mount
+/// target — the root fs dwarfs the EFI/boot partitions.
+pub(crate) fn parse_offline_sources(out: &str) -> Vec<OfflineSource> {
+    use crate::restore::discover::{parse_pairs, SKIP_FSTYPES};
+    struct Row {
+        name: String,
+        path: String,
+        fstype: String,
+        label: String,
+        size: u64,
+        mount: String,
+        dtype: String,
+        model: String,
+    }
+    let rows: Vec<Row> = out
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|line| {
+            let pairs = parse_pairs(line);
+            let get = |k: &str| {
+                pairs
+                    .iter()
+                    .find(|(kk, _)| kk == k)
+                    .map(|(_, v)| v.clone())
+                    .unwrap_or_default()
+            };
+            Row {
+                name: get("NAME"),
+                path: get("PATH"),
+                fstype: get("FSTYPE"),
+                label: get("LABEL"),
+                size: get("SIZE").parse().unwrap_or(0),
+                mount: get("MOUNTPOINT"),
+                dtype: get("TYPE"),
+                model: get("MODEL"),
+            }
+        })
+        .collect();
+    let mut v: Vec<OfflineSource> = Vec::new();
+    for r in &rows {
+        if r.dtype != "disk" || r.name.is_empty() {
+            continue;
+        }
+        let best = rows
+            .iter()
+            .filter(|c| {
+                c.dtype == "part"
+                    && c.name.strip_prefix(r.name.as_str()).is_some()
+                    && c.name[r.name.len()..]
+                        .starts_with(|ch: char| ch.is_ascii_digit() || ch == 'p')
+                    && !SKIP_FSTYPES.contains(&c.fstype.as_str())
+                    && c.mount.is_empty()
+                    && !c.path.is_empty()
+            })
+            .max_by_key(|c| c.size);
+        if let Some(p) = best {
+            v.push(OfflineSource {
+                disk: r.name.clone(),
+                model: r.model.clone(),
+                part: MountCandidate {
+                    dev: std::path::PathBuf::from(&p.path),
+                    name: p.name.clone(),
+                    fstype: p.fstype.clone(),
+                    label: p.label.clone(),
+                    size_bytes: p.size,
+                },
+            });
+        }
+    }
+    v
 }
 
 pub(crate) fn offline_up(st: &mut State) {
@@ -113,7 +214,7 @@ pub(crate) fn offline_rescan(st: &mut State) {
                 p.sel = p.sel.min(n.saturating_sub(1));
                 p.disks = disks;
             }
-            st.msg = format!("rescanned — {n} partition(s)");
+            st.msg = format!("rescanned — {n} disk(s)");
         }
         Ok(_) => st.msg = "rescan found no unmounted partitions — the list is unchanged".into(),
         Err(e) => st.msg = format!("rescan failed: {e:#}"),
@@ -169,11 +270,11 @@ fn offline_mountpoint(name: &str) -> PathBuf {
     Path::new("/mnt").join(format!("keel-offline-{name}"))
 }
 
-fn mount_and_remap(st: &mut State, c: &MountCandidate) -> Result<()> {
-    let mp = offline_mountpoint(&c.name);
+fn mount_and_remap(st: &mut State, c: &OfflineSource) -> Result<()> {
+    let mp = offline_mountpoint(&c.disk);
     if mp.exists() {
         bail!(
-            "{} already exists (leftover mount point?) — clear it or pick another partition",
+            "{} already exists (leftover mount point?) — clear it or pick another disk",
             mp.display()
         );
     }
@@ -181,7 +282,7 @@ fn mount_and_remap(st: &mut State, c: &MountCandidate) -> Result<()> {
     let out = std::process::Command::new("mount")
         .arg("-o")
         .arg("ro")
-        .arg(&c.dev)
+        .arg(&c.part.dev)
         .arg(&mp)
         .output()
         .context("spawning mount")?;
@@ -189,7 +290,7 @@ fn mount_and_remap(st: &mut State, c: &MountCandidate) -> Result<()> {
         let _ = std::fs::remove_dir(&mp);
         bail!(
             "mounting {} ro: {}",
-            c.dev.display(),
+            c.part.dev.display(),
             String::from_utf8_lossy(&out.stderr).trim()
         );
     }
@@ -216,10 +317,12 @@ fn mount_and_remap(st: &mut State, c: &MountCandidate) -> Result<()> {
     // btrfs snapshots). A user-edited profile keeps the remap path — its
     // explicit choices must survive.
     let (reseeded_yaml, remapped) = if st.seeded.is_some() && !st.profile_edited {
-        let disk = crate::detect::disk_of(&c.dev.display().to_string());
+        // Kyo 1aaca6d#B2: the row IS the disk now — no disk_of() derivation
+        // (it took a bare kernel name; the full /dev/ path fell through to
+        // the partition name, which is what failed the /sys/block check).
         let seed = suggest::OfflineSeed {
             mount: mp.clone(),
-            gpt_disk: disk,
+            gpt_disk: c.disk.clone(),
         };
         let sug = suggest::generate_with(None, Some(&seed))
             .map_err(|e| anyhow!("offline re-seed failed: {e:#}"))?;
@@ -227,7 +330,7 @@ fn mount_and_remap(st: &mut State, c: &MountCandidate) -> Result<()> {
             .context("offline re-seed failed to parse")?;
         (Some(sug.yaml), p)
     } else {
-        (None, remap_profile_paths(&prof, &mp))
+        (None, remap_profile_paths(&prof, &mp, &c.disk))
     };
     let plan = crate::plan::build_plan(&pp, &remapped)
         .context("plan rebuild against the mounted source failed")?;
@@ -249,7 +352,7 @@ fn mount_and_remap(st: &mut State, c: &MountCandidate) -> Result<()> {
         st.touched.insert("sources");
     }
     st.offline_mount = Some(OfflineMount {
-        dev: c.dev.clone(),
+        dev: c.part.dev.clone(),
         mnt: mp.clone(),
     });
     // The guard moves into the held registry — it lives for the session.
@@ -264,9 +367,16 @@ fn mount_and_remap(st: &mut State, c: &MountCandidate) -> Result<()> {
 /// EXPLICIT GPT device is a deliberate choice and passes through. Relative
 /// creds paths and pg/podman/systemd-state sources pass through untouched —
 /// the remap is for the live filesystem trees only.
-pub(crate) fn remap_profile_paths(prof: &profile::Profile, mnt: &Path) -> profile::Profile {
+///
+/// Kyo 1aaca6d#B2: `disk` is the picker row's WHOLE disk (passed in, not
+/// re-derived from the mountinfo — the round-trip could hand back the
+/// partition name, which fails the plan's /sys/block check).
+pub(crate) fn remap_profile_paths(
+    prof: &profile::Profile,
+    mnt: &Path,
+    disk: &str,
+) -> profile::Profile {
     let mut out = prof.clone();
-    let offline_disk = crate::detect::disk_for_mountpoint(&mnt.display().to_string());
     for s in out.sources.iter_mut() {
         match s {
             SourceSpec::Tree { path, .. } => {
@@ -280,9 +390,7 @@ pub(crate) fn remap_profile_paths(prof: &profile::Profile, mnt: &Path) -> profil
             }
             SourceSpec::Gpt { device, .. } => {
                 if device.is_none() {
-                    if let Some(disk) = offline_disk.clone() {
-                        *device = Some(PathBuf::from(disk));
-                    }
+                    *device = Some(PathBuf::from(disk));
                 }
             }
             _ => {}
@@ -315,35 +423,50 @@ pub(crate) fn render_offline_picker(f: &mut Frame, st: &mut State, area: ratatui
     let sel_style = Style::default().bg(Color::Blue).fg(Color::White);
     for (i, d) in p.disks.iter().enumerate() {
         let base = if i == p.sel { sel_style } else { Style::default() };
-        let label = if d.label.is_empty() {
+        let size = if d.part.size_bytes > 0 {
+            format!(" · {}", human(d.part.size_bytes))
+        } else {
+            String::new()
+        };
+        let model = if d.model.is_empty() {
             String::new()
         } else {
-            format!(" · \"{}\"", d.label)
+            format!(" · {}", d.model)
         };
-        let size = if d.size_bytes > 0 {
-            format!(" · {}", human(d.size_bytes))
+        // Line 1: the DISK (Kyo 1aaca6d#B2 — rows are disks now).
+        lines.push(Line::styled(format!(" {}{}{}", d.disk, size, model), base));
+        // Line 2: the partition that will mount (the disk's largest fs).
+        let label = if d.part.label.is_empty() {
+            String::new()
+        } else {
+            format!(" \"{}\"", d.part.label)
+        };
+        let psize = if d.part.size_bytes > 0 {
+            format!(" · {}", human(d.part.size_bytes))
         } else {
             String::new()
         };
         lines.push(Line::styled(
-            format!(" {} · {}{}{}", d.name, d.fstype, label, size),
-            base,
-        ));
-        lines.push(Line::styled(
-            format!("     {}", d.dev.display()),
+            format!(
+                "     {} · {}{}{}",
+                d.part.dev.display(),
+                d.part.fstype,
+                label,
+                psize
+            ),
             if i == p.sel { sel_style } else { dim },
         ));
     }
     lines.push(Line::from(Span::raw("")));
     lines.push(Line::styled(
-        " ↑↓ move · the chosen partition mounts READ-ONLY; tree sources remap onto it",
+        " ↑↓ move · the disk's largest filesystem partition mounts READ-ONLY; tree sources remap onto it",
         dim,
     ));
 
     // Bug 3b1e608-2: buttons (keys in parallel). One flex row: 18 + 14 +
     // 18 + 2×2 gaps = 54 ≤ 60 min width.
     let btns = vec![
-        buttons::BtnSpec::new("off:mount", "Mount (enter)", None).with_hint(" (enter)"),
+        buttons::BtnSpec::new("off:mount", "Mount", None).with_hint(" (enter)"),
         buttons::BtnSpec::new("off:rescan", "Rescan", Some('r')),
         buttons::BtnSpec::new("off:cancel", "Cancel", None).with_hint(" (esc/q)"),
     ];
@@ -492,7 +615,7 @@ mod tests {
             },
         ]);
         let mnt = Path::new("/mnt/keel-offline-sda2");
-        let out = remap_profile_paths(&p, mnt);
+        let out = remap_profile_paths(&p, mnt, "sda");
         let paths: Vec<String> = out
             .sources
             .iter()
@@ -509,7 +632,7 @@ mod tests {
         // A relative tree path (not a live-fs absolute) passes through —
         // the remap only rewrites ABSOLUTE paths.
         let p = prof_with(vec![tree("relative/path")]);
-        let out = remap_profile_paths(&p, Path::new("/mnt/x"));
+        let out = remap_profile_paths(&p, Path::new("/mnt/x"), "sda");
         match &out.sources[0] {
             SourceSpec::Tree { path, .. } => assert_eq!(path, Path::new("relative/path")),
             _ => unreachable!(),
@@ -522,12 +645,16 @@ mod tests {
         let mut st = State::new(None);
         assert!(st.offline_picker.is_none());
         st.offline_picker = Some(OfflineSourcePicker {
-            disks: vec![MountCandidate {
-                dev: "/dev/sda2".into(),
-                name: "sda2".into(),
-                fstype: "ext4".into(),
-                label: "root".into(),
-                size_bytes: 1000,
+            disks: vec![OfflineSource {
+                disk: "sda".into(),
+                model: String::new(),
+                part: MountCandidate {
+                    dev: "/dev/sda2".into(),
+                    name: "sda2".into(),
+                    fstype: "ext4".into(),
+                    label: "root".into(),
+                    size_bytes: 1000,
+                },
             }],
             sel: 0,
             reason: "test".into(),
@@ -539,5 +666,40 @@ mod tests {
         assert!(st.offline_picker.is_none(), "off:cancel closes the picker");
         crate::tui::mouse::fire_command(&mut st, "off:mount");
         assert!(st.offline_picker.is_none(), "off:mount inert when closed");
+    }
+
+    /// Kyo 1aaca6d#B2 fixture: lsblk -P rows covering the edge cases —
+    /// a disk with EFI+root partitions (the LARGEST wins), a crypto-only
+    /// disk (no row), an nvme disk with one mounted partition (skipped)
+    /// and one unmounted (the target), plus loop/zram noise.
+    const FIXTURE: &str = concat!(
+        "NAME=\"sda\" PATH=\"/dev/sda\" FSTYPE=\"\" LABEL=\"\" SIZE=\"960197124096\" MOUNTPOINT=\"\" TYPE=\"disk\" MODEL=\"Samsung SSD 970 EVO Plus\"\n",
+        "NAME=\"sda1\" PATH=\"/dev/sda1\" FSTYPE=\"vfat\" LABEL=\"EFI\" SIZE=\"536870912\" MOUNTPOINT=\"\" TYPE=\"part\" MODEL=\"\"\n",
+        "NAME=\"sda2\" PATH=\"/dev/sda2\" FSTYPE=\"ext4\" LABEL=\"root\" SIZE=\"955000000000\" MOUNTPOINT=\"\" TYPE=\"part\" MODEL=\"\"\n",
+        "NAME=\"sdb\" PATH=\"/dev/sdb\" FSTYPE=\"\" LABEL=\"\" SIZE=\"500107862016\" MOUNTPOINT=\"\" TYPE=\"disk\" MODEL=\"Kingston SUV500\"\n",
+        "NAME=\"sdb1\" PATH=\"/dev/sdb1\" FSTYPE=\"crypto_LUKS\" LABEL=\"\" SIZE=\"500107862016\" MOUNTPOINT=\"\" TYPE=\"part\" MODEL=\"\"\n",
+        "NAME=\"nvme0n1\" PATH=\"/dev/nvme0n1\" FSTYPE=\"\" LABEL=\"\" SIZE=\"1000204886016\" MOUNTPOINT=\"\" TYPE=\"disk\" MODEL=\"WD Blue\"\n",
+        "NAME=\"nvme0n1p1\" PATH=\"/dev/nvme0n1p1\" FSTYPE=\"vfat\" LABEL=\"\" SIZE=\"1073741824\" MOUNTPOINT=\"/boot\" TYPE=\"part\" MODEL=\"\"\n",
+        "NAME=\"nvme0n1p2\" PATH=\"/dev/nvme0n1p2\" FSTYPE=\"btrfs\" LABEL=\"fedora\" SIZE=\"999000000000\" MOUNTPOINT=\"\" TYPE=\"part\" MODEL=\"\"\n",
+        "NAME=\"loop0\" PATH=\"/dev/loop0\" FSTYPE=\"squashfs\" LABEL=\"\" SIZE=\"1073741824\" MOUNTPOINT=\"/snap/x\" TYPE=\"loop\" MODEL=\"\"\n",
+        "NAME=\"zram0\" PATH=\"/dev/zram0\" FSTYPE=\"swap\" LABEL=\"\" SIZE=\"8589934592\" MOUNTPOINT=\"\" TYPE=\"disk\" MODEL=\"\"\n",
+    );
+
+    #[test]
+    fn parse_offline_sources_lists_disks_not_partitions() {
+        let v = parse_offline_sources(FIXTURE);
+        assert_eq!(v.len(), 2, "sda + nvme0n1 qualify; sdb (crypto-only) and zram0 (no fs part) do not");
+        assert_eq!(v[0].disk, "sda");
+        assert_eq!(v[0].model, "Samsung SSD 970 EVO Plus");
+        assert_eq!(v[0].part.name, "sda2", "the LARGEST fs partition wins (root over EFI)");
+        assert_eq!(v[0].part.fstype, "ext4");
+        assert_eq!(v[1].disk, "nvme0n1");
+        assert_eq!(v[1].part.name, "nvme0n1p2", "the mounted /boot partition is skipped");
+        assert_eq!(v[1].part.fstype, "btrfs");
+    }
+
+    #[test]
+    fn parse_offline_sources_empty_input() {
+        assert!(parse_offline_sources("").is_empty());
     }
 }

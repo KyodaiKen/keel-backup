@@ -169,7 +169,7 @@ pub(crate) struct MountCandidate {
 /// Filesystem types that must NOT be auto-mounted: encrypted (no
 /// passphrase input here), LVM/RAID members (not filesystems), swap (no
 /// dirs to scan), and anything empty.
-const SKIP_FSTYPES: &[&str] = &[
+pub(crate) const SKIP_FSTYPES: &[&str] = &[
     "", "crypto_LUKS", "Lvm2_member", "linux_raid_member", "swap", "BitLocker",
     "vfat_bios_boot",
 ];
@@ -220,7 +220,7 @@ pub(crate) fn parse_unmounted_fs(out: &str) -> Vec<MountCandidate> {
 /// One `KEY="***"` pair per entry — the lsblk `-P` format (same shape as
 /// the disk picker's parser in tui::restoretab::disks; kept local so the
 /// restore layer stays independent of the TUI module tree).
-fn parse_pairs(line: &str) -> Vec<(String, String)> {
+pub(crate) fn parse_pairs(line: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let mut rest = line;
     while let Some(pos) = rest.find('=') {
