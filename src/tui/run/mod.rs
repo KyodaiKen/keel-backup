@@ -72,15 +72,13 @@ pub fn run_app(profile_ref: Option<String>) -> Result<()> {
     // eb158ad#B3: LIVE environment (live USB / container) — the auto-seed
     // above describes the LIVE root, which is exactly what an offline
     // backup must NOT capture (its GPT source even fails to build on an
-    // overlay root → invalid plan → `b` dead-ended). Open the offline
-    // source picker RIGHT AWAY, on top of the greeting menu: picking a
-    // source re-seeds (pristine, unedited) or remaps (user-edited) the
-    // plan against the mounted disk, so `b` works immediately after. The
-    // seed itself stays — mount_and_remap decides re-seed vs remap.
-    if crate::tui::restoretab::disks::live_env_reason().is_some() {
-        let mut guard = shared.lock().expect("state lock");
-        crate::tui::offline::open_source_picker(&mut guard);
-    }
+    // overlay root → invalid plan → `b` dead-ended). The offline source
+    // picker therefore has to run before anything useful — but NOT here:
+    // Kyo 1aaca6d#B1 found the startup open covered the greeting menu
+    // (keys went to the invisible picker underneath). It now opens when
+    // the menu's Manage/Start entries fire (menu.rs `maybe_open_offline_
+    // source`) and via the `y` start-confirm path below. The seed itself
+    // stays — mount_and_remap decides re-seed vs remap.
 
     loop {
         enable_raw_mode().context("enabling raw mode (is this a terminal?)")?;

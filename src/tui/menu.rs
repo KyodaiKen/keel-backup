@@ -171,6 +171,19 @@ pub(crate) fn open(st: &mut State) {
     st.menu = Some(MenuState::new());
 }
 
+/// Kyo 1aaca6d#B1: the offline source picker opens when the menu's
+/// Manage/Start entries fire in a LIVE environment — and only when no
+/// offline source is mounted yet (re-entering a mode keeps the mount).
+/// The startup open was retired: it covered the greeting menu with keys
+/// going to the invisible picker underneath.
+fn maybe_open_offline_source(st: &mut State) {
+    if st.offline_mount.is_none()
+        && crate::tui::restoretab::disks::live_env_reason().is_some()
+    {
+        crate::tui::offline::open_source_picker(st);
+    }
+}
+
 /// Click-to-select: move the cursor to entry `idx` (no action).
 pub(crate) fn menu_select(st: &mut State, idx: usize) {
     if let Some(m) = st.menu.as_mut() {
@@ -240,6 +253,10 @@ pub(crate) fn activate_index(st: &mut State, idx: usize) {
             // first ([Switch (p)] is a button/`p` inside the view).
             st.pv_mode = crate::tui::planview::PvMode::Manage;
             st.tab = 1;
+            // Kyo 1aaca6d#B1: the offline source picker opens HERE in a
+            // live environment (not at startup — that covered the greeting
+            // menu). Both plan flows need the source mounted first.
+            maybe_open_offline_source(st);
         }
         "start" => {
             st.menu = None;
@@ -248,6 +265,7 @@ pub(crate) fn activate_index(st: &mut State, idx: usize) {
             // action lives right there (confirm + elevation on the log).
             st.pv_mode = crate::tui::planview::PvMode::Run;
             st.tab = 1;
+            maybe_open_offline_source(st);
         }
         "restore" => {
             st.menu = None;
