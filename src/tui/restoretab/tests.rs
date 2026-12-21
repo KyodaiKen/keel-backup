@@ -3,7 +3,7 @@
 //! day dirs in temp, no binaries run.
 
 use super::*;
-use super::confirm::selection_from_day;
+use super::confirm::{baremetal_capacity_block, payload_bytes, selection_from_day};
 use super::day::{force_baremetal_if_live, restore_load_day_with_probe};
 use crate::restore::native::dryrun::{SelectedSource, SelectionFile};
 use crossterm::event::KeyCode;
@@ -502,6 +502,7 @@ fn confirm_key_s_refused_in_baremetal() {
         offer_root: true,
         sudo_note: false,
         baremetal: true,
+        capacity_note: None,
     });
     assert!(matches!(restore_confirm_key(&mut s, KeyCode::Char('s')), ConfirmKeyResult::Stay));
     assert!(s.msg.contains("NEEDS root"), "{}", s.msg);
@@ -540,6 +541,7 @@ fn restore_confirm_key_decisions() {
         offer_root,
         sudo_note: false,
         baremetal: false,
+        capacity_note: None,
     };
     // root on the table (non-root user, something skipped)
     s.restore_confirm = Some(confirm(true));
@@ -923,4 +925,44 @@ fn rst_button_commands_mirror_the_keyboard() {
     crate::tui::mouse::fire_command(&mut s, "rst:bm");
     assert!(s.restore_baremetal, "rst:bm toggles bare-metal");
     std::fs::remove_dir_all(&day).ok();
+}
+
+/// Kyo 2026-12-21 (space safety net): payload_bytes sums the ACTIVE
+/// method's raw_bytes over the included sources — the original (what lands
+/// on disk) size, not the stored/stream size. MANIFEST: root's preferred
+/// method is btrfs-send (4096), home is tar (2048), creds is plain with NO
+/// raw_bytes (→ counted as unknown, not silently zero), gpt is a bare-metal
+/// item (→ excluded in bare-metal mode).
+#[test]
+fn payload_bytes_sums_active_methods() {
+    let day = synth("payload", MANIFEST, FILES);
+    let mut s = st();
+    loaded(&mut s, &day);
+    let rd = s.restore.clone().unwrap();
+    let (total, missing) = payload_bytes(&rd, true);
+    assert_eq!((total, missing), (4096 + 2048, 1), "btrfs-send + tar, creds unknown, gpt excluded");
+    // File-restore mode carries the same selection (gpt is never included —
+    // restorable() is false for bare-metal items) — same total.
+    let (total2, missing2) = payload_bytes(&rd, false);
+    assert_eq!((total2, missing2), (4096 + 2048, 1));
+    std::fs::remove_dir_all(&day).ok();
+}
+
+/// The bare-metal capacity verdict: block only on a KNOWN disk that the
+/// payload provably exceeds; an unknown disk size skips the check (fail-
+/// open — the picker already validated the disk exists).
+#[test]
+fn baremetal_capacity_verdict() {
+    assert!(
+        baremetal_capacity_block(100, Some(50)).is_some(),
+        "payload bigger than the disk must block before the wipe"
+    );
+    assert!(baremetal_capacity_block(50, Some(50)).is_none(), "exact fit passes");
+    assert!(baremetal_capacity_block(49, Some(50)).is_none());
+    assert!(
+        baremetal_capacity_block(100, None).is_none(),
+        "unknown disk size skips the check"
+    );
+    let msg = baremetal_capacity_block(100, Some(50)).unwrap();
+    assert!(msg.contains("does not fit"), "{msg}");
 }

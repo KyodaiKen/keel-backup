@@ -292,6 +292,24 @@ pub(crate) fn render_disk_picker(f: &mut Frame, st: &State, area: ratatui::layou
         ));
     }
     lines.push(Line::from(Span::raw("")));
+    // Kyo 2026-12-21 (space safety net): show what the selection will write
+    // next to the disk sizes, so an under-sized target is visible BEFORE
+    // the pick (the confirm overlay additionally refuses a provably too
+    // small disk). After the list — the scroll-window math assumes the 3
+    // header lines stay put.
+    let payload_line = match &st.restore {
+        Some(rd) => {
+            let (payload, missing) = super::confirm::payload_bytes(rd, true);
+            let unknown = if missing > 0 {
+                format!(" (at least — {missing} size(s) unknown)")
+            } else {
+                String::new()
+            };
+            format!(" payload to restore: ~{}{unknown} — must fit on the target", crate::engine::human(payload))
+        }
+        None => " payload to restore: (no day loaded — unknown)".to_string(),
+    };
+    lines.push(Line::styled(payload_line, dim));
     lines.push(Line::styled(
         " (the RUNNING system's disk is a valid target — this TUI is",
         dim,

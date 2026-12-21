@@ -33,6 +33,59 @@ pub(crate) struct RestoreConfirm {
     /// Stage (g): bare-metal flow — the render shows the wipe warning and
     /// `[s]` (run without root) is refused: the wipe NEEDS root.
     pub(crate) baremetal: bool,
+    /// Kyo 2026-12-21 (space safety net): pre-rendered capacity line shown
+    /// before the source list — bare-metal carries the target disk's size
+    /// next to the payload total, file restore carries the payload total.
+    /// None = nothing known to show (e.g. every raw_bytes missing).
+    pub(crate) capacity_note: Option<String>,
+}
+
+/// Total payload bytes the current selection will WRITE to the target:
+/// the sum of `raw_bytes` (the ORIGINAL, pre-compression size — what
+/// actually lands on the target disk, not the stored/stream size) over the
+/// active method of every included source. Mirrors `selection_from_day`'s
+/// filter exactly (included, and bare-metal items excluded in bare-metal
+/// mode). Methods whose manifest carries no `raw_bytes` contribute 0 and
+/// are counted in the returned `missing`, so the caller can say "at least".
+pub(crate) fn payload_bytes(rd: &RestoreDay, baremetal: bool) -> (u64, usize) {
+    let mut total = 0u64;
+    let mut missing = 0usize;
+    for (i, s) in rd.day.sources.iter().enumerate() {
+        if !rd.srcs[i].included || (baremetal && s.bare_metal) {
+            continue;
+        }
+        // The active method = the engine the selection carries; fall back
+        // to the source's preferred pick (empty engine string).
+        let eng = &rd.srcs[i].method;
+        let m = s
+            .methods
+            .iter()
+            .find(|m| m.engine == *eng)
+            .or_else(|| s.preferred_method());
+        match m.and_then(|m| m.raw_bytes) {
+            Some(b) => total += b,
+            None => missing += 1,
+        }
+    }
+    (total, missing)
+}
+
+/// Bare-metal capacity verdict (Kyo, 2026-12-21): `None` = the payload
+/// fits (or the disk size is unknown — the check is skipped rather than
+/// guessed); `Some(msg)` = the payload provably does NOT fit, so the
+/// restore would wipe the disk and then die mid-stream — refuse before
+/// the wipe. Pure so the decision is unit-testable without lsblk.
+pub(crate) fn baremetal_capacity_block(payload: u64, disk_size: Option<u64>) -> Option<String> {
+    let size = disk_size?;
+    if payload > size {
+        Some(format!(
+            "payload ~{} does not fit on the target disk (~{}) — the restore would fail mid-stream; pick a larger disk",
+            crate::engine::human(payload),
+            crate::engine::human(size)
+        ))
+    } else {
+        None
+    }
 }
 
 /// What one confirm-overlay keypress decided. Spawning/elevation is
@@ -185,6 +238,42 @@ pub(crate) fn restore_begin_confirm(st: &mut State) {
             .clone()
             .unwrap_or_else(|| PathBuf::from("<no disk picked>"));
         let sudo_note = sel.iter().any(|s| s.method == "borg");
+        // Kyo 2026-12-21 (space safety net): the target disk is wiped BEFORE
+        // the content lands — a payload that provably does not fit must be
+        // refused here, not after the wipe. Disk size comes from a fresh
+        // lsblk scan; a scan failure or a vanished disk skips the check
+        // (fail-open — the picker itself already validated the disk).
+        let (payload, missing) = payload_bytes(&rd, true);
+        let disk_size = st.restore_baremetal_disk.as_ref().and_then(|d| {
+            super::disks::fetch_disks()
+                .ok()?
+                .iter()
+                .find(|x| &x.path == d)
+                .map(|x| x.size_bytes)
+        });
+        if let Some(msg) = baremetal_capacity_block(payload, disk_size) {
+            st.msg = format!("⚠ {msg}");
+            return;
+        }
+        let capacity_note = match disk_size {
+            Some(size) => {
+                let pct = payload * 100 / size.max(1);
+                let unknown = if missing > 0 {
+                    format!(" (at least — {missing} size(s) unknown)")
+                } else {
+                    String::new()
+                };
+                Some(format!(
+                    " payload ~{}{unknown} → target disk ~{} ({pct}%)",
+                    crate::engine::human(payload),
+                    crate::engine::human(size)
+                ))
+            }
+            None => Some(format!(
+                " payload ~{} (target disk size unknown)",
+                crate::engine::human(payload)
+            )),
+        };
         st.restore_confirm = Some(RestoreConfirm {
             included: sel
                 .iter()
@@ -203,6 +292,7 @@ pub(crate) fn restore_begin_confirm(st: &mut State) {
             offer_root: !st.is_root,
             sudo_note,
             baremetal: true,
+            capacity_note,
         });
         st.msg = format!(
             "confirm the BARE-METAL restore — {disk:?} WILL BE WIPED — [y] elevate · [n] cancel"
@@ -245,6 +335,24 @@ pub(crate) fn restore_begin_confirm(st: &mut State) {
                 offer_root,
                 sudo_note,
                 baremetal: false,
+                capacity_note: {
+                    // Kyo 2026-12-21: informational payload total for the
+                    // file-restore flow too — the targets are existing
+                    // filesystems the user chose, so this is context, not
+                    // a gate (a live-USB statvfs of captured paths would be
+                    // meaningless anyway).
+                    let (payload, missing) = payload_bytes(&rd, false);
+                    let unknown = if missing > 0 {
+                        format!(" (at least — {missing} size(s) unknown)")
+                    } else {
+                        String::new()
+                    };
+                    Some(format!(
+                        " payload ~{}{unknown} across {} source(s)",
+                        crate::engine::human(payload),
+                        sel.len()
+                    ))
+                },
             });
             st.msg = if offer_root {
                 "confirm the restore — [y] elevate · [s] run without root · [n] cancel".into()
@@ -264,6 +372,12 @@ pub(crate) fn render_restore_confirm(f: &mut Frame, st: &State, area: ratatui::l
     let Some(c) = st.restore_confirm.as_ref() else { return; };
     let mut lines: Vec<Line> = Vec::new();
     lines.push(Line::from(Span::raw("")));
+    if let Some(note) = &c.capacity_note {
+        lines.push(Line::styled(
+            note.clone(),
+            Style::default().fg(Color::Cyan),
+        ));
+    }
     if c.baremetal {
         let red = Style::default().fg(Color::Red).add_modifier(Modifier::BOLD);
         lines.push(Line::styled(

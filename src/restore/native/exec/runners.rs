@@ -466,6 +466,12 @@ pub(super) fn run_btrfs(step: &Step, mp: &MultiProgress, ev: Option<&StepEvents>
         bail!("pipe pump thread panicked while receiving {}", art.display());
     }
     if !r_status.success() {
+        // Kyo 2026-12-21 (space safety net): a mid-stream death — the
+        // target disk filling up (ENOSPC) is the classic one — leaves a
+        // PARTIALLY received subvolume behind, and the rename below only
+        // runs on success. Clean it up before bailing so a failed restore
+        // does not litter the (wiped) target disk.
+        cleanup_partial_receive(&step.target, &before);
         bail!(
             "`btrfs receive {}` failed ({}): {}",
             step.target.display(),
@@ -598,6 +604,34 @@ fn pick_received_subvol(before: &[String], after: &[String]) -> Option<String> {
         .filter(|p| !p.contains('/'))
         .next()
         .map(String::from)
+}
+
+/// ENOSPC / mid-stream-failure cleanup (Kyo, 2026-12-21): when
+/// `btrfs receive` dies mid-stream it can leave the partially received
+/// subvolume on the target. Identify it the SAME way the rename does
+/// (diff the subvol list, first new top-level entry) and delete it —
+/// best-effort, never abort a (already failed) restore over the cleanup.
+fn cleanup_partial_receive(target: &Path, before: &[String]) {
+    let after = subvol_list(target);
+    let Some(left) = pick_received_subvol(before, &after) else {
+        return;
+    };
+    let path = target.join(&left);
+    match Command::new("btrfs")
+        .args(["subvolume", "delete"])
+        .arg(&path)
+        .stderr(Stdio::piped())
+        .output()
+    {
+        Ok(out) if out.status.success() => {
+            eprintln!("  cleaned up the partial receive: deleted {path:?}");
+        }
+        Ok(out) => eprintln!(
+            "  WARN: partial subvolume {path:?} kept (delete failed: {})",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ),
+        Err(e) => eprintln!("  WARN: partial subvolume {path:?} kept ({e})"),
+    }
 }
 
 /// `borg extract <repo>::<archive>` with cwd = target. borg extract has NO

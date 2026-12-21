@@ -151,6 +151,15 @@ pub fn run(plan: &Plan, profile: &Profile, ev: &EventArc, dry_run: bool) -> Resu
     // frozen. Per-source preflight below reuses these results.
     let sizing = size_all_sources(plan, profile, ev);
 
+    // Space preflight (Kyo, 2026-12-21): compare the run's total estimate
+    // against the destination's free space NOW. Soft warning only (see
+    // `space_warning`) — the min_free profile gate above stays the hard one.
+    let est_total: u64 = sizing.values().filter_map(|pf| pf.total).sum();
+    let est_known = sizing.values().any(|pf| pf.total.is_some());
+    if let Some(w) = space_warning(est_known.then_some(est_total), free_bytes(&mp)) {
+        emit(ev, &RunEvent::Note(format!("⚠ {w}")));
+    }
+
     // ---- sources --------------------------------------------------------
     let mut manifest = crate::manifest::RunManifest::new(plan, profile);
     let mut state = RunState::default();
@@ -263,6 +272,17 @@ pub fn run(plan: &Plan, profile: &Profile, ev: &EventArc, dry_run: bool) -> Resu
             Some(pf) => pf.nested_targets.clone(),
             None => source_preflight(it, plan, profile, src, ev).nested_targets,
         };
+
+        // Mid-run space re-check (Kyo, 2026-12-21): free space can drop DURING
+        // the run (another writer, a borg repo that grew since sizing). Same
+        // soft warning, this source's estimate vs. the space RIGHT NOW — the
+        // start-of-run check above cannot catch that.
+        if let Some(w) = space_warning(
+            sizing.get(&it.idx).and_then(|pf| pf.total),
+            free_bytes(&mp),
+        ) {
+            emit(ev, &RunEvent::Note(format!("⚠ source #{}: {w}", it.idx)));
+        }
 
         // Cumulative raw bytes across this source's streams — every method,
         // base + nested: each stream's on_progress reports from 0, the
@@ -439,6 +459,30 @@ pub fn run(plan: &Plan, profile: &Profile, ev: &EventArc, dry_run: bool) -> Resu
 /// loop only needs the nested targets from the cache.
 pub(crate) struct SourcePreflight {
     pub(crate) nested_targets: Vec<crate::subvol::SendTargetResolved>,
+    /// Kyo 2026-12-21 (space safety net): this source's upfront size
+    /// estimate (the `SourceTotal` the sizing pass emitted) — the per-source
+    /// and run-total space warnings compare against it. None = nothing to
+    /// size (kind source without a tree).
+    pub(crate) total: Option<u64>,
+}
+
+/// Pure space-warning decision (Kyo, 2026-12-21 — unit-testable without a
+/// small filesystem): `Some(msg)` when the size estimate exceeds the known
+/// free destination space. `None` when either side is unknown (nothing to
+/// compare) or the estimate fits. SOFT by design: borg's stored bytes sit
+/// well below the raw estimate (dedup + compression), so exceeding the
+/// estimate does NOT prove ENOSPC — this warns, it never bails.
+pub(crate) fn space_warning(estimate: Option<u64>, free: Option<u64>) -> Option<String> {
+    let (est, fr) = (estimate?, free?);
+    if est > fr {
+        Some(format!(
+            "size estimate ({}) exceeds free destination space ({}) — the run may fail with ENOSPC",
+            engine::human(est),
+            engine::human(fr)
+        ))
+    } else {
+        None
+    }
 }
 
 /// Upfront sizing pass (field-test 2026-12-17 Bug#1): estimate EVERY source
@@ -467,6 +511,7 @@ fn size_all_sources(
             None => {
                 let pf = SourcePreflight {
                     nested_targets: Vec::new(),
+                    total: None,
                 };
                 emit(ev, &RunEvent::SourceTotal { idx: it.idx, total: None });
                 pf
@@ -697,5 +742,28 @@ fn source_preflight(
     }
     let total = if est > 0 { Some(est) } else { None };
     emit(ev, &RunEvent::SourceTotal { idx: it.idx, total });
-    SourcePreflight { nested_targets }
+    SourcePreflight { nested_targets, total }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::space_warning;
+
+    /// Kyo 2026-12-21 (space safety net): the soft warning fires only when
+    /// BOTH sides are known and the estimate exceeds the free space — an
+    /// unknown side (kind source, failed statvfs) never warns.
+    #[test]
+    fn space_warning_fires_only_on_known_overflow() {
+        assert!(space_warning(Some(100), Some(50)).is_some());
+        assert!(
+            space_warning(Some(50), Some(50)).is_none(),
+            "exact fit passes"
+        );
+        assert!(space_warning(Some(49), Some(50)).is_none());
+        assert!(space_warning(None, Some(50)).is_none(), "unknown estimate skips");
+        assert!(space_warning(Some(100), None).is_none(), "unknown free skips");
+        assert!(space_warning(None, None).is_none());
+        let msg = space_warning(Some(100), Some(50)).unwrap();
+        assert!(msg.contains("ENOSPC"), "{msg}");
+    }
 }
