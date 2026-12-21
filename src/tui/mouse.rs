@@ -179,6 +179,47 @@ pub(crate) fn fire_command(st: &mut State, cmd: &str) {
         }
         return;
     }
+    // Kyo 2026-12-21: the destination picker's OWN buttons fire while it
+    // is open (same guard shape as the scan:/off: blocks); rows click-select
+    // via PickDevice. `save` only runs when the stamp SUCCEEDED — a failed
+    // stamp (nothing stable to stamp) keeps the picker open and must not
+    // silently save the untouched profile.
+    if let Some(verb) = cmd.strip_prefix("pick:") {
+        if st.picker.is_none() {
+            return;
+        }
+        match verb {
+            "stamp" => crate::tui::profiles::picker_stamp(st),
+            "save" => {
+                crate::tui::profiles::picker_stamp(st);
+                if st.picker.is_none() {
+                    crate::tui::profile_save::save_profile(st);
+                }
+            }
+            "cancel" => {
+                st.picker = None;
+                st.msg = "destination picker closed".into();
+            }
+            _ => {}
+        }
+        return;
+    }
+    // Kyo 2026-12-21: the profile switcher's OWN buttons fire while it is
+    // open (same guard shape); rows click-select via ProfileEntry.
+    if let Some(verb) = cmd.strip_prefix("sw:") {
+        if st.switcher.is_none() {
+            return;
+        }
+        match verb {
+            "load" => crate::tui::profiles::switch_to_profile(st),
+            "cancel" => {
+                st.switcher = None;
+                st.msg = "profile switcher closed".into();
+            }
+            _ => {}
+        }
+        return;
+    }
     // eb158ad#B2: the bare-metal disk picker's OWN buttons fire while it
     // is open (same guard shape as the scan:/off: blocks); rows click-select
     // via DiskEntry.

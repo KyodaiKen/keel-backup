@@ -118,6 +118,16 @@ pub(crate) fn key_picker(st: &mut State, ev: KeyEvent) -> bool {
         KeyCode::Enter | KeyCode::Char('\r') | KeyCode::Char('\n') => {
             picker_stamp(st)
         }
+        // Kyo 2026-12-21: `s` = stamp AND save — the header always promised
+        // it, but the catch-all arm used to swallow the key with a hint
+        // instead. Save runs only when the stamp succeeded (a failed stamp
+        // keeps the picker open).
+        KeyCode::Char('s') | KeyCode::Char('S') => {
+            picker_stamp(st);
+            if st.picker.is_none() {
+                crate::tui::profile_save::save_profile(st);
+            }
+        }
         KeyCode::Char('q') | KeyCode::Char('Q') | KeyCode::Esc => {
             st.picker = None;
             st.msg = "destination picker closed".into();
