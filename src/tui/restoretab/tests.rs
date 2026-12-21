@@ -307,6 +307,52 @@ fn day_load_rejects_and_accepts() {
     std::fs::remove_dir_all(&day).ok();
 }
 
+/// Bug 3b1e608-4: browse on a METHOD row implies the parent source +
+/// the clicked method — the old "b works on a source row (not a method
+/// row)" refusal is gone. Both cases below refuse LATER (hermetic — no
+/// mount is attempted on a refusal).
+#[test]
+fn browse_from_method_row_implies_source() {
+    let day = synth("rstbrowse", MANIFEST, FILES);
+    let mut s = st();
+    loaded(&mut s, &day);
+    let rows = restore_rows(s.restore.as_ref().unwrap());
+    // root's tar method row -> implies source root + engine tar.
+    let tar_row = rows
+        .iter()
+        .position(|r| {
+            matches!(r, RestoreRow::Method { idx: 0, engine, .. } if engine.as_str() == "tar")
+        })
+        .expect("root tar row");
+    restore_select(&mut s, tar_row);
+    crate::tui::restoretab::browse::restore_begin_browse(&mut s);
+    assert!(s.browse.is_none());
+    assert!(
+        s.msg.contains("browse needs the borg method"),
+        "expected the borg-method refusal, got: {}",
+        s.msg
+    );
+    assert!(s.msg.contains("'root' uses 'tar'"), "{}", s.msg);
+    // root's borg method row -> implies source root + engine borg; the
+    // method FAILED at backup (not restorable) -> the restorable
+    // refusal, not a row-type refusal.
+    let borg_row = rows
+        .iter()
+        .position(|r| {
+            matches!(r, RestoreRow::Method { idx: 0, engine, .. } if engine.as_str() == "borg")
+        })
+        .expect("root borg row");
+    restore_select(&mut s, borg_row);
+    crate::tui::restoretab::browse::restore_begin_browse(&mut s);
+    assert!(s.browse.is_none());
+    assert!(
+        s.msg.contains("no restorable 'borg' method"),
+        "expected the restorable refusal, got: {}",
+        s.msg
+    );
+    std::fs::remove_dir_all(&day).ok();
+}
+
 /// Bug 3b1e608-3: the mouse click helpers — `restore_select` moves the
 /// cursor (out-of-range clicks no-op); `restore_click_toggle` selects
 /// AND flips the include (the planview's click-toggle contract).

@@ -142,9 +142,12 @@ pub(crate) fn browse_mount_point(source: &str) -> PathBuf {
     std::env::temp_dir().join(format!("keel-browse-{safe}-{}", ts_utc()))
 }
 
-/// `b` on the restore tab: mount the source's ACTIVE borg archive and open
-/// the overlay. Every refusal lands in `st.msg` — nothing is mounted on a
-/// refusal, and an existing browse is never stacked.
+/// `b` on the restore tab: mount the source's borg archive and open the
+/// overlay. Bug 3b1e608-4 (Kyo): the source is IMPLIED from the cursor —
+/// a METHOD row browses through its PARENT source using THAT method (not
+/// the active one); a source row uses its active method. Every refusal
+/// lands in `st.msg` — nothing is mounted on a refusal, and an existing
+/// browse is never stacked.
 pub(crate) fn restore_begin_browse(st: &mut State) {
     if st.browse.is_some() {
         st.msg = "already browsing — close it first (q)".into();
@@ -154,12 +157,19 @@ pub(crate) fn restore_begin_browse(st: &mut State) {
         st.msg = "no day loaded — press d first".into();
         return;
     };
-    let Some(idx) = rd.source_at_sel() else {
-        st.msg = "b works on a source row (not a method row)".into();
-        return;
+    // The cursor row decides: a method row carries its parent source idx
+    // + the clicked engine; a source row falls back to its active method.
+    let (idx, active) = match rd.method_at_sel() {
+        Some((idx, engine)) => (idx, engine),
+        None => match rd.source_at_sel() {
+            Some(idx) => (idx, rd.srcs[idx].method.clone()),
+            None => {
+                st.msg = "b needs a loaded day".into();
+                return;
+            }
+        },
     };
     let src = &rd.day.sources[idx];
-    let active = rd.srcs[idx].method.clone();
     let Some(m) = src.methods.iter().find(|m| m.engine == active && m.restorable()) else {
         st.msg = format!("source '{}' has no restorable '{active}' method to browse", src.name);
         return;
@@ -483,12 +493,17 @@ entries:
         let mut s = st();
         load(&mut s, &day);
 
-        // Cursor on a METHOD row → refuse (source rows only).
+        // Cursor on a METHOD row → bug 3b1e608-4: the source is IMPLIED
+        // from the row (parent source + the clicked method) — the old
+        // row-type refusal is gone. Where the flow lands depends on the
+        // method state (restorable borg → the passphrase/mount gate;
+        // else a later refusal). Either way: nothing opens, and it is
+        // NOT the retired refusal.
         restore_down(&mut s); // row 0 = source home, row 1 = method borg
         assert!(s.restore.as_ref().unwrap().source_at_sel().is_none());
         restore_begin_browse(&mut s);
         assert!(s.browse.is_none());
-        assert!(s.msg.contains("source row"), "{}", s.msg);
+        assert!(!s.msg.contains("source row"), "retired refusal still present: {}", s.msg);
 
         // `work` = tar source → "needs the borg method".
         cursor_to_source(&mut s, 1);
