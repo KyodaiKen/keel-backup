@@ -3,6 +3,11 @@
 //! day dirs in temp, no binaries run.
 
 use super::*;
+use super::confirm::selection_from_day;
+use super::day::{force_baremetal_if_live, restore_load_day_with_probe};
+use crate::restore::native::dryrun::{SelectedSource, SelectionFile};
+use crossterm::event::KeyCode;
+use ratatui::text::Line;
 use std::path::Path;
 
 use crate::tui::state::State;
