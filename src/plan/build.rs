@@ -5,10 +5,11 @@ use std::path::Path;
 
 use anyhow::{bail, Result};
 
-use crate::detect::{hostname, which};
+use crate::detect::which;
 use crate::engine;
 use crate::profile::{Destination, DestinationCandidate, Profile, SourceSpec};
 
+use super::support::day_dir_for;
 use super::types::{Method, MethodKind, Plan, PlanItem};
 
 /// Build the plan. No side effects (reads profile + /proc only).
@@ -224,19 +225,10 @@ pub fn build_plan(profile_path: &Path, profile: &Profile) -> Result<Plan> {
             profile.name
         );
     }
-    let host = hostname();
-    let date = engine::date_local();
-    let backups_dir = if profile.destination.backups_dir.is_empty() {
-        "backups"
-    } else {
-        &profile.destination.backups_dir
-    };
-    let day_dir = profile
-        .destination
-        .mount_point
-        .join(backups_dir)
-        .join(&date)
-        .join(&host);
+    // Single source of truth (support::day_dir_for) — `plan::run`
+    // recomputes it AFTER mount_destination may have adopted a different
+    // mount point (UX1 fix, 2026-12-22).
+    let day_dir = day_dir_for(&profile.destination);
 
     let borg_cfg = profile.methods.borg.as_ref();
 
@@ -491,7 +483,7 @@ pub fn build_plan(profile_path: &Path, profile: &Profile) -> Result<Plan> {
     })
 }
 
-fn describe_destination(d: &Destination) -> String {
+pub(crate) fn describe_destination(d: &Destination) -> String {
     let cands: Vec<String> = d
         .candidates
         .iter()

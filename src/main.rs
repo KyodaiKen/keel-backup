@@ -381,7 +381,7 @@ fn cmd_run(profile_ref: Option<&str>, dry_run: bool, yes: bool, json_events: boo
         Some(lock)
     };
 
-    let p = match plan::build_plan(&pp, &prof) {
+    let mut p = match plan::build_plan(&pp, &prof) {
         Ok(p) => p,
         Err(e) => {
             if let Ok(mut l) = runlog.lock() {
@@ -405,7 +405,7 @@ fn cmd_run(profile_ref: Option<&str>, dry_run: bool, yes: bool, json_events: boo
             }
         }));
         let sink = runlog::wrap(sink, runlog.clone());
-        let r = plan::run(&p, &mut prof, &sink, dry_run);
+        let r = plan::run(&mut p, &mut prof, &sink, dry_run);
         if let Err(e) = &r {
             if let Ok(mut l) = runlog.lock() {
                 l.note(&format!("RUN FAILED: {e:#}"));
@@ -720,7 +720,7 @@ fn cmd_run(profile_ref: Option<&str>, dry_run: bool, yes: bool, json_events: boo
     }));
 
     let sink = runlog::wrap(sink, runlog.clone());
-    let res = plan::run(&p, &mut prof, &sink, dry_run);
+    let res = plan::run(&mut p, &mut prof, &sink, dry_run);
     if let Err(e) = &res {
         if let Ok(mut l) = runlog.lock() {
             l.note(&format!("RUN FAILED: {e:#}"));

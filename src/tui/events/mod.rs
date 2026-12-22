@@ -158,7 +158,7 @@ pub(crate) fn spawn_run(shared: Arc<Mutex<State>>) -> Result<()> {
         let st = shared.lock().expect("state lock");
         st.profile.clone().ok_or_else(|| anyhow!("no profile loaded — see the plan tab"))? 
     };
-    let p = {
+    let mut p = {
         let st = shared.lock().expect("state lock");
         st.plan.clone().ok_or_else(|| anyhow!("no plan (source check failed) — see the plan tab"))?
     };
@@ -183,7 +183,7 @@ pub(crate) fn spawn_run(shared: Arc<Mutex<State>>) -> Result<()> {
         // run failing before the first event (e.g. the root check) ended
         // with "run finished with errors — see log" over an EMPTY log.
         // Capture it; finish_run renders the full context chain.
-        let result = plan::run(&p, &mut prof, &ev, false);
+        let result = plan::run(&mut p, &mut prof, &ev, false);
         if let Err(e) = &result {
             if let Ok(mut l) = runlog.lock() {
                 l.note(&format!("RUN FAILED: {e:#}"));

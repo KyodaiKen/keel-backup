@@ -12,7 +12,7 @@ use crate::profile::{Profile, SourceSpec};
 
 use super::capture::{capture_source, spec_kind, Capture};
 use super::methods::run_methods;
-use super::support::{describe_method, engine_label, mount_destination, nested_send_targets, prune_old, seal_artifacts, sh, sudo_owner, write_restore_script};
+use super::support::{day_dir_for, describe_method, engine_label, mount_destination, nested_send_targets, prune_old, seal_artifacts, sh, sudo_owner, write_restore_script};
 use super::types::{emit, EventArc, MethodKind, Plan, PlanItem, RunEvent};
 
 /// Cumulative bytes moved by ONE source's streams — the run-total bar's
@@ -34,7 +34,7 @@ pub(crate) struct RunState {
     pub(crate) borg_bootstrapped: bool,
 }
 
-pub fn run(plan: &Plan, profile: &mut Profile, ev: &EventArc, dry_run: bool) -> Result<()> {
+pub fn run(plan: &mut Plan, profile: &mut Profile, ev: &EventArc, dry_run: bool) -> Result<()> {
     if euid() != 0 {
         bail!(
             "keel needs root (snapshots, mounting, umount) — re-run as: sudo keel run{}",
@@ -77,6 +77,16 @@ pub fn run(plan: &Plan, profile: &mut Profile, ev: &EventArc, dry_run: bool) -> 
     // mount_destination can rewrite `mount_point`, so read it AFTER the call.
     let mounted = mount_destination(&mut profile.destination, ev)?;
     let mp = profile.destination.mount_point.clone();
+
+    // UX1 fix (Kyo 2026-12-22 offline field test): day_dir and the
+    // destination description were frozen at BUILD time from the mount
+    // point that existed THEN. If mount_destination adopted an existing
+    // mount at a DIFFERENT target, every write would land in the stale
+    // path — the offline run wrote its payloads into the live env's
+    // overlay at /mnt/backup and lost them on reboot (SSD had no day
+    // dir at all). Recompute both from the post-adoption mount point.
+    plan.day_dir = day_dir_for(&profile.destination);
+    plan.destination = super::build::describe_destination(&profile.destination);
 
     // Write test: prove writability BEFORE any snapshot exists.
     let probe = mp.join(format!(".keel-write-test-{}", std::process::id()));

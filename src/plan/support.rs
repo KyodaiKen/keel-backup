@@ -10,6 +10,25 @@ use crate::profile::{Destination, DestinationCandidate, Profile};
 
 use super::types::{emit, EventArc, Method, MethodKind, Plan, RunEvent};
 
+/// day_dir = `<mount_point>/<backups_dir>/<date>/<host>` — the ONE source of
+/// truth, shared by plan build (initial value) and the run pipeline.
+/// UX1 fix (Kyo 2026-12-22 offline field test): `mount_destination` may
+/// REWRITE `dest.mount_point` (adopted an existing mount at a different
+/// target), so `run` recomputes the day dir AFTER that call — otherwise the
+/// payloads land in the stale path (the live env's overlay) and are lost on
+/// reboot. Pure fn of the destination + clock, so build and run stay in sync.
+pub(crate) fn day_dir_for(dest: &Destination) -> PathBuf {
+    let backups_dir = if dest.backups_dir.is_empty() {
+        "backups"
+    } else {
+        &dest.backups_dir
+    };
+    dest.mount_point
+        .join(backups_dir)
+        .join(&crate::engine::date_local())
+        .join(&hostname())
+}
+
 /// Generate RESTORE.sh for a finished day dir. Part of the backup session:
 /// a dead machine cannot run `keel restore`, so the offline script is made
 /// while the source still works. #15 (2026-12-13): the gate was relaxed — a
@@ -376,8 +395,12 @@ pub(crate) fn mount_destination(dest: &mut Destination, ev: &EventArc) -> Result
                     let tpath = Path::new(t);
                     // UX1: adopt the existing mount when it is writable and
                     // verifiably NOT the root filesystem — the write target
-                    // simply becomes `t` (day_dir is built from mount_point
-                    // AFTER this call, so callers pick the new value up).
+                    // becomes `t`. NOTE: callers that already built a Plan
+                    // (day_dir frozen at build time) MUST recompute it from
+                    // the rewritten mount_point — `plan::run` does exactly
+                    // that via `day_dir_for` (2026-12-22 offline field test:
+                    // without the recompute the payloads went to the stale
+                    // /mnt/backup on the live overlay and vanished on reboot).
                     if is_writable_dir(tpath)
                         && matches!(root_fs_verdict(tpath), RootFsVerdict::Ok)
                     {
@@ -674,6 +697,40 @@ mod tests {
         // fine; what matters is the directory was created first.
         assert!(r.is_err(), "a bogus UUID must still fail to mount");
         std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn day_dir_for_follows_rewritten_mount_point() {
+        // UX1 fix (Kyo 2026-12-22 offline field test): mount_destination
+        // can ADOPT an existing mount at a different target and rewrite
+        // `dest.mount_point`. The day dir must follow the REWRITTEN value —
+        // the old flow froze it at build time and the offline run wrote its
+        // payloads into the live env's overlay (lost on reboot).
+        let mut dest = Destination {
+            candidates: vec![],
+            mount_point: "/mnt/backup".into(),
+            backups_dir: "backups".into(),
+            min_free: None,
+        };
+        let stale = day_dir_for(&dest);
+        assert!(stale.starts_with("/mnt/backup/backups/"));
+        // Simulate the adoption: mount_point rewritten to the live mount.
+        dest.mount_point = "/run/media/liveuser/Borg4TLexar".into();
+        let fresh = day_dir_for(&dest);
+        assert!(
+            fresh.starts_with("/run/media/liveuser/Borg4TLexar/backups/"),
+            "day_dir must follow the adopted mount point, got {}",
+            fresh.display()
+        );
+        // Same layout otherwise: <mp>/<backups_dir>/<date>/<host>.
+        let host = crate::detect::hostname();
+        assert_eq!(fresh.file_name().unwrap(), host.as_str());
+        assert_eq!(fresh.parent().unwrap().parent().unwrap(), Path::new("/run/media/liveuser/Borg4TLexar/backups"));
+        // backups_dir is honoured (custom name + empty-string default).
+        dest.backups_dir = "dd".into();
+        assert!(day_dir_for(&dest).starts_with("/run/media/liveuser/Borg4TLexar/dd/"));
+        dest.backups_dir = String::new();
+        assert!(day_dir_for(&dest).starts_with("/run/media/liveuser/Borg4TLexar/backups/"));
     }
 
     #[test]
