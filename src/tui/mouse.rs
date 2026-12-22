@@ -369,13 +369,15 @@ pub(crate) fn fire_command(st: &mut State, cmd: &str) {
                     st.restore_baremetal = true;
                     st.restore_baremetal_disk = None;
                     st.restore_baremetal_armed = false;
-                    crate::tui::restoretab::disks::open_disk_picker(st);
+                    // Kyo 12-22#B3: change-disk pick just applies the disk.
+                    crate::tui::restoretab::disks::open_disk_picker(st, false);
                 }
             }
             "start" => {
                 if !st.restore_running {
                     if st.restore_baremetal && st.restore_baremetal_disk.is_none() {
-                        crate::tui::restoretab::disks::open_disk_picker(st);
+                        // Kyo 12-22#B3: START-path picker — pick opens ERASE.
+                        crate::tui::restoretab::disks::open_disk_picker(st, true);
                     } else if st.restore_baremetal && !st.restore_baremetal_armed {
                         // Kyo df2315e#B5: ERASE arming on the START path.
                         crate::tui::restoretab::disks::open_erase_prompt(st);

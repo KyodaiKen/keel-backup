@@ -795,7 +795,9 @@ pub(crate) fn key_restore_tab(st: &mut State, ev: KeyEvent) -> bool {
         KeyCode::Enter | KeyCode::Char('\r') | KeyCode::Char('\n') => {
             if st.restore_baremetal {
                 if st.restore_baremetal_disk.is_none() {
-                    open_disk_picker(st);
+                    // Kyo 12-22#B3: START-path picker — a pick leads
+                    // straight into the ERASE prompt.
+                    open_disk_picker(st, true);
                 } else if !st.restore_baremetal_armed {
                     // Kyo df2315e#B5: the ERASE arming belongs to the START
                     // path — picking/changing the disk never opens it.
@@ -818,7 +820,7 @@ pub(crate) fn key_restore_tab(st: &mut State, ev: KeyEvent) -> bool {
             st.restore_baremetal = true;
             st.restore_baremetal_disk = None;
             st.restore_baremetal_armed = false;
-            open_disk_picker(st);
+            open_disk_picker(st, false);
             true
         }
         _ => false,
