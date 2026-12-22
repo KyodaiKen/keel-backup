@@ -93,6 +93,12 @@ pub(crate) fn open_source_picker(st: &mut State) {
         }
         Err(e) => {
             st.msg = format!("offline source scan failed: {e:#}");
+            offline_err_dialog(
+                st,
+                "offline source scan failed",
+                &e,
+                "No disk was scanned — the picker stays closed; retry (y) or mount the source's partition manually.",
+            );
         }
     }
 }
@@ -217,7 +223,15 @@ pub(crate) fn offline_rescan(st: &mut State) {
             st.msg = format!("rescanned — {n} disk(s)");
         }
         Ok(_) => st.msg = "rescan found no unmounted partitions — the list is unchanged".into(),
-        Err(e) => st.msg = format!("rescan failed: {e:#}"),
+        Err(e) => {
+            st.msg = format!("rescan failed: {e:#}");
+            offline_err_dialog(
+                st,
+                "rescan failed",
+                &e,
+                "The picker stays open with the previous list — retry (r) or cancel (esc/q).",
+            );
+        }
     }
 }
 
@@ -226,6 +240,21 @@ pub(crate) fn offline_rescan(st: &mut State) {
 pub(crate) fn offline_close(st: &mut State) {
     st.offline_picker = None;
     st.msg = "offline source picker closed — y reopens it, n cancels the start".into();
+}
+
+/// Kyo 2026-12-22: an error during an overlay operation must surface as a
+/// modal ON TOP of the open overlay — a status-bar line under the picker
+/// is easy to miss. The dialog registers its rect with the click guard
+/// like every other modal; OK (or Esc) closes it and the overlay
+/// underneath stays open, as the message promises.
+fn offline_err_dialog(st: &mut State, title: &str, e: &anyhow::Error, hint: &str) {
+    let mut body: Vec<String> = crate::tui::render::wrap(&format!("{e:#}"), 84);
+    body.push(String::new());
+    body.push(hint.to_string());
+    crate::tui::dialogs::open(
+        st,
+        crate::tui::dialogs::DialogState::confirm(title, &body, &[("OK", "close")]),
+    );
 }
 
 /// Enter: mount the picked partition read-only, remap the plan's tree
@@ -257,6 +286,12 @@ pub(crate) fn offline_pick_enter(st: &mut State) {
         }
         Err(e) => {
             st.msg = format!("offline source failed: {e:#} — picker stays open");
+            offline_err_dialog(
+                st,
+                "offline source failed",
+                &e,
+                "The picker stays open — fix the problem, pick another disk, or cancel (esc/q).",
+            );
         }
     }
 }
@@ -344,6 +379,7 @@ fn mount_and_remap(st: &mut State, c: &OfflineSource) -> Result<Option<String>> 
     // failed with "no restorable OS capture" (Kyo 2026-12-22).
     apply_offline_manifest_identity(&mut plan, &mp, root_subvol.as_deref(), top_level);
     st.plan = Some(plan);
+    st.plan_err = None; // the rebuilt plan is good — no stale banner
     // The in-memory profile follows the plan — every edit path rebuilds
     // the plan from `st.profile`, so a stale (live-root) profile here
     // would silently undo the remap on the next edit.
@@ -443,13 +479,19 @@ fn mount_offline_source(dev: &Path, mp: &Path) -> Result<(Option<String>, bool, 
         return Ok((None, true, None));
     }
     // Default subvolume != top level → switch to `subvolid=5`. In-place
-    // remount first (no unmount window), then umount+mount; if both fail,
-    // restore the plain mount and degrade.
-    if ok(&mount_cmd("remount,subvolid=5").output()) {
+    // remount first (no unmount window), then umount+mount. EVERY success
+    // is VERIFIED with a fresh findmnt (Kyo 2026-12-22 field report: a
+    // switch that exited 0 but left the plain view behind made the re-seed
+    // claim a top-level mount whose `@` directory did not exist — the plan
+    // build then failed on the phantom `<mount>/@` path). Only a verified
+    // subvolid=5 counts as top level; anything else falls through to the
+    // next attempt, and the final plain restore degrades honestly (the
+    // warning names what the mount actually shows).
+    if mount_switch_verified(&mount_cmd("remount,subvolid=5").output(), mp) {
         return Ok((subvol, true, None));
     }
     let _ = std::process::Command::new("umount").arg(mp).output();
-    if ok(&mount_cmd("subvolid=5").output()) {
+    if mount_switch_verified(&mount_cmd("subvolid=5").output(), mp) {
         return Ok((subvol, true, None));
     }
     if !ok(&mount_cmd("").output()) {
@@ -458,13 +500,41 @@ fn mount_offline_source(dev: &Path, mp: &Path) -> Result<(Option<String>, bool, 
             dev.display()
         );
     }
+    let seen = mounted_subvolid(mp).unwrap_or_else(|| "?".to_string());
     Ok((
         subvol,
         false,
         Some(format!(
-            "could not mount the btrfs top level (subvolid=5) — only the default subvolume is visible; sibling subvolumes may be missing from the plan"
+            "could not mount the btrfs top level (subvolid=5) — the mount still shows subvolid={seen}; only the default subvolume is visible; sibling subvolumes may be missing from the plan"
         )),
     ))
+}
+
+/// The subvolid the mount covering `mp` currently reports (findmnt; None =
+/// not readable, not btrfs, or no subvolid option reported).
+fn mounted_subvolid(mp: &Path) -> Option<String> {
+    let out = std::process::Command::new("findmnt")
+        .args(["-n", "-o", "FSTYPE,OPTIONS"])
+        .arg(mp)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let line = String::from_utf8_lossy(&out.stdout).into_owned();
+    let mut it = line.split_whitespace();
+    if it.next().unwrap_or("") != "btrfs" {
+        return None;
+    }
+    let opts = it.collect::<Vec<_>>().join(" ");
+    findmnt_opt(&opts, "subvolid")
+}
+
+/// A mount command succeeded AND the mount now really shows subvolid=5
+/// (verify-don't-trust — see the switch comment above).
+fn mount_switch_verified(out: &std::io::Result<std::process::Output>, mp: &Path) -> bool {
+    out.as_ref().map(|x| x.status.success()).unwrap_or(false)
+        && mounted_subvolid(mp).as_deref() == Some("5")
 }
 
 /// B1 manifest identity (Kyo 2026-12-22): give every tree source the LIVE
@@ -1035,5 +1105,37 @@ mod tests {
         assert_eq!(plan2.items[0].manifest_source.as_deref(), Some("/"));
         assert_eq!(plan2.items[0].manifest_subvol.as_deref(), Some("@"));
         assert_eq!(plan2.items[1].manifest_source.as_deref(), Some("/var/lib/portables"));
+    }
+
+    /// Kyo 2026-12-22 field round (the phantom-path bug): the offline
+    /// re-seed must root the os source at `<mount>/<default subvol>` when
+    /// the two-step mount verified the btrfs TOP LEVEL. With a real
+    /// top-level view the subvol directory exists (created here) — the
+    /// generated YAML must parse and its tree path must exist, or the plan
+    /// build fails on a phantom path.
+    #[test]
+    fn offline_reseed_yaml_roots_at_subvol_dir() {
+        let dir = std::env::temp_dir().join(format!("keel-reseed-probe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("@/etc")).unwrap();
+        let seed = suggest::OfflineSeed {
+            mount: dir.clone(),
+            gpt_disk: "nvme0n1".into(),
+            root_subvol: Some("@".into()),
+            top_level: true,
+        };
+        let s = suggest::generate_with(None, Some(&seed)).expect("seed");
+        let p: profile::Profile = serde_yaml::from_str(&s.yaml).expect("parse");
+        let tree = p
+            .sources
+            .iter()
+            .find_map(|sp| match sp {
+                SourceSpec::Tree { path, .. } => Some(path.clone()),
+                _ => None,
+            })
+            .expect("a tree source");
+        assert_eq!(tree, dir.join("@"), "the os source roots at <mount>/<subvol>");
+        assert!(tree.exists(), "the subvol dir exists under a real top-level view");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -151,6 +151,33 @@ pub fn parse_size(s: &str) -> Option<u64> {
     Some(n * mult)
 }
 
+/// The live-media marker present in this environment, or None on an
+/// installed system. Field reports 2026-12-19 / 2026-12-22: on a LIVE USB
+/// "/" is the live media's own root — a pseudo device — so anything that
+/// auto-resolves "the disk holding /" (the GPT source's auto-detection)
+/// gets a made-up name that is not a disk (Fedora-family live media
+/// report e.g. "LiveOS_roots" in mountinfo). Markers: /run/archiso
+/// (archiso/CachyOS) and /run/initramfs/live (dracut-family Fedora live);
+/// an overlay root is the generic fallback (live ISOs mount the media
+/// read-only and layer the session on top).
+pub fn live_media_marker() -> Option<&'static str> {
+    if Path::new("/run/archiso").exists() {
+        return Some("/run/archiso");
+    }
+    if Path::new("/run/initramfs/live").exists() {
+        return Some("/run/initramfs/live");
+    }
+    if let Ok(mounts) = std::fs::read_to_string("/proc/mounts") {
+        for line in mounts.lines() {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            if cols.len() >= 3 && cols[1] == "/" && cols[2] == "overlay" {
+                return Some("overlay root");
+            }
+        }
+    }
+    None
+}
+
 /// True when running inside a container: podman/docker drop this marker file.
 /// Live host-topology tests use it to skip gracefully in containers, where
 /// findmnt/mountinfo show the container's overlay instead of the host's real

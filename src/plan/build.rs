@@ -541,7 +541,22 @@ pub(crate) fn resolve_gpt_disk(idx: usize, device: Option<&std::path::Path>) -> 
         })?,
     };
     if disk.is_empty() || !Path::new(&format!("/sys/block/{disk}")).is_dir() {
-        bail!("sources[{}]: disk {disk:?} not found in /sys/block (wrong device name?)", idx);
+        // Kyo 2026-12-22 field report: on a LIVE USB, "/" is the live
+        // media's own root — a pseudo device (Fedora-family live media
+        // report a made-up name like "LiveOS_roots" in mountinfo), so the
+        // GPT auto-detect resolves to a name that is not a disk. Name the
+        // situation instead of leaving the user guessing at "wrong device
+        // name?".
+        let live = crate::detect::live_media_marker();
+        bail!(
+            "sources[{}]: disk {disk:?} not found in /sys/block (wrong device name?){}",
+            idx,
+            live
+                .map(|m| format!(
+                    " — live media ({m}): auto-detect resolved / to the live root's pseudo-device; mount an offline source so the plan re-seeds against the real disk, or set the GPT source's `device:` explicitly"
+                ))
+                .unwrap_or_default()
+        );
     }
     Ok(disk)
 }
