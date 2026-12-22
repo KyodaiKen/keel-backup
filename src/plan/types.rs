@@ -116,6 +116,17 @@ pub struct PlanItem {
     pub spec: SourceSpec,
     pub category: String,
     pub methods: Vec<Method>,
+    /// B1 (Kyo 2026-12-22 offline field test): manifest `source:` override.
+    /// The OFFLINE flow captures from a read-only mount, so `source`/`tree`
+    /// carry the MOUNT path — but the manifest identity RESTORE.sh and the
+    /// restore side key on is the LIVE path ("/" for the OS). Set by the
+    /// offline mount+remap step; `None` = use `source` (the normal case).
+    pub manifest_source: Option<String>,
+    /// Manifest `subvol:` override — the filesystem-top-relative subvolume
+    /// name for offline sources (resolved from the mount layout, where the
+    /// live-path resolution in `run` would find the LIVE USB's subvolumes).
+    /// `None` = resolve from `source` at run time (the normal case).
+    pub manifest_subvol: Option<String>,
 }
 
 #[derive(Debug, Clone)]

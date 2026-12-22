@@ -180,6 +180,8 @@ fn inactive_item(i: usize, spec: &SourceSpec, category: String) -> PlanItem {
         spec: spec.clone(),
         category,
         methods: Vec::new(),
+        manifest_source: None,
+        manifest_subvol: None,
     }
 }
 
@@ -297,6 +299,8 @@ pub fn build_plan(profile_path: &Path, profile: &Profile) -> Result<Plan> {
                     spec: spec.clone(),
                     category,
                     methods: methods_art,
+                    manifest_source: None,
+                    manifest_subvol: None,
                 });
             }
             SourceSpec::PgDump { database, host, methods, .. } => {
@@ -332,6 +336,8 @@ pub fn build_plan(profile_path: &Path, profile: &Profile) -> Result<Plan> {
                             })
                             .collect()
                     },
+                    manifest_source: None,
+                    manifest_subvol: None,
                 });
             }
             SourceSpec::PodmanSave { images, commit, methods, .. } => {
@@ -370,6 +376,8 @@ pub fn build_plan(profile_path: &Path, profile: &Profile) -> Result<Plan> {
                             })
                             .collect()
                     },
+                    manifest_source: None,
+                    manifest_subvol: None,
                 });
             }
             SourceSpec::SystemdState { methods, .. } => {
@@ -395,6 +403,8 @@ pub fn build_plan(profile_path: &Path, profile: &Profile) -> Result<Plan> {
                             })
                             .collect()
                     },
+                    manifest_source: None,
+                    manifest_subvol: None,
                 });
             }
             SourceSpec::Gpt { device, methods, .. } => {
@@ -422,6 +432,8 @@ pub fn build_plan(profile_path: &Path, profile: &Profile) -> Result<Plan> {
                             })
                             .collect()
                     },
+                    manifest_source: None,
+                    manifest_subvol: None,
                 });
             }            SourceSpec::Efi { methods, .. } => {
                 if which("efibootmgr").is_none() {
@@ -446,6 +458,8 @@ pub fn build_plan(profile_path: &Path, profile: &Profile) -> Result<Plan> {
                             })
                             .collect()
                     },
+                    manifest_source: None,
+                    manifest_subvol: None,
                 });
             }
             SourceSpec::Creds { include, methods, .. } => {
@@ -468,6 +482,8 @@ pub fn build_plan(profile_path: &Path, profile: &Profile) -> Result<Plan> {
                             })
                             .collect()
                     },
+                    manifest_source: None,
+                    manifest_subvol: None,
                 });
             }
         }

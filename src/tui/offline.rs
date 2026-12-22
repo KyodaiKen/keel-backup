@@ -242,15 +242,16 @@ pub(crate) fn offline_pick_enter(st: &mut State) {
         return;
     };
     match mount_and_remap(st, &c) {
-        Ok(()) => {
+        Ok(warn) => {
             st.offline_picker = None;
             // Read the record back (the persistent "offline mode is on"
             // state — the fields are what a future status indicator shows).
             if let Some(m) = st.offline_mount.as_ref() {
                 st.msg = format!(
-                    "offline source {} mounted at {} — plan rebuilt against the offline source (see the plan tab); y starts the backup",
+                    "offline source {} mounted at {} — plan rebuilt against the offline source (see the plan tab); y starts the backup{}",
                     m.dev.display(),
-                    m.mnt.display()
+                    m.mnt.display(),
+                    warn.map(|w| format!(" · {w}")).unwrap_or_default()
                 );
             }
         }
@@ -270,7 +271,7 @@ fn offline_mountpoint(name: &str) -> PathBuf {
     Path::new("/mnt").join(format!("keel-offline-{name}"))
 }
 
-fn mount_and_remap(st: &mut State, c: &OfflineSource) -> Result<()> {
+fn mount_and_remap(st: &mut State, c: &OfflineSource) -> Result<Option<String>> {
     let mp = offline_mountpoint(&c.disk);
     if mp.exists() {
         bail!(
@@ -279,21 +280,13 @@ fn mount_and_remap(st: &mut State, c: &OfflineSource) -> Result<()> {
         );
     }
     std::fs::create_dir(&mp).with_context(|| format!("creating {}", mp.display()))?;
-    let out = std::process::Command::new("mount")
-        .arg("-o")
-        .arg("ro")
-        .arg(&c.part.dev)
-        .arg(&mp)
-        .output()
-        .context("spawning mount")?;
-    if !out.status.success() {
-        let _ = std::fs::remove_dir(&mp);
-        bail!(
-            "mounting {} ro: {}",
-            c.part.dev.display(),
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
+    let (root_subvol, top_level, warn) = match mount_offline_source(&c.part.dev, &mp) {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = std::fs::remove_dir(&mp);
+            return Err(e);
+        }
+    };
     let guard = crate::mounts::MountGuard::new(mp.clone(), true);
     // Re-pick (eb158ad#B3): release the previously held offline guard
     // FIRST — the old source's mount must go before a new one is held
@@ -323,6 +316,8 @@ fn mount_and_remap(st: &mut State, c: &OfflineSource) -> Result<()> {
         let seed = suggest::OfflineSeed {
             mount: mp.clone(),
             gpt_disk: c.disk.clone(),
+            root_subvol: root_subvol.clone(),
+            top_level,
         };
         let sug = suggest::generate_with(None, Some(&seed))
             .map_err(|e| anyhow!("offline re-seed failed: {e:#}"))?;
@@ -340,8 +335,14 @@ fn mount_and_remap(st: &mut State, c: &OfflineSource) -> Result<()> {
             ),
         )
     };
-    let plan = crate::plan::build_plan(&pp, &remapped)
+    let mut plan = crate::plan::build_plan(&pp, &remapped)
         .context("plan rebuild against the mounted source failed")?;
+    // B1 manifest identity: the manifest's `source:` must be the LIVE path
+    // (RESTORE.sh keys on "/" for the OS; the restore side places by path)
+    // while the capture reads `tree` — the offline mount. Without this the
+    // offline manifest said `/mnt/keel-offline-nvme0n1` and RESTORE.sh
+    // failed with "no restorable OS capture" (Kyo 2026-12-22).
+    apply_offline_manifest_identity(&mut plan, &mp, root_subvol.as_deref(), top_level);
     st.plan = Some(plan);
     // The in-memory profile follows the plan — every edit path rebuilds
     // the plan from `st.profile`, so a stale (live-root) profile here
@@ -365,7 +366,140 @@ fn mount_and_remap(st: &mut State, c: &OfflineSource) -> Result<()> {
     });
     // The guard moves into the held registry — it lives for the session.
     discover::hold_guards(vec![guard]);
-    Ok(())
+    Ok(warn)
+}
+
+/// Pure: extract one option's value from a findmnt OPTIONS field
+/// (comma/space/newline separated — the same tokenising
+/// `detect::parse_subvol_option` uses). `findmnt_opt(opts, "subvolid")`
+/// on `rw,subvolid=257,subvol=/root` → `"257"`.
+fn findmnt_opt(options: &str, key: &str) -> Option<String> {
+    let prefix = format!("{key}=");
+    for tok in options.split([',', ' ', '\n']) {
+        if let Some(v) = tok.strip_prefix(prefix.as_str()) {
+            if !v.is_empty() {
+                return Some(v.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Mount the offline source read-only (B1, Kyo 2026-12-22): btrfs gets a
+/// TWO-STEP mount — first plain (the kernel mounts the DEFAULT subvolume),
+/// then its identity is read from findmnt (`subvolid=N`, `subvol=/PATH`);
+/// when that is not the top level, the mount is switched to `subvolid=5`
+/// so EVERY sibling subvolume becomes visible. A plain mount hides @home
+/// & friends: they are siblings of @ in the top-level tree, invisible
+/// from inside @. If the top-level switch fails, the plain mount is
+/// restored and detection degrades to the pre-B1 nested-subvolume view
+/// (a warning says so). Non-btrfs: one plain mount.
+///
+/// Returns (default subvolume's in-fs path, top-level mounted, degrade
+/// warning).
+fn mount_offline_source(dev: &Path, mp: &Path) -> Result<(Option<String>, bool, Option<String>)> {
+    let mount_cmd = |extra: &str| {
+        let opts = if extra.is_empty() {
+            "ro".to_string()
+        } else {
+            format!("ro,{extra}")
+        };
+        let mut cmd = std::process::Command::new("mount");
+        cmd.arg("-o").arg(opts).arg(dev).arg(mp);
+        cmd
+    };
+    let ok = |o: &std::io::Result<std::process::Output>| o.as_ref().map(|x| x.status.success()).unwrap_or(false);
+    let out = mount_cmd("").output().context("spawning mount")?;
+    if !out.status.success() {
+        bail!(
+            "mounting {} ro: {}",
+            dev.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    // What did the kernel actually mount? findmnt reports the subvolume
+    // identity in its OPTIONS field (verified: `subvolid=257,subvol=/root`).
+    let line = match std::process::Command::new("findmnt")
+        .args(["-n", "-o", "FSTYPE,OPTIONS"])
+        .arg(mp)
+        .output()
+    {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).into_owned(),
+        _ => String::new(),
+    };
+    let mut it = line.split_whitespace();
+    let fstype = it.next().unwrap_or("");
+    let opts = it.collect::<Vec<_>>().join(" ");
+    if fstype != "btrfs" {
+        return Ok((None, false, None));
+    }
+    let subvolid = findmnt_opt(&opts, "subvolid");
+    // `subvol=/` (top-level mount) trims to empty → None (no subvol name).
+    let subvol = findmnt_opt(&opts, "subvol")
+        .map(|v| v.trim_start_matches('/').to_string())
+        .filter(|v| !v.is_empty());
+    if subvolid.as_deref() == Some("5") {
+        // The top level itself is the default subvolume.
+        return Ok((None, true, None));
+    }
+    // Default subvolume != top level → switch to `subvolid=5`. In-place
+    // remount first (no unmount window), then umount+mount; if both fail,
+    // restore the plain mount and degrade.
+    if ok(&mount_cmd("remount,subvolid=5").output()) {
+        return Ok((subvol, true, None));
+    }
+    let _ = std::process::Command::new("umount").arg(mp).output();
+    if ok(&mount_cmd("subvolid=5").output()) {
+        return Ok((subvol, true, None));
+    }
+    if !ok(&mount_cmd("").output()) {
+        bail!(
+            "mounting {} ro (and restoring the plain mount after the subvolid=5 attempt failed)",
+            dev.display()
+        );
+    }
+    Ok((
+        subvol,
+        false,
+        Some(format!(
+            "could not mount the btrfs top level (subvolid=5) — only the default subvolume is visible; sibling subvolumes may be missing from the plan"
+        )),
+    ))
+}
+
+/// B1 manifest identity (Kyo 2026-12-22): give every tree source the LIVE
+/// path as its manifest `source:` and the filesystem-top subvolume name as
+/// its `subvol:`. The capture reads `tree` — the offline mount — but the
+/// manifest identity RESTORE.sh and the restore side key on must describe
+/// the SOURCE machine ("/" for the OS, "/home", …); the live-path
+/// resolution in `run` would otherwise find the LIVE USB's own subvolumes.
+/// The fs identity block resolves from the mount path at run time (correct
+/// device) and is untouched.
+fn apply_offline_manifest_identity(
+    plan: &mut crate::plan::Plan,
+    mp: &Path,
+    root_subvol: Option<&str>,
+    top_level: bool,
+) {
+    let map = suggest::offline_fstab_map_at(mp, root_subvol);
+    for it in plan.items.iter_mut() {
+        let Some(tree) = it.tree.as_deref() else { continue };
+        let Ok(rel) = tree.strip_prefix(mp) else { continue };
+        let rel = rel.to_string_lossy().trim_start_matches('/').to_string();
+        it.manifest_source = Some(if rel.is_empty() {
+            "/".to_string()
+        } else {
+            suggest::offline_live_path(&rel, root_subvol, &map, top_level)
+        });
+        it.manifest_subvol = if rel.is_empty() {
+            // The mount itself is the root: its subvolume is the default.
+            root_subvol.map(|s| s.trim_start_matches('/').to_string())
+        } else {
+            // Subvolume root under the mount → its filesystem-top name
+            // ("@home", "@/var/lib/portables" → "@var/lib/portables").
+            crate::detect::subvol_path_from_top(tree)
+        };
+    }
 }
 
 /// Pure: clone the profile, re-root every ABSOLUTE tree source path at
@@ -835,5 +969,67 @@ mod tests {
     #[test]
     fn parse_offline_sources_empty_input() {
         assert!(parse_offline_sources("").is_empty());
+    }
+
+    /// B1 (Kyo 2026-12-22): findmnt OPTIONS tokenising for the two-step
+    /// mount — `subvolid=` / `subvol=` extraction, wrapped lines, misses.
+    #[test]
+    fn findmnt_opt_extracts_subvol_identity() {
+        let opts = "rw,relatime,seclabel,ssd,discard=async,space_cache=v2,subvolid=257,subvol=/root";
+        assert_eq!(findmnt_opt(opts, "subvolid").as_deref(), Some("257"));
+        assert_eq!(findmnt_opt(opts, "subvol").as_deref(), Some("/root"));
+        // Wrapped OPTIONS (findmnt wraps long lines) + a top-level mount
+        // (subvolid=5; the raw `subvol=/` value trims to empty — the
+        // caller filters it, see mount_offline_source).
+        let wrapped = "rw,relatime,subvolid=5,subvol=/\n ro,seclabel";
+        assert_eq!(findmnt_opt(wrapped, "subvolid").as_deref(), Some("5"));
+        assert_eq!(findmnt_opt(wrapped, "subvol").as_deref(), Some("/"));
+        assert_eq!(findmnt_opt(opts, "fstype"), None);
+    }
+
+    /// B1 manifest identity: the offline plan's tree sources carry MOUNT
+    /// paths (the capture reads them), but the manifest identity must be
+    /// the LIVE path — RESTORE.sh keys on `source == "/"` and failed with
+    /// "no restorable OS capture" when the manifest said
+    /// `/mnt/keel-offline-nvme0n1` (Kyo 2026-12-22).
+    #[test]
+    fn offline_manifest_identity_maps_mount_paths_to_live() {
+        let mp = PathBuf::from("/mnt/keel-offline-nvme0n1");
+        let item = |idx: usize, rel: Option<&str>| crate::plan::PlanItem {
+            idx,
+            name: format!("n{idx}"),
+            source: rel.map(|r| mp.join(r).to_string_lossy().into_owned()).unwrap_or_default(),
+            tree: rel.map(|r| mp.join(r)),
+            excludes: Vec::new(),
+            spec: tree(rel.unwrap_or("")),
+            category: "os".into(),
+            methods: Vec::new(),
+            manifest_source: None,
+            manifest_subvol: None,
+        };
+        let mut plan = crate::plan::Plan {
+            profile_path: PathBuf::from("/x"),
+            profile_name: "t".into(),
+            destination: "d".into(),
+            day_dir: PathBuf::from("/y"),
+            items: vec![item(0, Some("")), item(1, Some("@home")), item(2, Some("@var/lib/portables"))],
+            skipped: Vec::new(),
+        };
+        // No fstab inside the test mount → heuristic mapping (@name → /name).
+        apply_offline_manifest_identity(&mut plan, &mp, Some("@"), true);
+        assert_eq!(plan.items[0].manifest_source.as_deref(), Some("/"), "the mount root IS /");
+        assert_eq!(plan.items[0].manifest_subvol.as_deref(), Some("@"), "root subvol from findmnt");
+        assert_eq!(plan.items[1].manifest_source.as_deref(), Some("/home"));
+        assert_eq!(plan.items[2].manifest_source.as_deref(), Some("/var/lib/portables"));
+        // Fallback mode (mount = default subvol): nested paths extend the
+        // root's live path the same way.
+        let mut plan2 = crate::plan::Plan {
+            items: vec![item(0, Some("")), item(1, Some("var/lib/portables"))],
+            ..plan.clone()
+        };
+        apply_offline_manifest_identity(&mut plan2, &mp, Some("@"), false);
+        assert_eq!(plan2.items[0].manifest_source.as_deref(), Some("/"));
+        assert_eq!(plan2.items[0].manifest_subvol.as_deref(), Some("@"));
+        assert_eq!(plan2.items[1].manifest_source.as_deref(), Some("/var/lib/portables"));
     }
 }

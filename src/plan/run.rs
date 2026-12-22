@@ -192,7 +192,10 @@ pub fn run(plan: &mut Plan, profile: &mut Profile, ev: &EventArc, dry_run: bool)
         // Subvolume the source lives in (relative to the FS top) — restore
         // places received streams under this name so fstab's `subvol=`
         // entries (and the first boot) work. None = top-level / non-btrfs.
-        let subvol = match &it.spec {
+        // The OFFLINE flow overrides this (manifest_subvol): resolving the
+        // MOUNT path would find the LIVE USB's subvolumes, not the source's
+        // (B1, Kyo 2026-12-22).
+        let subvol = it.manifest_subvol.clone().or_else(|| match &it.spec {
             SourceSpec::Tree { .. } => {
                 let p = std::path::Path::new(&it.source);
                 // Mounted subvol (findmnt `subvol=`) — the normal case.
@@ -210,7 +213,7 @@ pub fn run(plan: &mut Plan, profile: &mut Profile, ev: &EventArc, dry_run: bool)
                 }
             }
             _ => None,
-        };
+        });
 
         // ---- phase 1: capture (once, shared by all methods) -----------------
         let cap_res = capture_source(it, &day, ev, &mut guard);
@@ -245,7 +248,12 @@ pub fn run(plan: &mut Plan, profile: &mut Profile, ev: &EventArc, dry_run: bool)
                 seal_artifacts(&day, &m_entries, ev);
                 manifest.entries.push(crate::manifest::SourceEntry {
                     name: it.name.clone(),
-                    source: it.source.clone(),
+                    // B1: the offline flow overrides the manifest identity
+                    // with the LIVE path (RESTORE.sh keys on "/").
+                    source: it
+                        .manifest_source
+                        .clone()
+                        .unwrap_or_else(|| it.source.clone()),
                     category: it.category.clone(),
                     kind: spec_kind(&it.spec).into(),
                     fs: fs.clone(),
@@ -334,7 +342,12 @@ pub fn run(plan: &mut Plan, profile: &mut Profile, ev: &EventArc, dry_run: bool)
 
         manifest.entries.push(crate::manifest::SourceEntry {
             name: it.name.clone(),
-            source: it.source.clone(),
+            // B1: the offline flow overrides the manifest identity
+            // with the LIVE path (RESTORE.sh keys on "/").
+            source: it
+                .manifest_source
+                .clone()
+                .unwrap_or_else(|| it.source.clone()),
             category: it.category.clone(),
             kind: spec_kind(&it.spec).into(),
             fs: fs.clone(),

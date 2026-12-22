@@ -35,6 +35,116 @@ pub struct OfflineSeed {
     /// Whole-disk name holding the mount (e.g. `sda`, `nvme0n1`) — the
     /// `kind: gpt` source device.
     pub gpt_disk: String,
+    /// B1 (Kyo 2026-12-22): filesystem-top-relative path of the DEFAULT
+    /// subvolume (e.g. `@`), resolved by the two-step mount in
+    /// `tui::offline` (plain mount first → findmnt reports
+    /// `subvolid=N,subvol=/PATH`). `None` = the top level itself is the
+    /// default (or a non-btrfs source).
+    pub root_subvol: Option<String>,
+    /// Whether the mount shows the btrfs TOP LEVEL (`subvolid=5`) — then
+    /// EVERY sibling subvolume (@home & friends) is visible as a directory
+    /// and gets seeded. `false` = the mount shows only the default
+    /// subvolume (the pre-B1 view: nested subvolumes only).
+    pub top_level: bool,
+}
+
+/// Pure: parse an fstab into `subvol → live mount point` (B1 mapping).
+/// btrfs entries carrying `subvol=NAME` map NAME (leading `/` trimmed) to
+/// their mount point; `subvol=/NAME` and `subvol=NAME` normalise alike.
+/// `subvid=N` entries are skipped (the name needs a btrfs-progs lookup the
+/// pure fn cannot do — fstab rarely uses them). First entry wins.
+pub(crate) fn parse_fstab_subvols(fstab: &str) -> std::collections::BTreeMap<String, String> {
+    let mut map = std::collections::BTreeMap::new();
+    for line in fstab.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let f: Vec<&str> = line.split_whitespace().collect();
+        if f.len() < 4 || f[2] != "btrfs" {
+            continue;
+        }
+        let mount_point = f[1];
+        for o in f[3].split(',') {
+            if let Some(v) = o.strip_prefix("subvol=") {
+                let v = v.trim_start_matches('/');
+                if !v.is_empty() {
+                    map.entry(v.to_string()).or_insert_with(|| mount_point.to_string());
+                }
+            }
+        }
+    }
+    map
+}
+
+/// Read + parse the fstab inside the DEFAULT subvolume (the B1 mapping).
+/// `<mount>/<root_subvol>/etc/fstab` when the mount shows the top level,
+/// `<mount>/etc/fstab` otherwise. Missing/unreadable → empty map (the
+/// heuristic naming takes over — subvolumes absent from fstab were not
+/// auto-mounted on the live system anyway).
+pub(crate) fn offline_fstab_map_at(
+    mount: &std::path::Path,
+    root_subvol: Option<&str>,
+) -> std::collections::BTreeMap<String, String> {
+    let dir = match root_subvol {
+        Some(r) => mount.join(r),
+        None => mount.to_path_buf(),
+    };
+    std::fs::read_to_string(dir.join("etc").join("fstab"))
+        .map(|s| parse_fstab_subvols(&s))
+        .unwrap_or_default()
+}
+
+/// B1 (Kyo 2026-12-22): the LIVE mount point of a subvolume — the manifest
+/// identity RESTORE.sh and the restore side key on (the capture reads the
+/// offline mount; the manifest must say `/home`, not
+/// `/mnt/keel-offline-nvme0n1/@home`).
+///
+/// `rel` = the subvolume's path relative to the mount: in-fs path in
+/// top-level mode (`@home`, `@var/lib/portables`), path inside the default
+/// subvolume in fallback mode (`var/lib/portables`). `map` = the fstab
+/// subvol→mount-point mapping (authoritative for auto-mounted subvolumes);
+/// unmapped names fall back to the Fedora/Anaconda `@name → /name`
+/// heuristic. Nested subvolumes extend their containing subvolume's live
+/// path.
+pub(crate) fn offline_live_path(
+    rel: &str,
+    root_subvol: Option<&str>,
+    map: &std::collections::BTreeMap<String, String>,
+    top_level: bool,
+) -> String {
+    let norm = rel.trim_start_matches('/');
+    if let Some(mp) = map.get(norm) {
+        return mp.clone();
+    }
+    let root_live = root_subvol
+        .map(|r| map.get(r.trim_start_matches('/')))
+        .flatten()
+        .cloned()
+        .unwrap_or_else(|| "/".to_string());
+    let join = |root: &str, rest: &str| -> String {
+        if root == "/" {
+            format!("/{rest}")
+        } else {
+            format!("{root}/{rest}")
+        }
+    };
+    if top_level {
+        if let Some(rs) = root_subvol {
+            let rs_n = rs.trim_start_matches('/');
+            if norm == rs_n {
+                return root_live; // the root subvolume itself
+            }
+            if let Some(rest) = norm.strip_prefix(&format!("{rs_n}/")) {
+                return join(&root_live, rest); // nested under the root subvol
+            }
+        }
+        // Sibling not in fstab: heuristic — strip a leading '@'.
+        format!("/{}", norm.strip_prefix('@').unwrap_or(norm))
+    } else {
+        // Fallback mount: everything found sits inside the default subvol.
+        join(&root_live, norm)
+    }
 }
 
 /// Generate a starting profile for this host. `dest` stamps the destination
@@ -98,22 +208,57 @@ pub fn generate_with(dest: Option<&str>, offline: Option<&OfflineSeed>) -> Resul
             }
         }
         Some(o) => {
-            // eb158ad#B3: the offline mount root is the top-level subvolume
-            // (btrfs) or the whole filesystem — always the os source. The
-            // nested subvolumes (if any) follow. Methods are tar/squashfs
+            // eb158ad#B3 + B1 (Kyo 2026-12-22): the offline mount is the
+            // btrfs TOP LEVEL (subvolid=5) whenever the two-step mount in
+            // `tui::offline` could set it up — then EVERY sibling subvolume
+            // (@home & friends, siblings of @ in the top-level tree) is
+            // visible as a directory and gets seeded. Fallback (top_level
+            // false): the mount shows only the default subvolume — nested
+            // subvolumes only, the pre-B1 view. Methods are tar/squashfs
             // ONLY: the mount is read-only and btrfs-send needs write.
+            //
+            // `path:` stays the CAPTURE path under the mount; the LIVE
+            // identity (manifest `source:`) is attached by the TUI from the
+            // same fstab/heuristic mapping (`offline_live_path`) — names
+            // and categories below already use it so the seed reads like
+            // the online one (home/cache/portables, not _@home/…).
+            let root_subvol = o.root_subvol.as_deref();
+            let fstab_map = offline_fstab_map_at(o.mount.as_path(), root_subvol);
+            // Root source: the DEFAULT subvolume — its directory under the
+            // top-level mount, or the mount itself (fallback / non-btrfs).
+            let root_path = if o.top_level {
+                match root_subvol {
+                    Some(r) => o.mount.join(r),
+                    None => o.mount.clone(),
+                }
+            } else {
+                o.mount.clone()
+            };
             srcs.push_str(&format!(
-                "  - path: {root_str}\n    category: os\n    name: rootfs\n    methods: [{tree_method}]\n"
+                "  - path: {}\n    category: os\n    name: rootfs\n    methods: [{tree_method}]\n",
+                root_path.display()
             ));
             if matches!(root_fs.as_deref(), Some("btrfs")) {
                 for s in &subs {
                     let rel = std::path::Path::new(s)
                         .strip_prefix(o.mount.as_path())
-                        .map(|r| r.to_string_lossy().into_owned())
+                        .map(|r| r.to_string_lossy().trim_start_matches('/').to_string())
                         .unwrap_or_else(|_| s.clone());
-                    let comp = rel.rsplit('/').next().unwrap_or("").to_string();
-                    let cat = if comp == "home" { "home" } else { "extra" };
-                    let mut name = if comp.is_empty() || comp == "@" {
+                    if rel.is_empty() {
+                        continue;
+                    }
+                    // The root subvolume's own directory IS the os source.
+                    if o.top_level {
+                        if let Some(rs) = root_subvol {
+                            if rel == rs.trim_start_matches('/') {
+                                continue;
+                            }
+                        }
+                    }
+                    let live = offline_live_path(&rel, root_subvol, &fstab_map, o.top_level);
+                    let comp = live.rsplit('/').next().unwrap_or("").to_string();
+                    let cat = if live == "/home" { "home" } else { "extra" };
+                    let mut name = if comp.is_empty() {
                         "rootfs".to_string()
                     } else {
                         comp
@@ -132,6 +277,18 @@ pub fn generate_with(dest: Option<&str>, offline: Option<&OfflineSeed>) -> Resul
                     }
                 }
             }
+            // Separate partitions (a distinct /boot or ESP) live on their
+            // OWN devices — the offline picker mounts ONE partition, so
+            // they cannot be captured from here. Flag it in the YAML so the
+            // user knows the bare-metal set is incomplete.
+            srcs.push_str(
+                "  # NOTE: a separate /boot or EFI system partition lives on its own\n");
+            srcs.push_str(
+                "  # device — the offline source picker mounts ONE partition only, so those\n");
+            srcs.push_str(
+                "  # are NOT covered by this seed. Mount them under the offline mount's disk\n");
+            srcs.push_str(
+                "  # view or extend the plan by hand if the machine has one.\n");
         }
     }
 
@@ -516,6 +673,8 @@ mod tests {
         let seed = OfflineSeed {
             mount: std::path::PathBuf::from("/etc"),
             gpt_disk: "sda".into(),
+            root_subvol: None,
+            top_level: false,
         };
         let s = generate_with(None, Some(&seed)).expect("offline seed must generate");
         let prof: crate::profile::Profile =
@@ -556,5 +715,71 @@ mod tests {
                 crate::profile::SourceSpec::Tree { path, .. } if path == std::path::Path::new("/"))),
             "offline seed must not reference the live root"
         );
+    }
+
+    /// B1 (Kyo 2026-12-22): the fstab subvol→live-path mapping. Only btrfs
+    /// entries with `subvol=` count; `subvol=/NAME` and `subvol=NAME`
+    /// normalise alike; comments, non-btrfs lines and `subvid=` entries are
+    /// skipped; the FIRST entry for a subvolume wins.
+    #[test]
+    fn fstab_subvol_map_parses_btrfs_entries() {
+        let fstab = "# comment line\n\
+                     UUID=aaa / btrfs subvol=@ 0 0\n\
+                     UUID=aaa /home btrfs subvol=@home 0 0\n\
+                     UUID=bbb /boot ext4 defaults 1 2\n\
+                     UUID=aaa /var/cache btrfs subvol=/@cache 0 0\n\
+                     UUID=aaa /srv btrfs subvid=300 0 0\n\
+                     UUID=aaa /home btrfs subvol=@wrong 0 0\n\
+                     \n\
+                     UUID=ccc /data btrfs subvol=data 0 0\n";
+        let map = parse_fstab_subvols(fstab);
+        assert_eq!(map.get("@").map(String::as_str), Some("/"));
+        assert_eq!(map.get("@home").map(String::as_str), Some("/home"), "first entry wins");
+        assert_eq!(map.get("@cache").map(String::as_str), Some("/var/cache"), "leading / trimmed");
+        assert_eq!(map.get("data").map(String::as_str), Some("/data"));
+        assert!(!map.contains_key("300"), "subvid= entries are skipped");
+        // First-wins is per SUBVOLUME NAME: the duplicate /home line names a
+        // different (unused) subvolume, so it gets its own entry — harmless.
+        assert_eq!(map.get("@wrong").map(String::as_str), Some("/home"));
+        assert_eq!(map.len(), 5, "ext4 + subvid + comment lines contribute nothing");
+    }
+
+    /// B1: the live-path mapping every mode of the offline seed/manifest
+    /// identity uses — fstab first, nested subvolumes extend their
+    /// containing subvolume, unmapped names fall back to the @name → /name
+    /// heuristic.
+    #[test]
+    fn offline_live_path_maps_all_modes() {
+        let mut map = std::collections::BTreeMap::new();
+        map.insert("@".to_string(), "/".to_string());
+        map.insert("@home".to_string(), "/home".to_string());
+        map.insert("@cache".to_string(), "/var/cache".to_string());
+
+        // Top-level mode: fstab hits, root subvol, nested, heuristic.
+        assert_eq!(offline_live_path("@home", Some("@"), &map, true), "/home");
+        assert_eq!(offline_live_path("@", Some("@"), &map, true), "/", "the root subvol is /");
+        assert_eq!(offline_live_path("@cache", Some("@"), &map, true), "/var/cache", "fstab beats the heuristic");
+        assert_eq!(
+            offline_live_path("@var/lib/portables", Some("@"), &map, true),
+            "/var/lib/portables",
+            "nested subvolumes extend the root's live path"
+        );
+        assert_eq!(offline_live_path("@srv", Some("@"), &map, true), "/srv", "heuristic for unmapped siblings");
+        // Root subvol with a custom name (FELINE-style `root`), top-level
+        // mode: nesting extends the root subvol's live path.
+        assert_eq!(
+            offline_live_path("root/var/lib/machines", Some("root"), &map, true),
+            "/var/lib/machines"
+        );
+        // Fallback mode (mount = default subvol): everything is nested.
+        assert_eq!(offline_live_path("var/lib/portables", Some("@"), &map, false), "/var/lib/portables");
+        assert_eq!(offline_live_path("var/lib/portables", None, &map, false), "/var/lib/portables");
+        // Unidentified root subvol + top level: heuristic only.
+        assert_eq!(offline_live_path("@home", None, &map, true), "/home");
+        // A root_live that is not "/" (fstab says the root subvol lives
+        // elsewhere — exotic, but the join must not produce //).
+        let mut map2 = std::collections::BTreeMap::new();
+        map2.insert("@".to_string(), "/os".to_string());
+        assert_eq!(offline_live_path("@/var/log", Some("@"), &map2, true), "/os/var/log");
     }
 }
