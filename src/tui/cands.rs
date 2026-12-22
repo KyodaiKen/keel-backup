@@ -599,6 +599,8 @@ pub(crate) fn render_cand_builder(f: &mut Frame, st: &mut State, area: ratatui::
         width: w,
         height: h,
     };
+    // Modal contract (Kyo 12-22): clicks outside this rect are swallowed.
+    st.hits.overlay_rects.push(parea);
     let mut lines: Vec<Line> = Vec::new();
     lines.push(Line::styled(
         " destination candidates — tried in order ".to_string(),

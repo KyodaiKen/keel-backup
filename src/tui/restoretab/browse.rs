@@ -338,6 +338,8 @@ pub(crate) fn render_browse(f: &mut Frame, st: &mut State, area: Rect) {
         width: w,
         height: h,
     };
+    // Modal contract (Kyo 12-22): clicks outside this rect are swallowed.
+    st.hits.overlay_rects.push(parea);
 
     let mut lines: Vec<Line> = Vec::new();
     lines.push(cwd_line);

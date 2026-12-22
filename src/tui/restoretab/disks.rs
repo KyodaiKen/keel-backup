@@ -399,6 +399,8 @@ pub(crate) fn render_disk_picker(f: &mut Frame, st: &mut State, area: ratatui::l
         width: w,
         height: h,
     };
+    // Modal contract (Kyo 12-22): clicks outside this rect are swallowed.
+    st.hits.overlay_rects.push(parea);
     let content_h = h.saturating_sub(2 + bar_h) as usize;
     let sel_line = 3 + sel;
     let start = sel_line

@@ -238,7 +238,10 @@ pub(crate) fn choice_activate_index(st: &mut State, idx: usize) {
 /// Render the dialog modal: title, body lines, choice rows (click-to-
 /// select) + the choice buttons below (click-to-fire).
 pub(crate) fn render_dialog(f: &mut Frame, st: &mut State, area: Rect) {
-    let Some(d) = st.dialog.as_ref() else { return };
+    // Cloned (not borrowed) so the overlay-rect registration can take
+    // `&mut st.hits` (Kyo 12-22: every modal swallows clicks outside its
+    // rect — the greeting-menu rows behind a dialog stay inert too).
+    let Some(d) = st.dialog.clone() else { return };
 
     let body_lines = d.body.len().max(1);
     let n = d.choices.len();
@@ -293,6 +296,9 @@ pub(crate) fn render_dialog(f: &mut Frame, st: &mut State, area: Rect) {
     if parea.width < 10 || parea.height < 5 {
         return;
     }
+    // Modal contract (Kyo 12-22): clicks outside the dialog's box are
+    // swallowed (the box IS drawn — a degenerate box above never gets here).
+    st.hits.overlay_rects.push(parea);
 
     let maxw = (mw - 4) as usize;
     let mut lines: Vec<Line> = Vec::new();

@@ -486,6 +486,8 @@ pub(crate) fn render_restore_confirm(f: &mut Frame, st: &mut State, area: ratatu
         width: w,
         height: h,
     };
+    // Modal contract (Kyo 12-22): clicks outside this rect are swallowed.
+    st.hits.overlay_rects.push(parea);
     overlay(
         f,
         parea,

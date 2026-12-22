@@ -239,7 +239,9 @@ pub(crate) fn scan_close(st: &mut State) {
 /// dim full path (nothing gets cut off — Kyo, 2026-12-17). A list taller
 /// than the window scrolls around the cursor.
 pub(crate) fn render_scan_picker(f: &mut Frame, st: &mut State, area: ratatui::layout::Rect) {
-    let Some(p) = st.restore_scan.as_ref() else { return; };
+    // Cloned (not borrowed) so the overlay-rect registration can take
+    // `&mut st.hits` (Kyo 12-22: every modal swallows clicks outside its rect).
+    let Some(p) = st.restore_scan.clone() else { return; };
     let w = area.width.saturating_sub(4).clamp(60, 110);
 
     let mut lines: Vec<Line> = Vec::new();
@@ -307,6 +309,8 @@ pub(crate) fn render_scan_picker(f: &mut Frame, st: &mut State, area: ratatui::l
         width: w,
         height: h,
     };
+    // Modal contract (Kyo 12-22): clicks outside this rect are swallowed.
+    st.hits.overlay_rects.push(parea);
     // Border (2) + button bar; scroll so the selected day stays visible
     // (the selection sits at 2 + sel*2 within the content).
     let content_h = h.saturating_sub(2 + bar_h) as usize;

@@ -158,6 +158,8 @@ pub(crate) fn render_picker(f: &mut Frame, st: &mut State, area: ratatui::layout
         width: w,
         height: h,
     };
+    // Modal contract (Kyo 12-22): clicks outside this rect are swallowed.
+    st.hits.overlay_rects.push(parea);
     let content_h = h.saturating_sub(2 + bar_h) as usize;
     let sel_line = 1 + sel;
     let start = sel_line
@@ -296,6 +298,8 @@ pub(crate) fn render_switcher(f: &mut Frame, st: &mut State, area: ratatui::layo
         width: w,
         height: h,
     };
+    // Modal contract (Kyo 12-22): clicks outside this rect are swallowed.
+    st.hits.overlay_rects.push(parea);
     let content_h = h.saturating_sub(2 + bar_h) as usize;
     let sel_line = 1 + sel;
     let start = sel_line
@@ -455,8 +459,11 @@ pub(crate) fn render_field_editor(f: &mut Frame, st: &mut State, area: ratatui::
         crate::tui::cands::render_cand_builder(f, st, area);
         return;
     }
-    let Some(fe) = &st.field_editor else { return };
-    let Some((_, prof)) = &st.profile else { return };
+    // Cloned (not borrowed) so the overlay-rect registration below can
+    // take `&mut st.hits` while the rows still read the editor/profile
+    // (Kyo 12-22: every modal overlay swallows clicks outside its rect).
+    let Some(fe) = st.field_editor.clone() else { return };
+    let Some((_, prof)) = st.profile.clone() else { return };
 
     // ---- edit mode: the value input (static field OR source field) ------
     // The same box renders both — only label/required/hint differ.
@@ -493,6 +500,8 @@ pub(crate) fn render_field_editor(f: &mut Frame, st: &mut State, area: ratatui::
             width: w,
             height: h,
         };
+        // Modal contract (Kyo 12-22): clicks outside this rect are swallowed.
+        st.hits.overlay_rects.push(parea);
         let mut lines: Vec<Line> = Vec::new();
         // Surfacing required/optional up front is the beginner-friendly half
         // of the editor: you can see before typing whether empty is allowed.
@@ -536,13 +545,17 @@ pub(crate) fn render_field_editor(f: &mut Frame, st: &mut State, area: ratatui::
 
     // ---- list-mode picker (Inc 4d) ---------------------------------------
     if fe.list_edit.is_some() {
-        render_list_picker(f, fe, area);
+        if let Some(r) = render_list_picker(f, &fe, area) {
+            st.hits.overlay_rects.push(r);
+        }
         return;
     }
 
     // ---- excludes builder (Inc 4e) ----------------------------------------
     if fe.excl_edit.is_some() {
-        render_excl_builder(f, fe, area);
+        if let Some(r) = render_excl_builder(f, &fe, area) {
+            st.hits.overlay_rects.push(r);
+        }
         return;
     }
 
@@ -595,7 +608,7 @@ pub(crate) fn render_field_editor(f: &mut Frame, st: &mut State, area: ratatui::
         title = format!(" source fields — {} ", source_kind(spec));
     } else {
         // Main list: static fields grouped by section, then the sources.
-        let fields = visible_fields(prof);
+        let fields = visible_fields(&prof);
         let mut last_section = "";
         for (fi, fd) in fields.iter().enumerate() {
             if fd.section != last_section {
@@ -606,7 +619,7 @@ pub(crate) fn render_field_editor(f: &mut Frame, st: &mut State, area: ratatui::
                 last_section = fd.section;
             }
             let sel = fi == fe.sel;
-            let val = field_value(fd.id, prof, fe.borg_stage.as_ref());
+            let val = field_value(fd.id, &prof, fe.borg_stage.as_ref());
             let unset = val.is_empty();
             let val_shown = if unset { "(unset)".to_string() } else { val };
             let mut spans: Vec<Span> = Vec::new();
@@ -677,6 +690,8 @@ pub(crate) fn render_field_editor(f: &mut Frame, st: &mut State, area: ratatui::
         width: w,
         height: h,
     };
+    // Modal contract (Kyo 12-22): clicks outside this rect are swallowed.
+    st.hits.overlay_rects.push(parea);
     let mut lines: Vec<Line> = Vec::new();
     lines.push(Line::styled(
         hdr,
@@ -712,8 +727,12 @@ pub(crate) fn render_field_editor(f: &mut Frame, st: &mut State, area: ratatui::
 /// The list-mode picker box (Inc 4d): checkbox list (multi) or dropdown
 /// (single), same centered-box idiom as the text editor. Row prefixes are
 /// equality-width (3-char cursor + 3-char marker) — the alignment rule.
-pub(crate) fn render_list_picker(f: &mut Frame, fe: &FieldEditor, area: ratatui::layout::Rect) {
-    let Some(le) = &fe.list_edit else { return };
+pub(crate) fn render_list_picker(
+    f: &mut Frame,
+    fe: &FieldEditor,
+    area: ratatui::layout::Rect,
+) -> Option<ratatui::layout::Rect> {
+    let Some(le) = &fe.list_edit else { return None };
     let label = src_def(le.field).label;
     const MAXOPTS: usize = 12;
     let w = area.width.saturating_sub(4).clamp(40, 76);
@@ -782,14 +801,19 @@ pub(crate) fn render_list_picker(f: &mut Frame, fe: &FieldEditor, area: ratatui:
         false,
         (0, 0),
     );
+    Some(parea)
 }
 
 /// Excludes builder (Inc 4e): the CRUD list of portable `**/name` patterns
 /// for a drilled tree source. Row mode lists the working copy with the key
 /// footer; the add/edit prompt opens inside the same box, typing into its
 /// own buffer, with a live normalization preview (what Enter will store).
-pub(crate) fn render_excl_builder(f: &mut Frame, fe: &FieldEditor, area: ratatui::layout::Rect) {
-    let Some(ee) = &fe.excl_edit else { return };
+pub(crate) fn render_excl_builder(
+    f: &mut Frame,
+    fe: &FieldEditor,
+    area: ratatui::layout::Rect,
+) -> Option<ratatui::layout::Rect> {
+    let Some(ee) = &fe.excl_edit else { return None };
     const MAXROWS: usize = 10;
     const MAXW: usize = 56;
     let w = area.width.saturating_sub(4).clamp(48, 80);
@@ -909,6 +933,7 @@ pub(crate) fn render_excl_builder(f: &mut Frame, fe: &FieldEditor, area: ratatui
         false,
         (0, 0),
     );
+    Some(parea)
 }
 
 /// `kind:` name of a candidate (for the picker preview line).

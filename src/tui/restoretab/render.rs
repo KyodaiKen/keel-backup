@@ -399,7 +399,9 @@ fn render_restore_guidance(f: &mut Frame, st: &mut State, area: ratatui::layout:
 /// `Block::style` only restyles cells, it does not erase the symbols under
 /// it, so a full-area overlay would let the day rows bleed through.
 pub(crate) fn render_restore_prompt(f: &mut Frame, st: &mut State, area: ratatui::layout::Rect) {
-    let Some(p) = st.restore_prompt.as_ref() else { return; };
+    // Cloned (not borrowed) so the overlay-rect registration can take
+    // `&mut st.hits` (Kyo 12-22: every modal swallows clicks outside its rect).
+    let Some(p) = st.restore_prompt.clone() else { return; };
     let w = area.width.saturating_sub(4).clamp(40, 100);
     // The hint wraps (Kyo 2026-12-17: nothing gets cut off) and the box
     // sizes itself to it.
@@ -423,6 +425,8 @@ pub(crate) fn render_restore_prompt(f: &mut Frame, st: &mut State, area: ratatui
         width: w,
         height: h,
     };
+    // Modal contract (Kyo 12-22): clicks outside this rect are swallowed.
+    st.hits.overlay_rects.push(parea);
 
     // Kyo df2315e#B4: the old verb line is gone — the buttons below carry
     // the key hints (house convention).

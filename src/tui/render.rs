@@ -767,6 +767,110 @@ mod tests {
             "button row {btn_y} must sit inside the frame ({title_y}..{bot_y})"
         );
     }
+
+    /// Kyo 12-22 (guard extension): EVERY modal overlay must register a
+    /// click-through guard rect — clicks outside an open modal must never
+    /// reach buttons underneath (the "New" click-through was just the
+    /// first instance). One pass walks every overlay family: each must
+    /// register a rect, and the corner (0, 0) — always outside a centred
+    /// box — must be swallowed.
+    #[test]
+    fn every_modal_overlay_registers_guard_rect() {
+        use crate::tui::dialogs::DialogState;
+        use crate::tui::field_editor::open_field_editor;
+        use crate::tui::state::{Pick, Switch};
+
+        let dir = std::env::temp_dir().join(format!("keel-tui-guard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pp = dir.join("profile.yaml");
+        std::fs::write(
+            &pp,
+            "name: GUARDtest\ndestination:\n  mount_point: /mnt/backup\nsources:\n  - path: /\n    name: rootfs\n",
+        )
+        .unwrap();
+
+        // Each case: (label, open-the-overlay). A FRESH State per case so
+        // nothing from the previous overlay leaks into the next.
+        let cases: Vec<(&str, fn(&mut State))> = vec![
+            ("dialog", |st| {
+                st.dialog = Some(DialogState::confirm("GUARD", &["body"], &[("OK", "dlg:ok")]));
+            }),
+            ("destination picker", |st| {
+                st.picker = Some(Pick { devices: vec![], sel: 0, scroll: 0 });
+            }),
+            ("profile switcher", |st| {
+                st.switcher = Some(Switch { entries: vec![], sel: 0, scroll: 0 });
+            }),
+            ("field editor", |st| {
+                open_field_editor(st);
+            }),
+            ("candidate builder", |st| {
+                crate::tui::cands::open_cand_modal(st);
+            }),
+            ("restore prompt", |st| {
+                st.restore_prompt = Some(crate::tui::restoretab::RestorePrompt {
+                    title: "GUARD".into(),
+                    chars: Vec::new(),
+                    cursor: 0,
+                    purpose: crate::tui::restoretab::RestorePurpose::Target(0),
+                });
+            }),
+            ("scan picker", |st| {
+                st.restore_scan = Some(crate::tui::restoretab::scanpicker::RestoreScanPicker {
+                    roots: Vec::new(),
+                    from_discover: false,
+                    days: Vec::new(),
+                    sel: 0,
+                });
+            }),
+            ("disk picker", |st| {
+                st.restore_disks = Some(crate::tui::restoretab::disks::RestoreDiskPicker {
+                    disks: Vec::new(),
+                    sel: 0,
+                    from_start: false,
+                });
+            }),
+            ("restore confirm", |st| {
+                st.restore_confirm = Some(crate::tui::restoretab::RestoreConfirm {
+                    included: Vec::new(),
+                    skipped: Vec::new(),
+                    offer_root: false,
+                    sudo_note: false,
+                    baremetal: false,
+                    capacity_note: None,
+                });
+            }),
+            ("browse", |st| {
+                st.browse = Some(crate::tui::restoretab::browse::BrowseState {
+                    source: "s".into(),
+                    mnt: std::path::PathBuf::from("/nonexistent-guard-test"),
+                    cwd: std::path::PathBuf::new(),
+                    entries: Vec::new(),
+                    sel: 0,
+                    depth: 0,
+                });
+            }),
+        ];
+
+        for (label, open) in cases {
+            let mut st = State::new(Some(pp.display().to_string()));
+            assert!(st.profile.is_some(), "{label}: profile must load");
+            st.menu = None; // the menu covers everything by design
+            open(&mut st);
+            st.hits.overlay_rects.clear();
+            let _ = screen_rows(&mut st, 120, 40);
+            assert!(
+                !st.hits.overlay_rects.is_empty(),
+                "{label} must register a guard rect"
+            );
+            assert!(
+                st.hits.click_blocked(0, 0),
+                "{label}: the corner click must be swallowed behind the modal"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 
