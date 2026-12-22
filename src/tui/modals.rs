@@ -356,8 +356,10 @@ pub(crate) fn render_switcher(f: &mut Frame, st: &mut State, area: ratatui::layo
 
 /// New-profile name prompt (#18): a centered box with the typed buffer and
 /// an inverted block at the cursor. Hand-rolled input — keel adds no deps.
-pub(crate) fn render_name_prompt(f: &mut Frame, st: &State, area: ratatui::layout::Rect) {
-    let Some(np) = &st.name_prompt else { return };
+pub(crate) fn render_name_prompt(f: &mut Frame, st: &mut State, area: ratatui::layout::Rect) {
+    // Cloned (not borrowed) so the hit-rect registration below can take
+    // `&mut st.hits` while `np` feeds the rendering.
+    let Some(np) = st.name_prompt.clone() else { return };
     let w = area.width.saturating_sub(4).clamp(40, 84);
     // Hints wrap (Kyo 2026-12-17: nothing gets cut off) and the box sizes
     // itself to them.
@@ -383,6 +385,9 @@ pub(crate) fn render_name_prompt(f: &mut Frame, st: &State, area: ratatui::layou
         width: w,
         height: h,
     };
+    // Modal contract (Kyo 12-22): clicks outside this rect are swallowed
+    // while the prompt is open — nothing behind it may fire.
+    st.hits.overlay_rects.push(parea);
 
     let mut lines: Vec<Line> = Vec::new();
     let verb = if np.purpose == NamePurpose::SaveAs { "saves" } else { "creates" };

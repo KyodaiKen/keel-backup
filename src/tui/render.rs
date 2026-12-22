@@ -39,6 +39,7 @@ pub(crate) fn render(f: &mut Frame, st: &mut State) {
     // geometry.
     st.hits.btns.clear();
     st.hits.rows.clear();
+    st.hits.overlay_rects.clear();
 
     // TUI rework 2026-12-21 (Kyo 14:14 field report): with the greeting
     // menu open the screen behind it must be EMPTY — we don't know what
@@ -132,15 +133,14 @@ pub(crate) fn render(f: &mut Frame, st: &mut State) {
         render_switcher(f, st, chunks[2]);
     }
 
-    // Name prompt LAST among these: it can open while the field editor is
-    // still up (save-as from the editor asks for a name), and the prompt
-    // must sit ON TOP — drawing it first let the editor bury it (Kyo typed
-    // the name blind, 2026-12-18).
+    // Field editor: on top of the picker/switcher family. The NAME PROMPT
+    // moved further down (after the offline picker) — it can open while
+    // the field editor is still up (save-as from the editor asks for a
+    // name) AND, defensively, must never sit under a later-drawn overlay
+    // (Kyo 12-22: a click-through opened it under the source picker, so it
+    // rendered blind — the picker draws after this block).
     if st.field_editor.is_some() {
         render_field_editor(f, st, chunks[2]);
-    }
-    if st.name_prompt.is_some() {
-        render_name_prompt(f, st, chunks[2]);
     }
 
     if st.restore_prompt.is_some() {
@@ -169,6 +169,14 @@ pub(crate) fn render(f: &mut Frame, st: &mut State) {
     // overlay (it only ever opens FROM the confirm in a live env).
     if st.offline_picker.is_some() {
         crate::tui::offline::render_offline_picker(f, st, chunks[2]);
+    }
+
+    // Name prompt on top of EVERY overlay above (field editor, pickers,
+    // confirm, offline picker) — it must never render blind under one
+    // (Kyo 12-22). The click-through that could open it under the source
+    // picker is now swallowed by the overlay-rect guard in mouse.rs.
+    if st.name_prompt.is_some() {
+        render_name_prompt(f, st, chunks[2]);
     }
 
     // TUI rework 2026-12-21: the generic dialog sits on TOP of everything
@@ -629,6 +637,104 @@ mod tests {
         let before = st.tab;
         crate::tui::mouse::mouse_down(&mut st, 35, 1);
         assert_eq!(st.tab, before, "tab unchanged while the dialog is open");
+    }
+
+    /// Kyo 12-22 field report: "New" was clickable THROUGH the open offline
+    /// source picker (the plan-view button bar sits below the centred
+    /// picker, outside its rect) — the name prompt then opened BURIED under
+    /// the picker and every later key/Enter went to the picker's key layer,
+    /// so Mount fired with no profile and "nothing happened". The overlay
+    /// rects must swallow clicks outside the picker; its own buttons stay
+    /// clickable.
+    #[test]
+    fn offline_picker_blocks_click_through_to_background() {
+        let mut st = State::new(None);
+        st.menu = None; // the menu is the root screen — close it to reach the plan view
+        st.tab = 1;
+        st.offline_picker = Some(crate::tui::offline::OfflineSourcePicker {
+            disks: vec![crate::tui::offline::OfflineSource {
+                disk: "sda".into(),
+                model: String::new(),
+                part: crate::restore::discover::MountCandidate {
+                    dev: "/dev/sda2".into(),
+                    name: "sda2".into(),
+                    fstype: "ext4".into(),
+                    label: String::new(),
+                    size_bytes: 1000,
+                },
+            }],
+            sel: 0,
+            reason: "test".into(),
+        });
+        let _ = screen_rows(&mut st, 120, 40);
+        // New is registered behind the picker — but its position lies
+        // outside the picker rect, so the click must be swallowed.
+        let new_rect = st
+            .hits
+            .btns
+            .iter()
+            .rev()
+            .find(|b| b.cmd == "pv:new")
+            .expect("New button registered")
+            .rect;
+        let (cx, cy) = (new_rect.x + 1, new_rect.y);
+        assert!(
+            st.hits.click_blocked(cx, cy),
+            "New's position must sit outside the picker rect"
+        );
+        crate::tui::mouse::mouse_down(&mut st, cx, cy);
+        assert!(
+            st.name_prompt.is_none(),
+            "New must not fire through the open picker"
+        );
+        // The picker's OWN buttons stay clickable (inside its rect).
+        let mount_rect = st
+            .hits
+            .btns
+            .iter()
+            .rev()
+            .find(|b| b.cmd == "off:mount")
+            .expect("Mount button registered")
+            .rect;
+        let (mx, my) = (mount_rect.x + 1, mount_rect.y);
+        assert!(!st.hits.click_blocked(mx, my), "Mount must stay clickable");
+    }
+
+    /// Kyo 12-22 (defensive z-order): with BOTH open (the click-through
+    /// that could produce this is now swallowed, but state can still
+    /// stack them), the name prompt must render ON TOP of the offline
+    /// picker — its title must stay visible.
+    #[test]
+    fn name_prompt_renders_on_top_of_offline_picker() {
+        let mut st = State::new(None);
+        st.menu = None;
+        st.tab = 1;
+        st.offline_picker = Some(crate::tui::offline::OfflineSourcePicker {
+            disks: vec![crate::tui::offline::OfflineSource {
+                disk: "sda".into(),
+                model: String::new(),
+                part: crate::restore::discover::MountCandidate {
+                    dev: "/dev/sda2".into(),
+                    name: "sda2".into(),
+                    fstype: "ext4".into(),
+                    label: String::new(),
+                    size_bytes: 1000,
+                },
+            }],
+            sel: 0,
+            reason: "test".into(),
+        });
+        st.name_prompt = Some(crate::tui::state::NamePrompt {
+            title: "ZORDER2-MARKER".into(),
+            chars: Vec::new(),
+            cursor: 0,
+            purpose: crate::tui::state::NamePurpose::NewProfile,
+        });
+        let rows = screen_rows(&mut st, 120, 40);
+        assert!(
+            rows.iter().any(|r| r.contains("ZORDER2-MARKER")),
+            "the name prompt's title must be visible on top of the picker"
+        );
     }
 
     /// Kyo 15:57 field report: the save-warning's buttons rendered BELOW

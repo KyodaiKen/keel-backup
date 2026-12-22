@@ -671,6 +671,10 @@ pub(crate) fn render_offline_picker(f: &mut Frame, st: &mut State, area: ratatui
         width: w,
         height: h,
     };
+    // Modal contract (Kyo 12-22): clicks outside this rect are swallowed
+    // while the picker is open — the plan-view buttons behind it (New,
+    // Source, …) must not fire through the overlay.
+    st.hits.overlay_rects.push(parea);
     let content_h = h.saturating_sub(2 + bar_h) as usize;
     // Rows sit at 3 + i*2 within the content (header, reason, blank).
     let sel_line = 3 + p.sel.saturating_mul(2);

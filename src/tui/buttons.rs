@@ -162,6 +162,13 @@ pub(crate) struct FrameHits {
     /// The command of the button under the cursor (Moved events) — the
     /// hover highlight. Input state, survives frame rebuilds.
     pub(crate) hover: Option<String>,
+    /// Rects of the modal overlays drawn THIS frame (offline source picker,
+    /// name prompt, dialogs…). While non-empty, clicks outside ALL of them
+    /// are swallowed — the modal contract (Kyo 12-22 field report: "New"
+    /// was clickable THROUGH the open source picker, so the name prompt
+    /// opened buried under it and every later key went to the picker).
+    /// Frame geometry, cleared with btns/rows every frame.
+    pub(crate) overlay_rects: Vec<Rect>,
 }
 
 impl FrameHits {
@@ -195,6 +202,16 @@ impl FrameHits {
     pub(crate) fn release(&mut self) {
         self.pressed = None;
         self.press_rect = None;
+    }
+
+    /// True when (x, y) must be SWALLOWED: a modal overlay is open and the
+    /// point sits outside every overlay rect — a click-through onto the
+    /// buttons/rows behind it (Kyo 12-22). No overlay open → nothing is
+    /// blocked; an overlay that has not registered its rect yet blocks
+    /// nothing (safe incremental pattern).
+    pub(crate) fn click_blocked(&self, x: u16, y: u16) -> bool {
+        !self.overlay_rects.is_empty()
+            && !self.overlay_rects.iter().any(|r| r.contains(Position { x, y }))
     }
 }
 

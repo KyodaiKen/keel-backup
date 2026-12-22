@@ -339,8 +339,14 @@ pub(crate) fn run_loop(
                         }
                         // Hover highlight follows the cursor (button_at
                         // only hit-tests ENABLED buttons — greyed ones
-                        // never highlight).
-                        st.hits.hover = st.hits.button_at(col, row).map(str::to_string);
+                        // never highlight). Outside every open overlay's
+                        // rect: no hover (nothing behind a modal may light
+                        // up — Kyo 12-22 click-through).
+                        st.hits.hover = if st.hits.click_blocked(col, row) {
+                            None
+                        } else {
+                            st.hits.button_at(col, row).map(str::to_string)
+                        };
                         continue;
                     }
                     _ => continue,

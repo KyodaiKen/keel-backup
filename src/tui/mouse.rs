@@ -19,8 +19,13 @@ use crate::tui::buttons::{RowKind, FrameHits};
 use crate::tui::state::State;
 
 /// Mouse button DOWN at (col, row): a button press sinks it; otherwise a
-/// list-row click selects that row.
+/// list-row click selects that row. A click outside every open overlay's
+/// rect is swallowed (the modal contract — Kyo 12-22: "New" fired THROUGH
+/// the open source picker).
 pub(crate) fn mouse_down(st: &mut State, col: u16, row: u16) {
+    if st.hits.click_blocked(col, row) {
+        return;
+    }
     if let Some(cmd) = st.hits.button_at(col, row) {
         let rect = st
             .hits
@@ -45,6 +50,9 @@ pub(crate) fn mouse_down(st: &mut State, col: u16, row: u16) {
 /// row BODY fires: the checkbox sub-rect (PlanToggle) already toggled on
 /// the first click, and re-firing would cancel it out.
 pub(crate) fn mouse_double_click(st: &mut State, col: u16, row: u16) {
+    if st.hits.click_blocked(col, row) {
+        return;
+    }
     let plan_row = st
         .hits
         .row_at(col, row)
@@ -58,11 +66,14 @@ pub(crate) fn mouse_double_click(st: &mut State, col: u16, row: u16) {
 /// Mouse button UP at (col, row): a release INSIDE the pressed button fires
 /// its command; anywhere else just cancels the press (raise).
 pub(crate) fn mouse_up(st: &mut State, col: u16, row: u16) {
+    // A blocked release still clears a sunk press (the overlay may have
+    // closed between Down and Up) but never fires the command.
+    let blocked = st.hits.click_blocked(col, row);
     let fired = st
         .hits
         .pressed
         .clone()
-        .filter(|_| st.hits.press_contains(col, row));
+        .filter(|_| !blocked && st.hits.press_contains(col, row));
     st.hits.release();
     if let Some(cmd) = fired {
         fire_command(st, &cmd);
