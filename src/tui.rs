@@ -38,6 +38,7 @@ mod restoretab;
 mod render;
 mod modals;
 mod offline;
+mod preflight;
 mod run;
 
 pub use run::run_app;

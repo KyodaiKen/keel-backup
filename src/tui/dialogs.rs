@@ -8,6 +8,7 @@
 //! layer in `run.rs`): `close`, `menu`, `quit` — anything else answers
 //! with an honest "not wired yet" message instead of dying silently.
 
+use crossterm::event::KeyCode;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -164,6 +165,20 @@ pub(crate) fn choice_activate_index(st: &mut State, idx: usize) {
         "run:abort" => {
             st.dialog = None;
             st.pending_abort = true;
+        }
+        // B2/Q (Kyo 2026-12-22): the tool-check gate's "Start anyway" —
+        // the override. `preflight_ok` makes the run-start path skip the
+        // gate; the stashed `y` rides the confirm-overlay stash pattern
+        // (mouse.rs `yes`): the mouse-Up arm turns it into a synthetic
+        // KeyEvent so the existing start path (spawn / elevation, which
+        // needs `shared` + LoopAction) runs. The KEYBOARD path has no
+        // consumer — the run loop clears a stale stash at the top of
+        // every iteration, and the user just presses `y` again (the gate
+        // is now skipped).
+        "pf:go" => {
+            st.dialog = None;
+            st.preflight_ok = true;
+            st.pending_confirm_click = Some(KeyCode::Char('y'));
         }
         // Inc ⑤: the install/uninstall/repair confirms arm the op; the
         // elevation happens via LoopAction::Elevate at the top of

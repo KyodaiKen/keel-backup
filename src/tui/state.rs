@@ -449,6 +449,11 @@ pub(crate) struct State {
     // this; run_loop interrupts the running process at the top of the
     // next iteration (it holds the Arc the interrupt functions need).
     pub(crate) pending_abort: bool,
+    // B2/Q (Kyo 2026-12-22): the tool preflight gate passed (or the user
+    // overrode it via "Start anyway") — the run-start path skips the
+    // gate from here on. Reset per process; the gate re-runs on every
+    // `y` until it passes, so install-then-retry just works.
+    pub(crate) preflight_ok: bool,
     // TUI rework 2026-12-21: the greeting menu (root screen — open at
     // startup in ALL environments, re-openable via ESC from idle mode
     // screens) and the generic modal dialog (confirmations + the future
@@ -548,6 +553,7 @@ impl State {
             pending_install: None,
             install_elevate: false,
             pending_abort: false,
+            preflight_ok: false,
         };
         st.reload();
         st

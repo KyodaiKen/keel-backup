@@ -152,6 +152,15 @@ pub(crate) fn run_loop(
     // arrives individually, so the second one is synthesized here.
     let mut last_click: Option<(u16, u16, std::time::Instant)> = None;
     loop {
+        // B2/Q: `pending_confirm_click` lives ONLY within one mouse-Up
+        // iteration — the confirm-overlay / tool-check buttons stash their
+        // mirrored key and the Up arm consumes it via a synthetic
+        // KeyEvent. A stash that survives to the next iteration is stale
+        // (the KEYBOARD path activated the dialog choice — it has no
+        // consumer) and would fire an unintended `y` on the next mouse
+        // click anywhere — clear it here, before any event is read.
+        shared.lock().expect("state lock").pending_confirm_click = None;
+
         // Inc ⑤: the menu armed an install/uninstall/repair — hand the
         // terminal back to run_app for a clean `sudo -v` prompt (no raw
         // mode, no alt screen). Checked FIRST: the op must not run while
@@ -481,6 +490,37 @@ pub(crate) fn run_loop(
         if st.confirm_start {
             match ev.code {
                 KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    // Bug 3b1e608-2: in a LIVE environment the plan's tree
+                    // sources point at the LIVE system — the offline source
+                    // picker must run first (mount ro + remap) unless an
+                    // offline source is already mounted. The picker sits on
+                    // top of the confirm layer (key_offline + render).
+                    // B2/Q: it runs BEFORE the root check / tool gate — the
+                    // remap swaps the methods (btrfs → squashfs/tar), so the
+                    // gate must see the FINAL plan. Side effect (accepted):
+                    // a non-root live user now sees the picker first and the
+                    // mount fails with mount(8)'s reason — the old order
+                    // elevated and ran the UNREMAPMED plan (backing up the
+                    // live system), which was the worse bug.
+                    if st.offline_mount.is_none()
+                        && crate::tui::restoretab::disks::live_env_reason().is_some()
+                    {
+                        crate::tui::offline::open_source_picker(&mut st);
+                        continue;
+                    }
+                    // B2/Q (Kyo 2026-12-22): the tool preflight gate — normal
+                    // live ISOs ship no borg/mksquashfs, and the per-method
+                    // runtime gates only surface that mid-run. The gate checks
+                    // every tool the plan's methods need (which + smoke test)
+                    // and opens the verdict dialog on anything missing;
+                    // "Start anyway" overrides (pf:go). The per-method gates
+                    // stay as the last line of defence.
+                    if !st.preflight_ok {
+                        match crate::tui::preflight::gate(&mut st) {
+                            crate::tui::preflight::Gate::Ready => {}
+                            crate::tui::preflight::Gate::Dialog => continue,
+                        }
+                    }
                     if !st.is_root {
                         // #11: the run needs root — don't spawn one that would
                         // just fail the root check; hand the terminal to
@@ -495,17 +535,6 @@ pub(crate) fn run_loop(
                             continue;
                         }
                         return Ok(LoopAction::Elevate);
-                    }
-                    // Bug 3b1e608-2: in a LIVE environment the plan's tree
-                    // sources point at the LIVE system — the offline source
-                    // picker must run first (mount ro + remap) unless an
-                    // offline source is already mounted. The picker sits on
-                    // top of the confirm layer (key_offline + render).
-                    if st.offline_mount.is_none()
-                        && crate::tui::restoretab::disks::live_env_reason().is_some()
-                    {
-                        crate::tui::offline::open_source_picker(&mut st);
-                        continue;
                     }
                     let shared_c = shared.clone();
                     drop(st);
