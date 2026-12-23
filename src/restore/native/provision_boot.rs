@@ -207,6 +207,11 @@ fn fresh_mount_point() -> Result<PathBuf> {
 }
 
 fn run_mount(args: &[String]) -> Result<()> {
+    // Kyo 2026-12-23: every command that runs gets a log line.
+    let argv: Vec<&str> = std::iter::once("mount")
+        .chain(args.iter().map(|s| s.as_str()))
+        .collect();
+    crate::runlog::cmd(&argv);
     let out = Command::new("mount")
         .args(args)
         .stderr(std::process::Stdio::piped())
@@ -459,6 +464,10 @@ pub(crate) fn run_finalize(day_dir: &Path, disk: &Path, yes: bool) -> Result<()>
     match sh {
         Some(sh) => {
             println!("  chroot: initramfs + boot config + SELinux relabel …");
+            // Kyo 2026-12-23: log the chroot itself; the SCRIPT body is
+            // logged too (it is the command that runs — one line per stage
+            // would be noise; the whole script as ONE quoted arg is exact).
+            crate::runlog::cmd(&["chroot", &root_mnt.display().to_string(), sh, "-c", POST_SCRIPT]);
             let st = Command::new("chroot")
                 .arg(&root_mnt)
                 .arg(sh)

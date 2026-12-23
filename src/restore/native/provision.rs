@@ -396,6 +396,8 @@ fn wipe_argv(disk: &str) -> Vec<String> {
 }
 
 pub(crate) fn run_must(argv: &[&str], what: &str) -> Result<()> {
+    // Kyo 2026-12-23: every command that runs gets a log line.
+    crate::runlog::cmd(argv);
     let (cmd, args) = argv.split_first().context("empty command")?;
     let st = Command::new(cmd).args(args).status().with_context(|| format!("spawning {what}"))?;
     if !st.success() {
@@ -492,6 +494,8 @@ pub(crate) fn run_provision(day_dir: &Path, disk: &Path, yes: bool) -> Result<()
     ));
     std::fs::write(&tmp, &layout_text)
         .with_context(|| format!("writing layout {}", tmp.display()))?;
+    // Kyo 2026-12-23: every command that runs gets a log line.
+    crate::runlog::cmd(&["sfdisk", &disk.display().to_string()]);
     let sf = Command::new("sfdisk")
         .arg(disk)
         .stdin(std::fs::File::open(&tmp).context("opening the layout file")?)
@@ -502,6 +506,7 @@ pub(crate) fn run_provision(day_dir: &Path, disk: &Path, yes: bool) -> Result<()
         bail!("sfdisk failed (exit {}) — the layout was NOT recreated", sf.code().map(|c| c.to_string()).unwrap_or_else(|| "?".into()));
     }
     // partprobe best-effort + settle (bash: `partprobe || true` + sleep 2).
+    crate::runlog::cmd(&["partprobe", &disk.display().to_string()]);
     let _ = Command::new("partprobe").arg(disk).stderr(std::process::Stdio::null()).status();
     std::thread::sleep(std::time::Duration::from_secs(2));
 
@@ -522,6 +527,8 @@ pub(crate) fn run_provision(day_dir: &Path, disk: &Path, yes: bool) -> Result<()
                 println!("  ok {} ({})", dev.display(), s.fstype);
                 if let Some(st) = &stamp {
                     let sargv: Vec<&str> = st.iter().map(|x| x.as_str()).collect();
+                    // Kyo 2026-12-23: every command that runs gets a log line.
+                    crate::runlog::cmd(&sargv);
                     let ok = Command::new(sargv[0])
                         .args(&sargv[1..])
                         .status()
@@ -582,6 +589,8 @@ pub(crate) fn run_subvol_layout(disk: &Path, subvols: &[SubvolSpec]) -> Result<(
             );
         }
         let mnt = PathBuf::from(String::from_utf8_lossy(&mk.stdout).trim().to_string());
+        // Kyo 2026-12-23: every command that runs gets a log line.
+        crate::runlog::cmd(&["mount", "-o", "subvolid=5", &dev.display().to_string(), &mnt.display().to_string()]);
         let m = Command::new("mount")
             .args(["-o", "subvolid=5"])
             .arg(&dev)
@@ -620,6 +629,8 @@ pub(crate) fn run_subvol_layout(disk: &Path, subvols: &[SubvolSpec]) -> Result<(
             println!("  ok subvol {name} (on {})", dev.display());
         }
         if names.contains(&"@") {
+            // Kyo 2026-12-23: every command that runs gets a log line.
+            crate::runlog::cmd(&["btrfs", "subvolume", "list", &mnt.display().to_string()]);
             let list = Command::new("btrfs")
                 .args(["subvolume", "list"])
                 .arg(&mnt)

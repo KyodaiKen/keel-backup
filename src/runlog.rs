@@ -101,6 +101,26 @@ pub fn note(s: &str) {
     }
 }
 
+/// Command-level log line (Kyo 2026-12-23: "make it so every single command
+/// ran is also logged"). One line per external command, argv quoted so it
+/// survives copy-paste into a shell. No-op when no run log is installed.
+pub fn cmd(argv: &[&str]) {
+    let q: Vec<String> = argv.iter().map(|a| shell_quote(a)).collect();
+    note(&format!("cmd: {}", q.join(" ")));
+}
+
+/// Minimal POSIX shell quoting: plain tokens stay bare, everything else
+/// gets single-quoted (embedded quotes via the '\"' '\"' idiom).
+fn shell_quote(a: &str) -> String {
+    if !a.is_empty()
+        && a.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "/_.-:=@%+,".contains(c))
+    {
+        return a.to_string();
+    }
+    format!("'{}'", a.replace('\'', "'\\''"))
+}
+
 impl RunLog {
     /// Open the local log and write the banner. `profile` is the profile
     /// path as loaded (for the banner only). Never fails: on any I/O error
@@ -621,5 +641,43 @@ mod tests {
         assert_eq!(hum_dur(Duration::from_secs(9)), "9s");
         assert_eq!(hum_dur(Duration::from_secs(83)), "1m 23s");
         assert_eq!(hum_dur(Duration::from_secs(3725)), "1h 02m");
+    }
+
+    #[test]
+    fn shell_quote_keeps_plain_bare_and_quotes_everything_else() {
+        // Plain tokens (paths, flags, numbers) stay unquoted for readability.
+        assert_eq!(shell_quote("mount"), "mount");
+        assert_eq!(shell_quote("-o"), "-o");
+        assert_eq!(shell_quote("subvolid=5"), "subvolid=5");
+        assert_eq!(shell_quote("/dev/nvme0n1p1"), "/dev/nvme0n1p1");
+        assert_eq!(shell_quote("123"), "123");
+        // Whitespace / shell metacharacters force single quotes.
+        assert_eq!(shell_quote("a b"), "'a b'");
+        assert_eq!(shell_quote(""), "''");
+        assert_eq!(shell_quote("a'b"), "'a'\\''b'");
+        assert_eq!(shell_quote("$(rm)"), "'$(rm)'");
+    }
+
+    #[test]
+    fn cmd_writes_a_single_quoted_argv_line() {
+        let tmp = std::env::temp_dir().join(format!("keel-cmd-test-{}", std::process::id()));
+        fs::create_dir_all(&tmp).ok();
+        let log = tmp.join("cmd.log");
+        let l = Arc::new(Mutex::new(RunLog {
+            local: Some(fs::File::create(&log).unwrap()),
+            local_path: None,
+            dest: None,
+            dest_path: None,
+            dest_name: "cmd.log".into(),
+            banner: "B".into(),
+            start: Instant::now(),
+            dry_run: false,
+            src_start: HashMap::new(),
+        }));
+        init_global(l);
+        cmd(&["mount", "-o", "subvolid=5", "/dev/sda1", "/mnt/x y"]);
+        let body = read(&log);
+        assert!(body.contains("cmd: mount -o subvolid=5 /dev/sda1 '/mnt/x y'"), "got: {body}");
+        fs::remove_dir_all(&tmp).ok();
     }
 }

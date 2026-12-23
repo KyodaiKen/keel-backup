@@ -164,6 +164,11 @@ pub(crate) fn load_nvram(day_dir: &Path) -> Result<Option<String>> {
 }
 
 fn efibootmgr(args: &[&str]) -> Option<String> {
+    // Kyo 2026-12-23: every command that runs gets a log line.
+    let mut argv: Vec<&str> = Vec::with_capacity(args.len() + 1);
+    argv.push("efibootmgr");
+    argv.extend_from_slice(args);
+    crate::runlog::cmd(&argv);
     let out = Command::new("efibootmgr").args(args).output().ok()?;
     if out.status.success() {
         Some(String::from_utf8_lossy(&out.stdout).into_owned())

@@ -298,6 +298,14 @@ fn delete_placeholder_subvol(path: &Path, name: &str, expected: &BTreeSet<String
         .parent()
         .with_context(|| format!("placeholder {} has no parent directory", path.display()))?;
     if is_default_subvol(top, path)? {
+        // Kyo 2026-12-23: every command that runs gets a log line.
+        crate::runlog::cmd(&[
+            "btrfs",
+            "subvolume",
+            "set-default",
+            "5",
+            &top.display().to_string(),
+        ]);
         let st = Command::new("btrfs")
             .args(["subvolume", "set-default", "5"])
             .arg(top)
@@ -313,6 +321,8 @@ fn delete_placeholder_subvol(path: &Path, name: &str, expected: &BTreeSet<String
         }
         println!("  ok re-pointed default subvol to the FS top — placeholder '{name}' is deletable");
     }
+    // Kyo 2026-12-23: every command that runs gets a log line.
+    crate::runlog::cmd(&["btrfs", "subvolume", "delete", &path.display().to_string()]);
     let out = Command::new("btrfs")
         .args(["subvolume", "delete"])
         .arg(path)
@@ -763,6 +773,14 @@ fn ensure_subvol_layout(disk: &Path, spec: &provision::ProvisionSpec) -> Result<
     for (num, names) in by_part {
         let dev = provision::resolve_part_disk(disk, num)?;
         let mnt = fresh_mount_point()?;
+        // Kyo 2026-12-23: every command that runs gets a log line.
+        crate::runlog::cmd(&[
+            "mount",
+            "-o",
+            "subvolid=5",
+            &dev.display().to_string(),
+            &mnt.display().to_string(),
+        ]);
         let m = Command::new("mount")
             .args(["-o", "subvolid=5"])
             .arg(&dev)
@@ -854,6 +872,15 @@ fn mount_partitions(
             args.push("subvolid=5");
         }
         args.push(mnt_str.as_str());
+        // Kyo 2026-12-23: every command that runs gets a log line.
+        let dev_s = dev.display().to_string();
+        {
+            let mut argv: Vec<&str> = Vec::with_capacity(args.len() + 2);
+            argv.push("mount");
+            argv.push(&dev_s);
+            argv.extend_from_slice(&args);
+            crate::runlog::cmd(&argv);
+        }
         let mres = Command::new("mount")
             .arg(&dev)
             .args(&args)

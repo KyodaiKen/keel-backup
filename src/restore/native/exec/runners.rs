@@ -211,6 +211,8 @@ pub(super) fn run_tar(step: &Step, root: bool, mp: &MultiProgress, ev: Option<&S
     // owns the handle; zstd reads from OUR pipe so the pump can count.
     let mut art_file = std::fs::File::open(art)
         .with_context(|| format!("failed to open stream {}", art.display()))?;
+    // Kyo 2026-12-23: every command that runs gets a log line.
+    crate::runlog::cmd(&["zstd", "-dc"]);
     let mut zstd = Command::new("zstd")
         .arg("-dc")
         .stdin(Stdio::piped())
@@ -243,6 +245,11 @@ pub(super) fn run_tar(step: &Step, root: bool, mp: &MultiProgress, ev: Option<&S
     }
     if root {
         targs.push("--same-owner".to_string());
+    }
+    {
+        let mut argv: Vec<&str> = vec!["tar"];
+        argv.extend(targs.iter().map(|s| s.as_str()));
+        crate::runlog::cmd(&argv);
     }
     let mut tar = Command::new("tar")
         .args(&targs)
@@ -375,6 +382,8 @@ pub(super) fn run_btrfs(step: &Step, mp: &MultiProgress, ev: Option<&StepEvents>
     // owns the handle; zstd reads from OUR pipe so the pump can count.
     let mut art_file = std::fs::File::open(art)
         .with_context(|| format!("failed to open stream {}", art.display()))?;
+    // Kyo 2026-12-23: every command that runs gets a log line.
+    crate::runlog::cmd(&["zstd", "-dc"]);
     let mut zstd = Command::new("zstd")
         .arg("-dc")
         .stdin(Stdio::piped())
@@ -382,6 +391,10 @@ pub(super) fn run_btrfs(step: &Step, mp: &MultiProgress, ev: Option<&StepEvents>
         .stderr(Stdio::piped())
         .spawn()
         .context("failed to spawn zstd")?;
+    {
+        let t = step.target.display().to_string();
+        crate::runlog::cmd(&["btrfs", "receive", &t]);
+    }
     let mut recv = Command::new("btrfs")
         .args(["receive"])
         .arg(&step.target)
@@ -523,6 +536,13 @@ pub(super) fn run_btrfs(step: &Step, mp: &MultiProgress, ev: Option<&StepEvents>
             )
         })?;
     }
+    crate::runlog::cmd(&[
+        "btrfs",
+        "subvolume",
+        "snapshot",
+        &step.target.join(&new).display().to_string(),
+        &dest.display().to_string(),
+    ]);
     let snap = Command::new("btrfs")
         .args(["subvolume", "snapshot"])
         .arg(step.target.join(&new))
@@ -540,6 +560,7 @@ pub(super) fn run_btrfs(step: &Step, mp: &MultiProgress, ev: Option<&StepEvents>
     // landing means the destination appeared between the clear and the
     // snapshot; keep the received copy for manual placement instead of
     // pretending success.
+    crate::runlog::cmd(&["btrfs", "subvolume", "show", &dest.display().to_string()]);
     let verify = Command::new("btrfs")
         .args(["subvolume", "show"])
         .arg(&dest)
@@ -555,6 +576,12 @@ pub(super) fn run_btrfs(step: &Step, mp: &MultiProgress, ev: Option<&StepEvents>
         );
     }
     // A leftover received copy is harmless; never abort the restore over it.
+    crate::runlog::cmd(&[
+        "btrfs",
+        "subvolume",
+        "delete",
+        &step.target.join(&new).display().to_string(),
+    ]);
     let del = Command::new("btrfs")
         .args(["subvolume", "delete"])
         .arg(step.target.join(&new))
@@ -575,6 +602,7 @@ pub(super) fn run_btrfs(step: &Step, mp: &MultiProgress, ev: Option<&StepEvents>
 /// the caller treats that as an empty baseline/successor, same as the
 /// shell idiom's `2>/dev/null`.
 fn subvol_list(target: &Path) -> Vec<String> {
+    crate::runlog::cmd(&["btrfs", "subvolume", "list", &target.display().to_string()]);
     Command::new("btrfs")
         .args(["subvolume", "list"])
         .arg(target)
@@ -617,6 +645,7 @@ fn cleanup_partial_receive(target: &Path, before: &[String]) {
         return;
     };
     let path = target.join(&left);
+    crate::runlog::cmd(&["btrfs", "subvolume", "delete", &path.display().to_string()]);
     match Command::new("btrfs")
         .args(["subvolume", "delete"])
         .arg(&path)
@@ -672,6 +701,21 @@ pub(super) fn run_borg(step: &Step, mp: &MultiProgress, ev: Option<&StepEvents>)
     cmd.arg("extract").arg("--progress").arg(format!("{repo}::{archive}"));
     if strip > 0 {
         cmd.arg("--strip-components").arg(strip.to_string());
+    }
+    {
+        // Kyo 2026-12-23: every command that runs gets a log line.
+        let mut argv: Vec<String> = vec![
+            "borg".to_string(),
+            "extract".to_string(),
+            "--progress".to_string(),
+            format!("{repo}::{archive}"),
+        ];
+        if strip > 0 {
+            argv.push("--strip-components".to_string());
+            argv.push(strip.to_string());
+        }
+        let refs: Vec<&str> = argv.iter().map(|s| s.as_str()).collect();
+        crate::runlog::cmd(&refs);
     }
     cmd.current_dir(&step.target)
         .stdout(Stdio::null())
@@ -818,6 +862,16 @@ pub(super) fn run_squashfs(step: &Step, root: bool, mp: &MultiProgress, ev: Opti
             );
         }
         let mnt = std::path::PathBuf::from(String::from_utf8_lossy(&mk.stdout).trim().to_string());
+        // Kyo 2026-12-23: every command that runs gets a log line.
+        crate::runlog::cmd(&[
+            "mount",
+            "-t",
+            "squashfs",
+            "-o",
+            "ro,loop",
+            &art.display().to_string(),
+            &mnt.display().to_string(),
+        ]);
         let m = Command::new("mount")
             .args(["-t", "squashfs", "-o", "ro,loop"])
             .arg(art)
@@ -848,6 +902,14 @@ pub(super) fn run_squashfs(step: &Step, root: bool, mp: &MultiProgress, ev: Opti
     // Fallback (non-root, or the mount failed): unsquashfs without xattrs —
     // security.* labels need CAP_FSETID, and without the flag unsquashfs
     // extracts everything yet exits non-zero on the first SELinux xattr.
+    // Kyo 2026-12-23: every command that runs gets a log line.
+    crate::runlog::cmd(&[
+        "unsquashfs",
+        "-no-xattrs",
+        "-d",
+        &step.target.display().to_string(),
+        &art.display().to_string(),
+    ]);
     let mut u = Command::new("unsquashfs")
         .args(["-no-xattrs", "-d"])
         .arg(&step.target)
@@ -949,6 +1011,14 @@ fn rsync_pass(
     // total is known up front and the percentage never goes backwards (Kyo
     // field report 2026-12-17: incremental recursion discovers files
     // mid-copy → % fluctuates/drops).
+    // Kyo 2026-12-23: every command that runs gets a log line.
+    {
+        let mut argv: Vec<&str> = vec!["rsync"];
+        argv.extend_from_slice(args);
+        argv.push(src);
+        argv.push(dst);
+        crate::runlog::cmd(&argv);
+    }
     let mut rs = Command::new("rsync")
         .args(args)
         .arg(src)
@@ -1074,6 +1144,13 @@ pub(super) fn run_plain(step: &Step, mp: &MultiProgress, _ev: Option<&StepEvents
     bar.set_style(ProgressStyle::default_spinner().tick_chars(TICKS));
     bar.set_message(format!("restoring {} (plain)", step.name));
 
+    // Kyo 2026-12-23: every command that runs gets a log line.
+    crate::runlog::cmd(&[
+        "cp",
+        "-a",
+        &dir.join(".").display().to_string(),
+        &step.target.display().to_string(),
+    ]);
     let mut cp = Command::new("cp")
         .arg("-a")
         .arg(dir.join("."))
