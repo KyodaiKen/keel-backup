@@ -489,6 +489,16 @@ pub fn build_plan(profile_path: &Path, profile: &Profile) -> Result<Plan> {
         }
     }
 
+    // B3 (Kyo 2026-12-23 offline field test): a profile saved AFTER an
+    // offline remap carries the /mnt/keel-offline-* paths — every rebuild
+    // from it lost the manifest identity (only the picker's remap step set
+    // it), so the manifest said `source: /mnt/keel-offline-…/@` and
+    // RESTORE.sh failed with "no restorable OS capture". Stamp the
+    // identity for ANY tree under an offline mount, right here — every
+    // build path (TUI load/edit/rebuild, CLI run) produces the LIVE-path
+    // manifest.
+    stamp_offline_manifest_identity(&mut items);
+
     Ok(Plan {
         profile_path: profile_path.to_path_buf(),
         profile_name: profile.name.clone(),
@@ -497,6 +507,89 @@ pub fn build_plan(profile_path: &Path, profile: &Profile) -> Result<Plan> {
         items,
         skipped,
     })
+}
+
+/// B3: `/mnt/keel-offline-<disk>` when the path sits under such a mount
+/// point (the offline picker's convention), None otherwise.
+fn offline_mount_prefix(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    use std::path::Component;
+    let mut it = path.components();
+    // Absolute paths start with RootDir — skip it; relative paths are
+    // rejected outright (tree sources must be absolute).
+    match it.next() {
+        Some(Component::RootDir) => {}
+        _ => return None,
+    }
+    if it.next()? != Component::Normal(std::ffi::OsStr::new("mnt")) {
+        return None;
+    }
+    let Component::Normal(name) = it.next()? else {
+        return None;
+    };
+    let name = name.to_string_lossy();
+    let disk = name.strip_prefix("keel-offline-")?;
+    if disk.is_empty() {
+        return None;
+    }
+    Some(std::path::Path::new("/mnt").join(format!("keel-offline-{disk}")))
+}
+
+/// B3: the default subvolume's name — in a top-level view the default
+/// subvolume is the one carrying the system's `/etc` (its `etc/fstab` is
+/// also what `offline_fstab_map_at` reads). None when nothing has an
+/// etc/fstab (the heuristic naming takes over).
+fn discover_default_subvol(mp: &std::path::Path) -> Option<String> {
+    for e in std::fs::read_dir(mp).ok()?.flatten() {
+        let p = e.path();
+        if p.is_dir() && p.join("etc").join("fstab").is_file() {
+            if let Some(n) = p.file_name() {
+                return Some(n.to_string_lossy().into_owned());
+            }
+        }
+    }
+    None
+}
+
+/// B3: stamp the manifest identity for every tree source under a
+/// `/mnt/keel-offline-*` mount — the manifest's `source:` must be the
+/// LIVE path (RESTORE.sh keys on "/" for the OS; the restore side places
+/// by path), while the capture reads the offline mount. Items that
+/// already carry an identity (the picker's remap step applies the same
+/// derivation from the mount-time values) are left alone.
+fn stamp_offline_manifest_identity(items: &mut [crate::plan::PlanItem]) {
+    for it in items.iter_mut() {
+        if it.manifest_source.is_some() {
+            continue;
+        }
+        let Some(tree) = it.tree.as_deref() else { continue };
+        let Some(mp) = offline_mount_prefix(tree) else { continue };
+        let Ok(rel) = tree.strip_prefix(&mp) else { continue };
+        let rel = rel.to_string_lossy().trim_start_matches('/').to_string();
+        let top_level = crate::detect::mounted_subvolid(&mp).as_deref() == Some("5");
+        // The default subvolume is the one carrying /etc — in a top-level
+        // view it is the only directory with an etc/fstab. Plain view: the
+        // mount IS the default subvolume (rel paths sit inside it).
+        let root_subvol = if top_level {
+            discover_default_subvol(&mp)
+        } else {
+            None
+        };
+        let map = crate::suggest::offline_fstab_map_at(&mp, root_subvol.as_deref());
+        it.manifest_source = Some(if rel.is_empty() {
+            "/".to_string()
+        } else {
+            crate::suggest::offline_live_path(&rel, root_subvol.as_deref(), &map, top_level)
+        });
+        it.manifest_subvol = if rel.is_empty() {
+            // The mount itself is the root: its subvolume is the default.
+            // None → run resolves the mount's `subvol=` option (findmnt).
+            root_subvol
+        } else {
+            // Subvolume root under the mount → its filesystem-top name
+            // ("@home", "@/var/lib/portables" → "@var/lib/portables").
+            crate::detect::subvol_path_from_top(tree)
+        };
+    }
 }
 
 pub(crate) fn describe_destination(d: &Destination) -> String {
@@ -636,5 +729,34 @@ mod tests {
 
         // Clean: portable `**/` form + tar/borg/squashfs → nothing.
         assert!(exclude_warnings(&ex, &[m(MethodKind::Tar), m(MethodKind::Borg), m(MethodKind::Squashfs)]).is_empty());
+    }
+
+    /// B3 (Kyo 2026-12-23): the offline mount prefix parser — only
+    /// `/mnt/keel-offline-<disk>` roots match; deeper paths pass through
+    /// with the mount prefix intact.
+    #[test]
+    fn offline_mount_prefix_parses_the_convention() {
+        let mp = std::path::Path::new("/mnt/keel-offline-nvme0n1");
+        assert_eq!(offline_mount_prefix(&mp.join("@")), Some(mp.to_path_buf()));
+        assert_eq!(offline_mount_prefix(&mp.join("@home/var/lib")), Some(mp.to_path_buf()));
+        assert_eq!(offline_mount_prefix(mp), Some(mp.to_path_buf()));
+        assert_eq!(offline_mount_prefix(std::path::Path::new("/home/kyo")), None);
+        assert_eq!(offline_mount_prefix(std::path::Path::new("/mnt/backup")), None);
+        assert_eq!(offline_mount_prefix(std::path::Path::new("/mnt/keel-offline-")), None);
+        assert_eq!(offline_mount_prefix(std::path::Path::new("/x/mnt/keel-offline-sda")), None);
+    }
+
+    /// B3: the default subvolume is the directory carrying etc/fstab —
+    /// a sibling without it never wins, and a bare mount yields None.
+    #[test]
+    fn discover_default_subvol_finds_the_etc_carrier() {
+        let dir = std::env::temp_dir().join(format!("keel-defsubvol-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("@home")).unwrap();
+        std::fs::create_dir_all(dir.join("@/etc")).unwrap();
+        std::fs::write(dir.join("@/etc/fstab"), "# x\n").unwrap();
+        assert_eq!(discover_default_subvol(&dir).as_deref(), Some("@"));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(discover_default_subvol(&dir), None);
     }
 }

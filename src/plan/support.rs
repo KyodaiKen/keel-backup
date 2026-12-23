@@ -149,8 +149,9 @@ fn path_candidate(path: &Path, ev: &EventArc) -> Result<(), String> {
     }
     if !is_mount_point(path) {
         return Err(format!(
-            "path {} is not a mount point — refusing to write backups onto the filesystem below it",
-            path.display()
+            "path {} is not a mount point — refusing to write backups onto the filesystem below it. {}",
+            path.display(),
+            mounted_fs_hint()
         ));
     }
     emit(ev, &RunEvent::Destination(format!("using mounted path {}", path.display())));
@@ -188,6 +189,69 @@ fn root_fs_verdict(mp: &Path) -> RootFsVerdict {
     }
 }
 
+/// B2 (Kyo 2026-12-23 live-USB test): real filesystems mounted right
+/// now — the desktop mounts the backup SSD under /run/media/<user>/<label>,
+/// and a novice who set the destination to a plain path (or the root
+/// guard tripped) needs to SEE those mounts instead of guessing UUIDs.
+/// Pseudo filesystems, the root device's own mounts, and keel's offline
+/// /source mounts stay out; (target, fstype) pairs, findmnt order.
+pub(crate) fn mounted_fs_candidates() -> Vec<(String, String)> {
+    const PSEUDO: &[&str] = &[
+        "tmpfs", "devtmpfs", "proc", "sysfs", "devpts", "cgroup", "cgroup2",
+        "pstore", "tracefs", "debugfs", "securityfs", "ramfs", "squashfs",
+        "overlay", "autofs", "mqueue", "hugetlbfs", "binfmt_misc", "fusectl",
+        "configfs", "efivarfs", "bpf", "nsfs", "rpc_pipefs", "sunrpc",
+    ];
+    let out = match std::process::Command::new("findmnt")
+        .args(["-rn", "-o", "TARGET,FSTYPE"])
+        .output()
+    {
+        Ok(o) if o.status.success() => o,
+        _ => return Vec::new(),
+    };
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let root_dev = crate::detect::device_of("/");
+    let mut v = Vec::new();
+    for line in text.lines() {
+        let mut it = line.split_whitespace();
+        let (Some(t), Some(fs)) = (it.next(), it.next()) else { continue };
+        if t == "/" || PSEUDO.contains(&fs) {
+            continue;
+        }
+        // keel's own territory: offline sources + destination mount points.
+        if t.starts_with("/mnt/keel-") {
+            continue;
+        }
+        // The live media's own mounts (initramfs trees, ISO images).
+        if t.starts_with("/run/initramfs") || t.starts_with("/run/archiso") {
+            continue;
+        }
+        // Same device as the root → the root filesystem's own family
+        // (btrfs subvolume mounts of the root disk count, same as #12).
+        if let Some(rd) = &root_dev {
+            if crate::detect::device_of(t).as_deref() == Some(rd.as_str()) {
+                continue;
+            }
+        }
+        v.push((t.to_string(), fs.to_string()));
+    }
+    v
+}
+
+/// B2: the mounted-filesystems hint appended to a destination refusal —
+/// names what the user could have meant instead of typing a UUID.
+fn mounted_fs_hint() -> String {
+    let cands = mounted_fs_candidates();
+    if cands.is_empty() {
+        return "No other mounted filesystem found — mount the backup device at the mount point first, or add `candidates:` (UUID/LABEL/device) so keel can mount it.".to_string();
+    }
+    let list: Vec<String> = cands.iter().map(|(t, fs)| format!("{t} ({fs})")).collect();
+    format!(
+        "Mounted filesystems found: {} — set the destination mount_point to one of them, or open the destination picker and Stamp the disk (keel adopts an existing mount).",
+        list.join(", ")
+    )
+}
+
 /// #12: refuse a destination that lives on the root filesystem — the
 /// bedroom-pc field failure (~50 GB under /mnt/backup/backups on the root
 /// disk, SSD unmounted). Unknown (findmnt unavailable/unresolvable) → warn
@@ -198,11 +262,9 @@ fn ensure_not_root_fs(mp: &Path, ev: &EventArc) -> Result<()> {
     match root_fs_verdict(mp) {
         RootFsVerdict::SameAsRoot => bail!(
             "destination {} is on the ROOT filesystem — keel will not write \
-             backups onto the disk it is protecting. Mount the backup device \
-             at {} first, or add `candidates:` (UUID/LABEL/device) so keel \
-             can mount it.",
+             backups onto the disk it is protecting. {}",
             mp.display(),
-            mp.display()
+            mounted_fs_hint()
         ),
         RootFsVerdict::Unknown => emit(
             ev,

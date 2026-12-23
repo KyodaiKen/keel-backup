@@ -235,6 +235,42 @@ pub(crate) fn subvol_path_from_mount(path: &Path, findmnt_line: &str) -> Option<
 /// subvolume a distinct st_dev, so st_dev comparison is unreliable here).
 /// Root-free: `findmnt` works unprivileged. Returns `None` when the path
 /// can't be resolved.
+/// Pure: extract one option's value from a findmnt OPTIONS field
+/// (comma/space/newline separated — the same tokenising
+/// `parse_subvol_option` uses). `findmnt_opt(opts, "subvolid")`
+/// on `rw,subvolid=257,subvol=/root` → `"257"`.
+pub(crate) fn findmnt_opt(options: &str, key: &str) -> Option<String> {
+    let prefix = format!("{key}=");
+    for tok in options.split([',', ' ', '\n']) {
+        if let Some(v) = tok.strip_prefix(prefix.as_str()) {
+            if !v.is_empty() {
+                return Some(v.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// The subvolid the mount covering `mp` currently reports (findmnt; None =
+/// not readable, not btrfs, or no subvolid option reported).
+pub(crate) fn mounted_subvolid(mp: &std::path::Path) -> Option<String> {
+    let out = std::process::Command::new("findmnt")
+        .args(["-n", "-o", "FSTYPE,OPTIONS"])
+        .arg(mp)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let line = String::from_utf8_lossy(&out.stdout).into_owned();
+    let mut it = line.split_whitespace();
+    if it.next().unwrap_or("") != "btrfs" {
+        return None;
+    }
+    let opts = it.collect::<Vec<_>>().join(" ");
+    findmnt_opt(&opts, "subvolid")
+}
+
 pub fn device_of(path: &str) -> Option<String> {
     // `--target` resolves to the mount CONTAINING `path` (walking up); the
     // positional form only matches exact mount targets, which would miss
@@ -253,6 +289,23 @@ pub fn device_of(path: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// B1 (Kyo 2026-12-22): findmnt OPTIONS tokenising for the two-step
+    /// mount — `subvolid=` / `subvol=` extraction, wrapped lines, misses.
+    #[test]
+    fn findmnt_opt_extracts_subvol_identity() {
+        let opts = "rw,relatime,seclabel,ssd,discard=async,space_cache=v2,subvolid=257,subvol=/root";
+        assert_eq!(findmnt_opt(opts, "subvolid").as_deref(), Some("257"));
+        assert_eq!(findmnt_opt(opts, "subvol").as_deref(), Some("/root"));
+        // Wrapped OPTIONS (findmnt wraps long lines) + a top-level mount
+        // (subvolid=5; the raw `subvol=/` value trims to empty — the
+        // caller filters it, see the offline mount in tui/offline.rs).
+        let wrapped = "rw,relatime,subvolid=5,subvol=/\n ro,seclabel";
+        assert_eq!(findmnt_opt(wrapped, "subvolid").as_deref(), Some("5"));
+        assert_eq!(findmnt_opt(wrapped, "subvol").as_deref(), Some("/"));
+        assert_eq!(findmnt_opt(opts, "fstype"), None);
+    }
+
     // Only the tests below probe container state; keep the import test-local so a
     // plain (non-test) build doesn't see an unused import.
     use crate::detect::sys::running_in_container;

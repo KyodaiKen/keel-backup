@@ -75,17 +75,56 @@ pub(crate) struct OfflineMount {
 
 // ---- key actions ---------------------------------------------------------------
 
+/// B1 (Kyo 2026-12-23): the disk's offline mount point is an ACTIVE
+/// mount (this session's earlier pick, or a manual mount) — re-picking
+/// that disk failed with the leftover-mount-point error, so the picker
+/// must not offer it at all. Cancel remains the way to stay on the
+/// current source.
+fn offline_mount_active(mp: &Path) -> bool {
+    mp.exists()
+        && std::process::Command::new("mountpoint")
+            .arg("-q")
+            .arg(mp)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+}
+
+/// B1: split the scanned disks into pickable + already-mounted (kept in
+/// scan order; the skipped ones are named by disk for the status line).
+fn filter_mounted_disks(disks: Vec<OfflineSource>) -> (Vec<OfflineSource>, Vec<String>) {
+    let (kept, skipped): (Vec<_>, Vec<_>) = disks
+        .into_iter()
+        .partition(|d| !offline_mount_active(&offline_mountpoint(&d.disk)));
+    (kept, skipped.into_iter().map(|d| d.disk).collect())
+}
+
 /// `y` on the start confirm in a LIVE env (with no offline source yet):
 /// enumerate unmounted filesystem partitions and open the picker.
 pub(crate) fn open_source_picker(st: &mut State) {
     match fetch_source_disks() {
         Ok(disks) if !disks.is_empty() => {
+            let (disks, skipped) = filter_mounted_disks(disks);
+            if disks.is_empty() {
+                st.msg = format!(
+                    "{} already mounted as an offline source — nothing else to pick; cancel (esc/q) to stay on it",
+                    skipped.join(", ")
+                );
+                return;
+            }
             let reason = crate::tui::restoretab::disks::live_env_reason()
                 .unwrap_or_else(|| "live environment".into());
             let n = disks.len();
             st.offline_picker = Some(OfflineSourcePicker { disks, sel: 0, reason });
             st.msg = format!(
-                "live environment detected — pick the disk to back up ({n} found); Enter mounts its filesystem ro + remaps the plan"
+                "live environment detected — pick the disk to back up ({n} found){}; Enter mounts its filesystem ro + remaps the plan",
+                if skipped.is_empty() {
+                    String::new()
+                } else {
+                    format!(" — {} already mounted, cancel stays on it", skipped.join(", "))
+                }
             );
         }
         Ok(_) => {
@@ -215,12 +254,27 @@ pub(crate) fn offline_down(st: &mut State) {
 pub(crate) fn offline_rescan(st: &mut State) {
     match fetch_source_disks() {
         Ok(disks) if !disks.is_empty() => {
+            let (disks, skipped) = filter_mounted_disks(disks);
+            if disks.is_empty() {
+                st.msg = format!(
+                    "rescan: {} already mounted as an offline source — the list is unchanged",
+                    skipped.join(", ")
+                );
+                return;
+            }
             let n = disks.len();
             if let Some(p) = st.offline_picker.as_mut() {
                 p.sel = p.sel.min(n.saturating_sub(1));
                 p.disks = disks;
             }
-            st.msg = format!("rescanned — {n} disk(s)");
+            st.msg = format!(
+                "rescanned — {n} disk(s){}",
+                if skipped.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({} already mounted — not listed)", skipped.join(", "))
+                }
+            );
         }
         Ok(_) => st.msg = "rescan found no unmounted partitions — the list is unchanged".into(),
         Err(e) => {
@@ -405,22 +459,6 @@ fn mount_and_remap(st: &mut State, c: &OfflineSource) -> Result<Option<String>> 
     Ok(warn)
 }
 
-/// Pure: extract one option's value from a findmnt OPTIONS field
-/// (comma/space/newline separated — the same tokenising
-/// `detect::parse_subvol_option` uses). `findmnt_opt(opts, "subvolid")`
-/// on `rw,subvolid=257,subvol=/root` → `"257"`.
-fn findmnt_opt(options: &str, key: &str) -> Option<String> {
-    let prefix = format!("{key}=");
-    for tok in options.split([',', ' ', '\n']) {
-        if let Some(v) = tok.strip_prefix(prefix.as_str()) {
-            if !v.is_empty() {
-                return Some(v.to_string());
-            }
-        }
-    }
-    None
-}
-
 /// Mount the offline source read-only (B1, Kyo 2026-12-22): btrfs gets a
 /// TWO-STEP mount — first plain (the kernel mounts the DEFAULT subvolume),
 /// then its identity is read from findmnt (`subvolid=N`, `subvol=/PATH`);
@@ -469,9 +507,9 @@ fn mount_offline_source(dev: &Path, mp: &Path) -> Result<(Option<String>, bool, 
     if fstype != "btrfs" {
         return Ok((None, false, None));
     }
-    let subvolid = findmnt_opt(&opts, "subvolid");
+    let subvolid = crate::detect::findmnt_opt(&opts, "subvolid");
     // `subvol=/` (top-level mount) trims to empty → None (no subvol name).
-    let subvol = findmnt_opt(&opts, "subvol")
+    let subvol = crate::detect::findmnt_opt(&opts, "subvol")
         .map(|v| v.trim_start_matches('/').to_string())
         .filter(|v| !v.is_empty());
     if subvolid.as_deref() == Some("5") {
@@ -500,7 +538,7 @@ fn mount_offline_source(dev: &Path, mp: &Path) -> Result<(Option<String>, bool, 
             dev.display()
         );
     }
-    let seen = mounted_subvolid(mp).unwrap_or_else(|| "?".to_string());
+    let seen = crate::detect::mounted_subvolid(mp).unwrap_or_else(|| "?".to_string());
     Ok((
         subvol,
         false,
@@ -510,31 +548,11 @@ fn mount_offline_source(dev: &Path, mp: &Path) -> Result<(Option<String>, bool, 
     ))
 }
 
-/// The subvolid the mount covering `mp` currently reports (findmnt; None =
-/// not readable, not btrfs, or no subvolid option reported).
-fn mounted_subvolid(mp: &Path) -> Option<String> {
-    let out = std::process::Command::new("findmnt")
-        .args(["-n", "-o", "FSTYPE,OPTIONS"])
-        .arg(mp)
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let line = String::from_utf8_lossy(&out.stdout).into_owned();
-    let mut it = line.split_whitespace();
-    if it.next().unwrap_or("") != "btrfs" {
-        return None;
-    }
-    let opts = it.collect::<Vec<_>>().join(" ");
-    findmnt_opt(&opts, "subvolid")
-}
-
 /// A mount command succeeded AND the mount now really shows subvolid=5
 /// (verify-don't-trust — see the switch comment above).
 fn mount_switch_verified(out: &std::io::Result<std::process::Output>, mp: &Path) -> bool {
     out.as_ref().map(|x| x.status.success()).unwrap_or(false)
-        && mounted_subvolid(mp).as_deref() == Some("5")
+        && crate::detect::mounted_subvolid(mp).as_deref() == Some("5")
 }
 
 /// B1 manifest identity (Kyo 2026-12-22): give every tree source the LIVE
@@ -1043,22 +1061,6 @@ mod tests {
     #[test]
     fn parse_offline_sources_empty_input() {
         assert!(parse_offline_sources("").is_empty());
-    }
-
-    /// B1 (Kyo 2026-12-22): findmnt OPTIONS tokenising for the two-step
-    /// mount — `subvolid=` / `subvol=` extraction, wrapped lines, misses.
-    #[test]
-    fn findmnt_opt_extracts_subvol_identity() {
-        let opts = "rw,relatime,seclabel,ssd,discard=async,space_cache=v2,subvolid=257,subvol=/root";
-        assert_eq!(findmnt_opt(opts, "subvolid").as_deref(), Some("257"));
-        assert_eq!(findmnt_opt(opts, "subvol").as_deref(), Some("/root"));
-        // Wrapped OPTIONS (findmnt wraps long lines) + a top-level mount
-        // (subvolid=5; the raw `subvol=/` value trims to empty — the
-        // caller filters it, see mount_offline_source).
-        let wrapped = "rw,relatime,subvolid=5,subvol=/\n ro,seclabel";
-        assert_eq!(findmnt_opt(wrapped, "subvolid").as_deref(), Some("5"));
-        assert_eq!(findmnt_opt(wrapped, "subvol").as_deref(), Some("/"));
-        assert_eq!(findmnt_opt(opts, "fstype"), None);
     }
 
     /// B1 manifest identity: the offline plan's tree sources carry MOUNT
