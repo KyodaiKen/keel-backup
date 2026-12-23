@@ -633,24 +633,40 @@ pub(crate) fn remap_profile_paths(
                     *path = remap_tree_path(path, mnt);
                 }
                 if let Some(mlist) = methods {
-                    if mlist.iter().any(|m| m.eq_ignore_ascii_case("btrfs")) {
-                        let mut kept: Vec<String> = mlist
-                            .iter()
-                            .filter(|m| !m.eq_ignore_ascii_case("btrfs"))
-                            .cloned()
-                            .collect();
-                        if kept.is_empty() {
-                            // B3 round 4 (Kyo 2026-12-23): seed squashfs AND
-                            // tar when mksquashfs is present — the live ISO's
-                            // mksquashfs crashed on the rootfs capture
-                            // (free(): invalid pointer); tar is the rescue so
-                            // the source always ends with a successful method.
-                            // RESTORE.sh prefers squashfs.
-                            if sqfs_ok {
-                                kept.push("squashfs".to_string());
-                            }
-                            kept.push("tar".to_string());
+                    let mut kept: Vec<String> = Vec::new();
+                    let mut had_btrfs = false;
+                    for m in mlist {
+                        if m.eq_ignore_ascii_case("btrfs") {
+                            had_btrfs = true;
+                        } else {
+                            kept.push(m.clone());
                         }
+                    }
+                    let mut changed = had_btrfs;
+                    if had_btrfs && kept.is_empty() {
+                        // B3 round 4 (Kyo 2026-12-23): seed squashfs AND
+                        // tar when mksquashfs is present — the live ISO's
+                        // mksquashfs crashed on the rootfs capture
+                        // (free(): invalid pointer); tar is the rescue so
+                        // the source always ends with a successful method.
+                        // RESTORE.sh prefers squashfs.
+                        if sqfs_ok {
+                            kept.push("squashfs".to_string());
+                        }
+                        kept.push("tar".to_string());
+                    } else if kept.iter().any(|m| m.eq_ignore_ascii_case("squashfs"))
+                        && !kept.iter().any(|m| m.eq_ignore_ascii_case("tar"))
+                    {
+                        // B3 round 4 follow-up: a plan SAVED after an
+                        // earlier offline remap carries the single-method
+                        // [squashfs] seed — the btrfs-only swap above never
+                        // fires for it, so it would re-enter the run with no
+                        // fallback. Any squashfs-bearing list without tar
+                        // gets the rescue appended (offline world only).
+                        kept.push("tar".to_string());
+                        changed = true;
+                    }
+                    if changed {
                         *methods = Some(kept);
                     }
                 }
@@ -978,6 +994,42 @@ mod tests {
             ),
             _ => unreachable!(),
         }
+    }
+
+    /// B3 round 4 follow-up: a plan SAVED after an earlier offline remap
+    /// carries the single-method [squashfs] seed — the btrfs swap never
+    /// fires for it, so the tar rescue must still be appended or the run
+    /// re-enters with no fallback. Lists already carrying tar, or without
+    /// squashfs, stay untouched.
+    #[test]
+    fn remap_appends_tar_rescue_to_saved_squashfs_lists() {
+        let p = prof_with(vec![
+            tree_methods("/", vec!["squashfs".into()]),
+            tree_methods("/home", vec!["squashfs".into(), "borg".into()]),
+            tree_methods("/etc", vec!["tar".into()]),
+            tree_methods("/var", vec!["borg".into()]),
+        ]);
+        let out = remap_profile_paths(&p, Path::new("/mnt/keel-offline-sda"), "sda", true);
+        let m: Vec<Vec<String>> = out
+            .sources
+            .iter()
+            .filter_map(|s| match s {
+                SourceSpec::Tree { methods, .. } => methods.clone(),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            m[0],
+            vec!["squashfs".to_string(), "tar".to_string()],
+            "[squashfs] -> [squashfs, tar] (saved single-method seed)"
+        );
+        assert_eq!(
+            m[1],
+            vec!["squashfs".to_string(), "borg".to_string(), "tar".to_string()],
+            "rescue appended, the user's methods stay"
+        );
+        assert_eq!(m[2], vec!["tar".to_string()], "no squashfs -> untouched");
+        assert_eq!(m[3], vec!["borg".to_string()], "borg-only -> untouched");
     }
 
     /// Kyo df2315e#B1: a saved plan carries the PREVIOUS remap — the stale
