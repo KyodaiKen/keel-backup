@@ -236,7 +236,15 @@ pub(crate) fn mkfs_specs(info: &PartitionInfo, entries: &[MSource]) -> Vec<MkfsS
     info.partitions
         .iter()
         .map(|p| {
-            let fstype = if p.fstype.is_empty() { "swap".to_string() } else { p.fstype.clone() };
+            // Field bug 2026-12-23 (lab-pc): the old empty→"swap" default
+            // mkswap'd an ESP the capture recorded as fstype '' (unmounted
+            // at capture time). Only the swap ROLE may become swap; an
+            // unknown fstype stays empty → MkfsPlan::Skip (loud, not fatal).
+            let fstype = if p.fstype.is_empty() {
+                if p.role == "swap" { "swap".to_string() } else { String::new() }
+            } else {
+                p.fstype.clone()
+            };
             let uuid = p
                 .uuid
                 .as_deref()
@@ -714,7 +722,7 @@ mod tests {
         assert_eq!(specs[0].label, "EFI-SYSTEM");
         assert_eq!(specs[0].fstype, "vfat");
         assert_eq!(specs[0].uuid, "");
-        // p2: empty capture fstype → swap (bash rule)
+        // p2: empty capture fstype + swap role → swap (the only path to it)
         assert_eq!(specs[1].fstype, "swap");
         // p3: capture uuid field WINS over the fs identity
         assert_eq!(specs[2].uuid, "capture-wins");
@@ -725,6 +733,18 @@ mod tests {
         // dead-code check fed p1's swap partition to mount(8)).
         assert!(is_swap(&specs[1].fstype), "normalized swap is swap");
         assert!(!is_swap(&specs[0].fstype) && !is_swap(&specs[2].fstype));
+    }
+
+    #[test]
+    fn mkfs_specs_never_guesses_swap_for_unknown() {
+        // Field bug 2026-12-23 (lab-pc): empty fstype + empty role (an ESP
+        // the capture missed) must NOT become swap — it stays empty so
+        // mkfs_plan Skips it loudly instead of destroying the partition.
+        let i = info(vec![part(1, "", "", None)]);
+        let specs = mkfs_specs(&i, &[]);
+        assert_eq!(specs[0].fstype, "", "unknown fstype stays empty (Skip), not swap");
+        let plan = mkfs_plan(&specs[0], "/dev/loop0p1");
+        assert!(matches!(plan, MkfsPlan::Skip), "empty fstype must Skip");
     }
 
     #[test]

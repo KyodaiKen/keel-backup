@@ -273,7 +273,13 @@ pub fn gpt(disk: &str, gpt_out: &Path, info_out: &Path) -> Result<u64> {
     std::fs::write(gpt_out, stdout.as_bytes())
         .with_context(|| format!("writing GPT dump to {}", gpt_out.display()))?;
 
-    let info = partition_info(&disk)?;
+    let mut info = partition_info(&disk)?;
+    // Field bug 2026-12-23 (lab-pc): the offline capture recorded the ESP
+    // as fstype '' (unmounted at capture time; blkid silent) and the
+    // restore side's empty→swap rule then mkswap'd the ESP. The sfdisk
+    // layout we JUST dumped carries the deterministic GPT type GUID — use
+    // it to patch the probe gaps before serializing.
+    apply_gpt_type_hints(&mut info, &disk, &stdout);
     let yaml = serde_yaml::to_string(&info).context("serializing partition info")?;
     std::fs::write(info_out, yaml.as_bytes())
         .with_context(|| format!("writing partition info to {}", info_out.display()))?;
@@ -284,6 +290,43 @@ pub fn gpt(disk: &str, gpt_out: &Path, info_out: &Path) -> Result<u64> {
         bail!("gpt dump is empty: {}", gpt_out.display());
     }
     Ok(size)
+}
+
+/// The UEFI spec's standard EFI System Partition GPT type GUID (lower
+/// case; sfdisk prints it upper — compare case-insensitive).
+pub const GPT_TYPE_ESP: &str = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b";
+
+/// Patch probe gaps in `info` from an `sfdisk -d` layout: a partition whose
+/// live probe came back empty (unmounted at capture time) gets `vfat`/`efi`
+/// when its GPT type is the ESP GUID. Hints only FILL gaps — a detected
+/// fstype or role is never overwritten.
+pub fn apply_gpt_type_hints(info: &mut PartitionInfoDoc, disk: &str, layout: &str) {
+    let prefix = format!("/dev/{disk}");
+    for line in layout.lines() {
+        // Partition lines look like `/dev/nvme0n1p1 : start=…, type=GUID, …`;
+        // label/label-id lines never start with /dev/.
+        let Some((dev, rest)) = line.split_once(':') else { continue };
+        let Some(suffix) = dev.trim().strip_prefix(&prefix) else { continue };
+        let digits = suffix.strip_prefix('p').unwrap_or(suffix);
+        let Ok(num) = digits.parse::<u32>() else { continue };
+        let Some(tpos) = rest.find("type=") else { continue };
+        let type_val = rest[tpos + "type=".len()..]
+            .split(',')
+            .next()
+            .unwrap_or("")
+            .trim();
+        if !type_val.eq_ignore_ascii_case(GPT_TYPE_ESP) {
+            continue;
+        }
+        if let Some(p) = info.partitions.iter_mut().find(|p| p.num == num) {
+            if p.fstype.is_empty() {
+                p.fstype = "vfat".into();
+            }
+            if p.role.is_empty() {
+                p.role = "efi".into();
+            }
+        }
+    }
 }
 
 /// `efibootmgr -v` → NVRAM boot variables text. Returns the file size.
@@ -502,6 +545,49 @@ mod tests {
             .find(|p| p.role == "root")
             .expect("a partition mounted at / must exist");
         assert_eq!(root_part.fstype, "btrfs", "findmnt fallback must fill fstype");
+    }
+
+    #[test]
+    fn gpt_type_hints_fill_esp_gaps_and_never_overwrite() {
+        // Field bug 2026-12-23 (lab-pc): the offline capture recorded the
+        // ESP as fstype '' (unmounted, blkid silent) → the restore side's
+        // empty→swap rule mkswap'd it. The GPT type GUID patches that gap.
+        let layout = "label: gpt\nlabel-id: 9622F96D-D9C1-43CA-A1DC-DFC471451176\n\
+            /dev/nvme0n1p1 : start=        4096, size=     8388608, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, uuid=223B3FEE-D96A-47AB-9A8B-1A022F27F516\n\
+            /dev/nvme0n1p2 : start=     8392704, size=  1945132392, type=4F68BCE3-E8CD-4DB1-96E7-FBCAF984B709, uuid=D566E20A-0711-410C-8E08-5A7A5C2207E7, name=\"root\"\n";
+        let mut doc = PartitionInfoDoc {
+            format: "keel/partition-info/1".into(),
+            captured_utc: "t".into(),
+            disk: "nvme0n1".into(),
+            sector_size: None,
+            size_bytes: None,
+            partitions: vec![
+                PartInfo { num: 1, start: 0, size: 0, uuid: None, fstype: "".into(), role: "".into() },
+                PartInfo { num: 2, start: 0, size: 0, uuid: None, fstype: "btrfs".into(), role: "root".into() },
+            ],
+            swaps: vec![],
+        };
+        apply_gpt_type_hints(&mut doc, "nvme0n1", layout);
+        // p1: empty probe + ESP GUID → vfat/efi filled.
+        assert_eq!(doc.partitions[0].fstype, "vfat");
+        assert_eq!(doc.partitions[0].role, "efi");
+        // p2: detected fs + role untouched by the hint.
+        assert_eq!(doc.partitions[1].fstype, "btrfs");
+        assert_eq!(doc.partitions[1].role, "root");
+        // A pre-filled role is never overwritten (e.g. ESP mounted at /boot
+        // online → role "boot" from the mounts map must survive).
+        let mut doc2 = PartitionInfoDoc {
+            format: "keel/partition-info/1".into(),
+            captured_utc: "t".into(),
+            disk: "nvme0n1".into(),
+            sector_size: None,
+            size_bytes: None,
+            partitions: vec![PartInfo { num: 1, start: 0, size: 0, uuid: None, fstype: "vfat".into(), role: "boot".into() }],
+            swaps: vec![],
+        };
+        apply_gpt_type_hints(&mut doc2, "nvme0n1", layout);
+        assert_eq!(doc2.partitions[0].role, "boot");
+        assert_eq!(doc2.partitions[0].fstype, "vfat");
     }
 
     #[test]
