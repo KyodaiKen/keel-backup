@@ -6,7 +6,7 @@ use anyhow::{bail, Context, Result};
 use crate::restore::artifacts::{pick_role, unpack_artifact};
 use crate::restore::aux::{plan_aux, AuxPlan};
 use crate::restore::model::{capture_rel_of, find_kind, find_method,
-    first_ok_artifact, MManifest, MSource, PartitionInfo};
+    first_ok_artifact, is_esp_source, MManifest, MSource, PartitionInfo};
 
 mod aux;
 mod content;
@@ -280,7 +280,14 @@ fn collect(day_dir: &Path) -> Result<GenCtx> {
     // Step 7: the subvolume name fstab's `subvol=` expects for the OS root
     // (None = top-level). The restore renames the received stream to this so
     // the first boot finds it instead of panicking over a missing subvol.
-    let os_entry = m.entries.iter().find(|s| s.source == "/");
+    // The OS entry is the one captured at "/" — prefer the `os` category so
+    // an unresolved ESP entry (also `source: /` in a broken offline day,
+    // field 2026-12-23) can never be mistaken for the OS root.
+    let os_entry = m
+        .entries
+        .iter()
+        .find(|s| s.source == "/" && s.category == "os")
+        .or_else(|| m.entries.iter().find(|s| s.source == "/"));
     let root_subvol: Option<String> = os_entry
         .and_then(|s| s.subvol.clone())
         .map(|v| v.trim().to_string())
@@ -345,9 +352,16 @@ fn collect(day_dir: &Path) -> Result<GenCtx> {
         .unwrap_or_else(|| "?".into());
 
 
-    // boot/efi content trees (captured under /boot)
+    // boot/efi content trees (captured under /boot) — plus the ESP payload
+    // even when its live identity is unresolved (is_esp_source fallback,
+    // field 2026-12-23).
     let mut boot_blocks = String::new();
-    for s in m.entries.iter().filter(|s| s.source.starts_with("/boot") && s.source != "/") {
+    for s in m
+        .entries
+        .iter()
+        .filter(|s| (s.source.starts_with("/boot") && s.source != "/") || is_esp_source(s))
+    {
+        let esp = is_esp_source(s);
         // Field bug 2026-12-18: the ESP mounts HERE — after the /boot
         // content block, before the /boot/efi content block. The /boot
         // archive carries the `boot/efi` mountpoint dir (with the source
@@ -355,10 +369,23 @@ fn collect(day_dir: &Path) -> Result<GenCtx> {
         // already-mounted vfat fails (ENOTSUP → borg exit 1 → set -e
         // killed the script). Mounting p1 after the /boot restore lets the
         // mountpoint dir land on ext4 first; vfat covers it afterwards.
-        if s.source == "/boot/efi" {
+        // Target: the source's live path when it sits under /boot (the ESP
+        // mounted at /boot itself, or /boot/efi); an unresolved identity
+        // (placeholder `/`) falls back to the conventional /boot/efi.
+        let live = s.source.trim_start_matches('/');
+        let rel = if esp && live.is_empty() {
+            "boot/efi".to_string()
+        } else {
+            live.to_string()
+        };
+        if esp {
+            // mkdir unconditionally: with no vfat partition in the captured
+            // layout the mount line below is skipped, but the extract still
+            // needs its target dir.
+            boot_blocks.push_str(&format!("mkdir -p \"$MROOT/{rel}\"\n"));
             if let Some(num) = efi.map(|p| p.num) {
                 boot_blocks.push_str(&format!(
-                    "mkdir -p \"$MROOT/boot/efi\"\nmount \"${{DISK}}p{num}\" \"$MROOT/boot/efi\"\n"
+                    "mount \"${{DISK}}p{num}\" \"$MROOT/{rel}\"\n"
                 ));
             }
         }
@@ -370,27 +397,27 @@ fn collect(day_dir: &Path) -> Result<GenCtx> {
                 .find(|m2| m2.ok && m2.engine == e && m2.stream_rel.is_some())
             {
                 made = true;
-                let rel = m2.stream_rel.clone().unwrap();
-                let target = format!("$MROOT/{}", s.source.trim_start_matches('/'));
+                let rel_art = m2.stream_rel.clone().unwrap();
+                let target = format!("$MROOT/{rel}");
                 let cmd = match e {
-                    "squashfs" => format!("keel_sq_mount_rsync \"{rel}\" \"{target}\""),
+                    "squashfs" => format!("keel_sq_mount_rsync \"{rel_art}\" \"{target}\""),
                     // ESP stays on tar's extract defaults: vfat cannot hold
                     // xattrs (the policy's genfscon synthesizes dosfs_t, so
                     // nothing needs restoring) and --xattrs-include='*' there
                     // would spam a per-file ENOTSUP warning.
-                    _ if s.source == "/boot/efi" => {
-                        format!("keel_pv \"{rel}\" | zstd -dc | tar -x -C \"{target}\" --numeric-owner --xattrs")
+                    _ if esp => {
+                        format!("keel_pv \"{rel_art}\" | zstd -dc | tar -x -C \"{target}\" --numeric-owner --xattrs")
                     }
                     // --xattrs-include='*': tar 1.35 extract restores ONLY
                     // user.* xattrs by default (xattrs.c:
                     // xattrs_kw_included, archiving=false) — security.selinux
                     // would be silently masked → unlabeled_t death spiral
                     // (field bug 2026-12-18).
-                    _ => format!("keel_pv \"{rel}\" | zstd -dc | tar -x -C \"{target}\" --numeric-owner --xattrs --xattrs-include='*'"),
+                    _ => format!("keel_pv \"{rel_art}\" | zstd -dc | tar -x -C \"{target}\" --numeric-owner --xattrs --xattrs-include='*'"),
                 };
                 boot_blocks.push_str(&format!(
-                    "if [ -f \"{rel}\" ]; then\n    step \"restoring {src} → {target}\"\n    {cmd}\nelse\n    echo \"  (no {e} capture for {src} — skipped)\"\nfi\n",
-                    rel = rel,
+                    "if [ -f \"{rel_art}\" ]; then\n    step \"restoring {src} → {target}\"\n    {cmd}\nelse\n    echo \"  (no {e} capture for {src} — skipped)\"\nfi\n",
+                    rel_art = rel_art,
                     src = s.source,
                     target = target,
                     cmd = cmd,
@@ -409,7 +436,7 @@ fn collect(day_dir: &Path) -> Result<GenCtx> {
                 let archive = m2.archive.clone().unwrap();
                 let strip =
                     crate::restore::model::borg_strip_components(&s.kind, m2.snapshot.as_deref()).to_string();
-                let target = format!("$MROOT/{}", s.source.trim_start_matches('/'));
+                let target = format!("$MROOT/{rel}");
                 boot_blocks.push_str(&format!(
                     "step \"restoring {src} → {target} (borg archive)\"\nkeel_borg_place \"{repo}\" \"{archive}\" {strip} \"{target}\"\n",
                     src = s.source,
@@ -941,5 +968,38 @@ mod tests {
         assert!(esp_line.contains("--xattrs"), "ESP keeps plain --xattrs");
         assert!(!esp_line.contains("--xattrs-include"), "ESP (vfat) must NOT pass the include flag (ENOTSUP warning spam): {esp_line}");
         assert!(!s.contains("${{"), "no template brace leaks");
+    }
+
+    /// Field 2026-12-23 (lab-pc day 2026-12-23/localhost-live): an offline
+    /// capture whose ESP identity stayed unresolved carries the placeholder
+    /// `source: /` — the old filter (`starts_with("/boot")`) dropped it and
+    /// RESTORE.sh formatted the ESP partition but left it EMPTY (machine
+    /// unbootable). The is_esp_source fallback must place the payload at
+    /// the conventional /boot/efi, mount p1 there, and the OS entry must
+    /// stay the rootfs even though BOTH carry `source: /`.
+    #[test]
+    fn esp_unresolved_identity_still_placed_and_os_stays_rootfs() {
+        let m = TAR_ROOT_MANIFEST.replace(
+            "- name: gpt\n",
+            "- name: esp\n  source: /\n  category: boot\n  kind: tree\n  fs:\n    fstype: vfat\n    uuid: 71DD-7353\n    members:\n    - device: /dev/nvme0n1p1\n  methods:\n  - engine: tar\n    ok: true\n    stream_rel: boot/esp.tar.zst\n- name: gpt\n",
+        );
+        let day = synth_day("esp-unresolved", &m);
+        let s = generate(&day).unwrap();
+        let _ = std::fs::remove_dir_all(&day);
+        // The ESP payload lands at the conventional mount point…
+        let esp_line = s.lines().find(|l| l.contains("keel_pv \"boot/esp.tar.zst\""))
+            .expect("ESP tar extract line");
+        assert!(esp_line.contains("-C \"$MROOT/boot/efi\""), "ESP payload → $MROOT/boot/efi: {esp_line}");
+        assert!(!esp_line.contains("--xattrs-include"), "vfat keeps default xattrs: {esp_line}");
+        // …and the partition is mounted there first.
+        assert!(
+            s.contains("mount \"${DISK}p1\" \"$MROOT/boot/efi\""),
+            "p1 mounted at $MROOT/boot/efi"
+        );
+        // The OS is still the rootfs (both entries say `source: /`).
+        let root_line = s.lines().find(|l| l.contains("keel_pv \"os/rootfs.tar.zst\""))
+            .expect("rootfs tar extract line");
+        assert!(root_line.contains("-C \"$MROOT\""), "rootfs → $MROOT: {root_line}");
+        assert!(root_line.contains("--xattrs-include='*'"), "rootfs keeps the full xattr restore");
     }
 }

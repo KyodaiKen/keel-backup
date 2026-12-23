@@ -12,7 +12,7 @@
 use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 
-use super::model::{MManifest, MMethod, MSource};
+use super::model::{is_esp_source, MManifest, MMethod, MSource};
 
 pub(crate) mod dryrun;
 pub(crate) mod exec;
@@ -176,7 +176,10 @@ fn load_source(day_dir: &Path, s: &MSource) -> NativeSource {
         subvol: s.subvol.clone(),
         methods,
         bare_metal,
-        esp: s.source.trim_end_matches('/') == "/boot/efi",
+        // is_esp_source (not a bare /boot/efi string match): an offline
+        // capture with an unresolved ESP identity (placeholder `source: /`,
+        // field 2026-12-23) must still get the vfat-safe extract.
+        esp: is_esp_source(s),
     }
 }
 

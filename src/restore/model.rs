@@ -97,6 +97,24 @@ pub(crate) struct MSource {
     pub(crate) methods: Vec<MMethod>,
 }
 
+/// Pure: is this manifest entry the EFI system partition? The live path
+/// (`source:`) is the PRIMARY signal — the ESP mounted at a `/boot…` path
+/// (`/boot/efi`, or `/boot` itself). But an offline capture whose fstab
+/// identity could not be resolved may carry a placeholder source (field
+/// 2026-12-23: the ESP entry said `source: /`, so the restore side never
+/// placed the payload and the machine stayed unbootable). Deterministic
+/// fallback signals: category `boot` + the seed's name `esp`, or a vfat
+/// filesystem identity — the ESP IS the vfat partition of a UEFI disk.
+pub(crate) fn is_esp_source(s: &MSource) -> bool {
+    if s.source.trim_end_matches('/') == "/boot/efi" {
+        return true;
+    }
+    if s.category != "boot" {
+        return false;
+    }
+    s.name == "esp" || s.fs.as_ref().is_some_and(|f| f.fstype.eq_ignore_ascii_case("vfat"))
+}
+
 #[derive(Debug, Deserialize)]
 pub(crate) struct MManifest {
     pub(crate) host: String,
@@ -181,6 +199,50 @@ pub(crate) fn pick_artifact(s: &MSource, engines: &[&str]) -> Option<(String, St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn esp_src(source: &str, category: &str, name: &str, fstype: Option<&str>) -> MSource {
+        MSource {
+            name: name.into(),
+            source: source.into(),
+            category: category.into(),
+            kind: "tree".into(),
+            fs: fstype.map(|f| MFsIdentity {
+                fstype: f.into(),
+                uuid: "u".into(),
+                label: None,
+                members: vec![],
+                data_raid: None,
+                meta_raid: None,
+            }),
+            subvol: None,
+            methods: vec![],
+        }
+    }
+
+    /// Field 2026-12-23: ESP placement must not hinge on the live path
+    /// alone — an unresolved offline identity (placeholder `/`) still has
+    /// to be recognized as the ESP.
+    #[test]
+    fn is_esp_source_covers_resolved_and_unresolved_shapes() {
+        // Resolved: /boot/efi (conventional) — always the ESP.
+        assert!(is_esp_source(&esp_src("/boot/efi", "boot", "efi", Some("vfat"))));
+        assert!(is_esp_source(&esp_src("/boot/efi/", "boot", "efi", None)));
+        // Resolved: the ESP mounted at /boot itself (lab-pc shape).
+        assert!(is_esp_source(&esp_src("/boot", "boot", "boot", Some("vfat"))));
+        // Unresolved placeholder `/`: category boot + seed name esp.
+        assert!(is_esp_source(&esp_src("/", "boot", "esp", None)));
+        // Unresolved placeholder `/`: vfat filesystem identity alone.
+        assert!(is_esp_source(&esp_src("/", "boot", "renamed", Some("vfat"))));
+        // NOT the ESP: os root, extra trees, a /boot dir without fs id,
+        // a non-vfat /boot partition.
+        assert!(!is_esp_source(&esp_src("/", "os", "rootfs", Some("btrfs"))));
+        assert!(!is_esp_source(&esp_src("/home", "home", "home", None)));
+        assert!(!is_esp_source(&esp_src("/boot", "extra", "bootdir", None)));
+        assert!(!is_esp_source(&esp_src("/boot", "boot", "boot", Some("ext4"))));
+        // category gate: an `esp`-named entry OUTSIDE category boot is not
+        // the ESP (a user data dir named esp must never get ESP treatment).
+        assert!(!is_esp_source(&esp_src("/srv/esp", "extra", "esp", None)));
+    }
 
     #[test]
     fn find_method_picks_first_ok_with_artifact() {

@@ -40,7 +40,7 @@ use anyhow::{bail, Context, Result};
 use super::provision;
 use super::provision_nvram;
 use super::{load_day, NativeDay};
-use crate::restore::model::{MManifest, MSource};
+use crate::restore::model::{is_esp_source, MManifest, MSource};
 use crate::restore::native::provision_content::{place_source, Placement};
 
 /// The chroot post-provisioning script — a port of the field-proven
@@ -136,7 +136,8 @@ pub(crate) fn boot_mount_points(
         if s.fs.is_none() {
             continue; // no separate filesystem → a directory in the root fs
         }
-        if !s.source.starts_with("/boot") {
+        let esp = is_esp_source(s);
+        if !s.source.starts_with("/boot") && !esp {
             continue;
         }
         let Some(part) = part_of.get(&s.name).copied() else { continue };
@@ -144,7 +145,15 @@ pub(crate) fn boot_mount_points(
             continue;
         }
         seen.push(part);
-        out.push((part, s.source.clone()));
+        // Mount target: the source's live path when it sits under /boot;
+        // an unresolved offline identity (placeholder `/`, field
+        // 2026-12-23) falls back to the conventional /boot/efi.
+        let target = if s.source.starts_with("/boot") {
+            s.source.clone()
+        } else {
+            "/boot/efi".to_string()
+        };
+        out.push((part, target));
     }
     out.sort_by_key(|(_, p)| p.matches('/').count());
     out
@@ -619,6 +628,40 @@ mod tests {
         part_of.insert("efi2".to_string(), 1u32);
         let got = boot_mount_points(&entries, &part_of, 2);
         assert_eq!(got, vec![(1u32, "/boot/efi".to_string())], "deduped by partition, shallowest wins");
+    }
+
+    /// Field 2026-12-23: an offline capture whose ESP identity stayed
+    /// unresolved (placeholder `source: /`, fstab read missed under the
+    /// top-level mount) must STILL mount the ESP partition — the
+    /// is_esp_source fallback (category boot + name esp / vfat identity)
+    /// keys on the conventional /boot/efi target.
+    #[test]
+    fn boot_mounts_esp_with_unresolved_identity() {
+        let esp = MSource {
+            name: "esp".into(),
+            source: "/".into(), // unresolved placeholder (the field bug)
+            category: "boot".into(),
+            kind: "tree".into(),
+            fs: Some(MFsIdentity {
+                fstype: "vfat".into(),
+                uuid: "71DD-7353".into(),
+                label: None,
+                members: vec![MFsMember { device: "/dev/nvme0n1p1".into() }],
+                data_raid: None,
+                meta_raid: None,
+            }),
+            subvol: None,
+            methods: vec![],
+        };
+        let entries = vec![
+            msrc("rootfs", "/", "tree", Some("/dev/nvme0n1p2")),
+            esp,
+        ];
+        let mut part_of = BTreeMap::new();
+        part_of.insert("rootfs".to_string(), 2u32);
+        part_of.insert("esp".to_string(), 1u32);
+        let got = boot_mount_points(&entries, &part_of, 2);
+        assert_eq!(got, vec![(1u32, "/boot/efi".to_string())]);
     }
 
     #[test]
