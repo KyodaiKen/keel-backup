@@ -199,7 +199,7 @@ pub fn submount_excludes(src: &Path, mounts: &[std::path::PathBuf]) -> Vec<Strin
         .collect()
 }
 
-/// `mksquashfs <src> <out> -quiet -comp zstd -Xcompression-level N
+/// `mksquashfs <src> <out> -noappend -quiet -comp zstd -Xcompression-level N
 /// [-wildcards -e …]` → read-only image artifact.
 ///
 /// Raw bytes are estimated with `du -sb` (counts profile-excluded files
@@ -256,6 +256,14 @@ fn mksquashfs_argv(cfg: &SquashfsConfig, sub_excl: &[String]) -> Vec<String> {
     let mut args: Vec<String> = Vec::new();
     args.push(cfg.src.to_string_lossy().to_string());
     args.push(cfg.out.to_string_lossy().to_string());
+    // `-noappend`: mksquashfs defaults to APPENDING onto an existing
+    // destination (appending = TRUE, mksquashfs.c:339 — it reads the old
+    // superblock and merges the new tree into it). Re-running a backup onto
+    // an EXISTING day fed the old multi-GB image into that machinery — the
+    // `free(): invalid pointer` crashes on lab-pc (Kyo 2026-12-23: the
+    // crash only ever happened on an existing day; fresh days were clean).
+    // Always overwrite.
+    args.push("-noappend".into());
     args.push("-quiet".into());
     // `-percentage`: one bare integer per CHANGED percent. NOT `-progress`:
     // its pipe-mode bar throttles to multiples of 100 work units (upstream
@@ -460,8 +468,12 @@ mod tests {
         let argv = mksquashfs_argv(&cfg2, &[]);
         assert!(!argv.contains(&"-wildcards".to_string()));
         assert!(!argv.iter().any(|a| a == "-e"));
+        // -noappend ALWAYS (Kyo 2026-12-23: re-running onto an existing day
+        // took mksquashfs's append path → free(): invalid pointer crashes)
+        assert!(argv.contains(&"-noappend".to_string()));
         // profile excludes + submount gating merge, -wildcards present
         let argv = mksquashfs_argv(&cfg, &["efi/*".to_string()]);
+        assert!(argv.contains(&"-noappend".to_string()));
         let w = argv.iter().position(|a| a == "-wildcards");
         assert!(w.is_some(), "-wildcards required once any pattern exists");
         let es: Vec<&str> = argv

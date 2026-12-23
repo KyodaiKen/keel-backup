@@ -600,6 +600,11 @@ pub(crate) fn run_methods(
                 if let Some(parent) = out.parent() {
                     std::fs::create_dir_all(parent)?;
                 }
+                // Defense in depth for the append crash (Kyo 2026-12-23):
+                // `-noappend` in the argv is the real fix, but a re-run onto
+                // an existing day should not leave a stale image around at
+                // all — remove it before the engine ever looks at it.
+                let _ = std::fs::remove_file(&out);
                 emit(
                     ev,
                     &RunEvent::SourceStart {
