@@ -184,6 +184,14 @@ pub fn generate_with(dest: Option<&str>, offline: Option<&OfflineSeed>) -> Resul
     // submount-gated capture) — field round 4, 2026-12.
     let sqfs_ok = detect::which("mksquashfs").is_some();
     let tree_method = seeded_tree_method(sqfs_ok);
+    // Kyo 2026-12-23 (B3, field round 4): the OFFLINE seed carries
+    // squashfs AND tar when mksquashfs is on PATH. The live ISO's
+    // mksquashfs crashed on the rootfs capture (free(): invalid
+    // pointer, twice), and a single-method source then ended the run
+    // with NO restorable OS. tar is the rescue: present on every live
+    // ISO, already supported by RESTORE.sh. Both methods run
+    // (multi-method semantics); RESTORE.sh prefers squashfs.
+    let offline_methods = if sqfs_ok { "squashfs, tar" } else { "tar" };
 
     let mut srcs = String::new();
     match offline {
@@ -214,8 +222,10 @@ pub fn generate_with(dest: Option<&str>, offline: Option<&OfflineSeed>) -> Resul
             // (@home & friends, siblings of @ in the top-level tree) is
             // visible as a directory and gets seeded. Fallback (top_level
             // false): the mount shows only the default subvolume — nested
-            // subvolumes only, the pre-B1 view. Methods are tar/squashfs
-            // ONLY: the mount is read-only and btrfs-send needs write.
+            // subvolumes only, the pre-B1 view. Methods are squashfs/tar
+            // ONLY (never btrfs — the mount is read-only and btrfs-send
+            // needs write); with mksquashfs present BOTH are seeded so a
+            // mksquashfs crash still leaves a restorable OS (B3 round 4).
             //
             // `path:` stays the CAPTURE path under the mount; the LIVE
             // identity (manifest `source:`) is attached by the TUI from the
@@ -235,7 +245,7 @@ pub fn generate_with(dest: Option<&str>, offline: Option<&OfflineSeed>) -> Resul
                 o.mount.clone()
             };
             srcs.push_str(&format!(
-                "  - path: {}\n    category: os\n    name: rootfs\n    methods: [{tree_method}]\n",
+                "  - path: {}\n    category: os\n    name: rootfs\n    methods: [{offline_methods}]\n",
                 root_path.display()
             ));
             if matches!(root_fs.as_deref(), Some("btrfs")) {
@@ -269,7 +279,7 @@ pub fn generate_with(dest: Option<&str>, offline: Option<&OfflineSeed>) -> Resul
                     if name.starts_with('@') || name.starts_with('`') {
                         name = format!("_{name}");
                     }
-                    srcs.push_str(&format!("  - path: {s}\n    category: {cat}\n    name: {name}\n    methods: [{tree_method}]\n"));
+                    srcs.push_str(&format!("  - path: {s}\n    category: {cat}\n    name: {name}\n    methods: [{offline_methods}]\n"));
                     if cat == "home" {
                         // P10a cache exclusions (same block as the online seed;
                         // they apply — tar/squashfs honour excludes, btrfs would not).
@@ -694,6 +704,12 @@ mod tests {
                     let m = methods.as_ref().expect("offline tree must pin methods");
                     assert!(!m.iter().any(|x| x == "btrfs"), "offline seed must never pin btrfs (ro mount)");
                     assert!(m.iter().any(|x| x == tree_method), "must pin the host tree method");
+                    // B3 round 4: tar is ALWAYS part of the offline seed —
+                    // the rescue method when mksquashfs crashes mid-capture.
+                    assert!(m.iter().any(|x| x == "tar"), "offline seed must always carry the tar rescue");
+                    if tree_method == "squashfs" {
+                        assert_eq!(m[0], "squashfs", "squashfs stays first (RESTORE.sh priority)");
+                    }
                 }
                 crate::profile::SourceSpec::Gpt { device, .. } => {
                     gpt += 1;

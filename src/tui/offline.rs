@@ -610,8 +610,11 @@ fn apply_offline_manifest_identity(
 ///
 /// Kyo df2315e#B2: `btrfs` leaves the method list — the ro mount can never
 /// satisfy a snapshot stream, and the btrfs PACKAGER needs one. Replaced
-/// by the seed rule: squashfs when `sqfs_ok` (mksquashfs on PATH), tar
-/// otherwise. Other methods (borg, tar, …) pass through.
+/// by the seed rule: squashfs AND tar when `sqfs_ok` (mksquashfs on
+/// PATH — the live ISO's mksquashfs crashed on the rootfs capture twice,
+/// Kyo 2026-12-23 B3 round 4; tar is the rescue so the source always
+/// ends with a successful method), tar alone otherwise. Other methods
+/// (borg, tar, …) pass through.
 pub(crate) fn remap_profile_paths(
     prof: &profile::Profile,
     mnt: &Path,
@@ -637,9 +640,16 @@ pub(crate) fn remap_profile_paths(
                             .cloned()
                             .collect();
                         if kept.is_empty() {
-                            kept.push(
-                                if sqfs_ok { "squashfs" } else { "tar" }.to_string(),
-                            );
+                            // B3 round 4 (Kyo 2026-12-23): seed squashfs AND
+                            // tar when mksquashfs is present — the live ISO's
+                            // mksquashfs crashed on the rootfs capture
+                            // (free(): invalid pointer); tar is the rescue so
+                            // the source always ends with a successful method.
+                            // RESTORE.sh prefers squashfs.
+                            if sqfs_ok {
+                                kept.push("squashfs".to_string());
+                            }
+                            kept.push("tar".to_string());
                         }
                         *methods = Some(kept);
                     }
@@ -936,8 +946,8 @@ mod tests {
 
     /// Kyo df2315e#B2: offline backups do not need snapshots — a saved plan
     /// pinned `btrfs` (the live host's method) gets the seed-rule replacement
-    /// (squashfs when mksquashfs is on PATH, tar otherwise); other methods
-    /// pass through.
+    /// (squashfs + tar when mksquashfs is on PATH, tar alone otherwise);
+    /// other methods pass through.
     #[test]
     fn remap_swaps_btrfs_method_for_offline() {
         let p = prof_with(vec![
@@ -963,8 +973,8 @@ mod tests {
         match &out2.sources[0] {
             SourceSpec::Tree { methods, .. } => assert_eq!(
                 methods,
-                &Some(vec!["squashfs".to_string()]),
-                "[btrfs] -> [squashfs] (mksquashfs present)"
+                &Some(vec!["squashfs".to_string(), "tar".to_string()]),
+                "[btrfs] -> [squashfs, tar] (mksquashfs present; tar = B3-round-4 rescue)"
             ),
             _ => unreachable!(),
         }
