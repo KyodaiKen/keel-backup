@@ -147,7 +147,9 @@ pub(crate) fn boot_mount_points(
         seen.push(part);
         // Mount target: the source's live path when it sits under /boot;
         // an unresolved offline identity (placeholder `/`, field
-        // 2026-12-23) falls back to the conventional /boot/efi.
+        // 2026-12-23) falls back to the conventional /boot/efi — which
+        // run_finalize rewrites from the restored system's own fstab
+        // (`fstab_esp_mount_point`: CachyOS mounts the ESP AT /boot).
         let target = if s.source.starts_with("/boot") {
             s.source.clone()
         } else {
@@ -157,6 +159,74 @@ pub(crate) fn boot_mount_points(
     }
     out.sort_by_key(|(_, p)| p.matches('/').count());
     out
+}
+
+/// Where the restored system's own fstab mounts the ESP partition (pure).
+/// CachyOS & friends mount the ESP AT `/boot` — for a day whose live
+/// identity could not be resolved (placeholder `/`) the conventional
+/// `/boot/efi` fallback leaves `/boot` an EMPTY rootfs directory, and
+/// in-chroot tools refuse to run against it (field 2026-12-23: the
+/// initramfs rebuild failed with "Boot path '/boot' is not a mounted
+/// FAT32 boot partition"). Match the fstab device spec against the ESP
+/// partition: the fs UUID (stage (b) stamped exactly the captured one, so
+/// the restored fstab's `UUID=` line matches the manifest) or the target
+/// disk's `/dev/…pN` path. Only mount points under `/boot` qualify; the
+/// shallowest match wins (a stray `/boot/efi` line never beats `/boot`).
+pub(crate) fn fstab_esp_mount_point(
+    fstab: &str,
+    esp_uuid: Option<&str>,
+    dev_paths: &[String],
+) -> Option<String> {
+    let mut best: Option<String> = None;
+    for line in fstab.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() < 3 {
+            continue;
+        }
+        let spec = fields[0];
+        let mp = fields[1];
+        let hit = esp_uuid.is_some_and(|u| spec.eq_ignore_ascii_case(&format!("UUID={u}")))
+            || dev_paths.iter().any(|d| spec == d.as_str());
+        if hit && mp.starts_with("/boot") {
+            let shallower = best
+                .as_ref()
+                .map_or(true, |b| mp.matches('/').count() < b.matches('/').count());
+            if shallower {
+                best = Some(mp.to_string());
+            }
+        }
+    }
+    best
+}
+
+/// Apply the fstab hint (see `fstab_esp_mount_point`): rewrite conventional
+/// `/boot/efi` targets that sit on the ESP partition to where the restored
+/// system actually mounts it. Resolved live-path targets (the manifest
+/// identity came from the source's own fstab) are untouched — they already
+/// reflect the truth. Returns what changed as `(part, old, new)`.
+pub(crate) fn apply_fstab_esp_override(
+    mounts: &mut [(u32, String)],
+    esp_part: Option<u32>,
+    fstab: &str,
+    esp_uuid: Option<&str>,
+    dev_paths: &[String],
+) -> Vec<(u32, String, String)> {
+    let mut changed = Vec::new();
+    for m in mounts.iter_mut() {
+        if Some(m.0) != esp_part || m.1 != "/boot/efi" {
+            continue;
+        }
+        if let Some(mp) = fstab_esp_mount_point(fstab, esp_uuid, dev_paths) {
+            if mp != m.1 {
+                changed.push((m.0, std::mem::replace(&mut m.1, mp.clone()), mp));
+            }
+        }
+    }
+    changed
 }
 
 /// WARN-only fstab sanity check (pure): every `UUID=` device spec in the
@@ -312,7 +382,7 @@ pub(crate) fn run_finalize(day_dir: &Path, disk: &Path, yes: bool) -> Result<()>
         .find(|m| m.num == root_part)
         .map(|m| m.fstype.as_str())
         .unwrap_or("");
-    let boot_mounts = boot_mount_points(&manifest.entries, &part_of, root_part);
+    let mut boot_mounts = boot_mount_points(&manifest.entries, &part_of, root_part);
 
     // Plan + confirm: the disk carries a whole system already, but the
     // chroot RUNS code from the restored system — same posture as the
@@ -364,12 +434,40 @@ pub(crate) fn run_finalize(day_dir: &Path, disk: &Path, yes: bool) -> Result<()>
     let _root_guard = crate::mounts::MountGuard::new(root_mnt.clone(), true);
     println!("  ok root (p{root_part}, {sv_desc}) mounted at {}", root_mnt.display());
 
-    // --- fstab sanity (WARN only) ----------------------------------------
+    // --- fstab: sanity (WARN only) + the ESP mount-point hint -------------
     let fstab_path = root_mnt.join("etc/fstab");
-    if let Ok(fstab) = std::fs::read_to_string(&fstab_path) {
+    let fstab = std::fs::read_to_string(&fstab_path).ok();
+    if let Some(fstab) = fstab.as_deref() {
         let uuids = disk_partition_uuids(disk, &spec);
-        for w in fstab_uuid_warnings(&fstab, &uuids) {
+        for w in fstab_uuid_warnings(fstab, &uuids) {
             println!("  WARN: {w}");
+        }
+        // The restored system's own fstab wins over the conventional
+        // /boot/efi fallback: CachyOS & friends mount the ESP AT /boot,
+        // and an in-chroot initramfs rebuild against an empty /boot dir
+        // fails outright (field 2026-12-23). Stage (b) stamped the
+        // captured fs UUID, so the fstab's `UUID=` line matches the
+        // manifest identity.
+        let esp = manifest
+            .entries
+            .iter()
+            .filter(|s| is_esp_source(s))
+            .find_map(|s| part_of.get(&s.name).map(|p| (s, *p)));
+        if let Some((s, part)) = esp {
+            let dev = provision::resolve_part_disk(disk, part)?;
+            let changed = apply_fstab_esp_override(
+                &mut boot_mounts,
+                Some(part),
+                fstab,
+                s.fs.as_ref().map(|f| f.uuid.as_str()),
+                &[dev.display().to_string()],
+            );
+            for (p, old, new) in changed {
+                println!(
+                    "  boot:  p{p} -> <root>{new} — fstab override (the restored system \"
+                    mounts the ESP here, not the conventional {old})"
+                );
+            }
         }
     }
 
@@ -702,5 +800,71 @@ swap\tswap\tswap\t-\t-\t-
         assert!(fstab_uuid_warnings(fstab, &uuids).is_empty());
         // No UUIDs known at all → every UUID= entry warns (WARN-only).
         assert_eq!(fstab_uuid_warnings(fstab, &[]).len(), 2);
+    }
+
+    #[test]
+    fn fstab_esp_hint_finds_the_real_boot_mountpoint() {
+        // CachyOS field shape (2026-12-23): the ESP IS /boot.
+        let fstab = "\
+# /etc/fstab (restored)
+UUID=d8ed24d6-55bf-423a-94a6-b55d02386700\t/\tbtrfs\tsubvol=@\t0 0
+UUID=71DD-7353\t\t/boot\tvfat\tdefaults\t0 2
+";
+        // fs UUID match — case-insensitive (vfat volume ID form).
+        assert_eq!(
+            fstab_esp_mount_point(fstab, Some("71DD-7353"), &[]).as_deref(),
+            Some("/boot")
+        );
+        assert_eq!(
+            fstab_esp_mount_point(fstab, Some("71dd-7353"), &[]).as_deref(),
+            Some("/boot")
+        );
+        // /dev path match when no UUID is known.
+        let fstab2 = "/dev/nvme0n1p1\t/boot\tvfat\tdefaults\t0 2\n";
+        assert_eq!(
+            fstab_esp_mount_point(fstab2, None, &["/dev/nvme0n1p1".to_string()]).as_deref(),
+            Some("/boot")
+        );
+        // A match OUTSIDE /boot never qualifies; no match → None.
+        let fstab3 = "UUID=71DD-7353\t/data\tvfat\t0 2\n";
+        assert_eq!(fstab_esp_mount_point(fstab3, Some("71DD-7353"), &[]), None);
+        assert_eq!(fstab_esp_mount_point(fstab, Some("9999-AAAA"), &[]), None);
+        // Shallowest wins: a stray /boot/efi line never beats /boot.
+        let fstab4 = "UUID=71DD-7353\t/boot/efi\tvfat\t0 2\nUUID=71DD-7353\t/boot\tvfat\t0 2\n";
+        assert_eq!(
+            fstab_esp_mount_point(fstab4, Some("71DD-7353"), &[]).as_deref(),
+            Some("/boot")
+        );
+    }
+
+    #[test]
+    fn fstab_override_rewrites_only_the_conventional_fallback() {
+        let fstab = "UUID=71DD-7353\t/boot\tvfat\t0 2\n";
+        // The ESP's conventional fallback gets rewritten; a resolved
+        // live-path target on another partition stays untouched.
+        let mut mounts = vec![
+            (1u32, "/boot/efi".to_string()),
+            (2u32, "/boot".to_string()),
+        ];
+        let changed = apply_fstab_esp_override(&mut mounts, Some(1), fstab, Some("71DD-7353"), &[]);
+        assert_eq!(mounts[0].1, "/boot", "ESP fallback → fstab mountpoint");
+        assert_eq!(mounts[1].1, "/boot", "resolved target untouched");
+        assert_eq!(changed, vec![(1u32, "/boot/efi".to_string(), "/boot".to_string())]);
+        // A different partition → no rewrite, no change reported.
+        let mut mounts2 = vec![(3u32, "/boot/efi".to_string())];
+        let changed2 = apply_fstab_esp_override(&mut mounts2, Some(1), fstab, Some("71DD-7353"), &[]);
+        assert!(changed2.is_empty());
+        assert_eq!(mounts2[0].1, "/boot/efi");
+        // fstab agrees with the convention → nothing to rewrite.
+        let mut mounts3 = vec![(1u32, "/boot/efi".to_string())];
+        let changed3 = apply_fstab_esp_override(
+            &mut mounts3,
+            Some(1),
+            "UUID=71DD-7353\t/boot/efi\tvfat\t0 2\n",
+            Some("71DD-7353"),
+            &[],
+        );
+        assert!(changed3.is_empty());
+        assert_eq!(mounts3[0].1, "/boot/efi");
     }
 }
