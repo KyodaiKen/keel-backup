@@ -202,6 +202,16 @@ fn read_info(ip: &Path) -> Result<Option<PartitionInfo>> {
         .map(Some)
 }
 
+/// Swap test for a NORMALIZED mkfs fstype. `mkfs_specs` turns the
+/// capture's empty-fstype-means-swap convention into the literal
+/// "swap", so downstream consumers (mount skips, uuid probes) must
+/// test for BOTH shapes — the old `fstype.is_empty()` checks were dead
+/// code and fed the swap partition to mount(8) (Kyo field report
+/// 2026-12-23: "unknown file system type 'swap'").
+pub(crate) fn is_swap(fstype: &str) -> bool {
+    fstype.is_empty() || fstype.eq_ignore_ascii_case("swap")
+}
+
 /// UUID/label resolution per partition — the exact mirror of
 /// `bash_filesystems`: capture uuid field wins, else the manifest `fs:`
 /// identity via the member device's partition number; label from the
@@ -698,6 +708,19 @@ mod tests {
         // p3: capture uuid field WINS over the fs identity
         assert_eq!(specs[2].uuid, "capture-wins");
         assert_eq!(specs[2].label, "fedora");
+        // Kyo field report 2026-12-23 (restore, lab-pc): mkfs_specs
+        // NORMALIZES swap to the literal "swap" — every consumer that
+        // skips swap must test is_swap(), not fstype.is_empty() (the
+        // dead-code check fed p1's swap partition to mount(8)).
+        assert!(is_swap(&specs[1].fstype), "normalized swap is swap");
+        assert!(!is_swap(&specs[0].fstype) && !is_swap(&specs[2].fstype));
+    }
+
+    #[test]
+    fn is_swap_covers_both_shapes() {
+        assert!(is_swap(""), "legacy empty shape");
+        assert!(is_swap("swap") && is_swap("SWAP"));
+        assert!(!is_swap("btrfs") && !is_swap("vfat") && !is_swap("ext4"));
     }
 
     #[test]

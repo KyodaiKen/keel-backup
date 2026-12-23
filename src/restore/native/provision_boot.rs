@@ -228,8 +228,8 @@ fn run_mount(args: &[String]) -> Result<()> {
 fn disk_partition_uuids(disk: &Path, spec: &provision::ProvisionSpec) -> Vec<String> {
     let mut uuids = Vec::new();
     for m in &spec.mkfs {
-        if m.fstype.is_empty() {
-            continue; // swap
+        if provision::is_swap(&m.fstype) {
+            continue; // swap carries no UUID to probe (mkfs_specs normalizes "" → "swap")
         }
         let Ok(dev) = provision::resolve_part_disk(disk, m.num) else { continue };
         let Ok(out) = Command::new("blkid")

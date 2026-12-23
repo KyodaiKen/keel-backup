@@ -829,7 +829,7 @@ fn fresh_mount_point() -> Result<PathBuf> {
     Ok(PathBuf::from(String::from_utf8_lossy(&mk.stdout).trim().to_string()))
 }
 
-/// Mount every captured partition (swap — empty fstype — carries no
+/// Mount every captured partition (swap — `is_swap` — carries no
 /// content: skipped). btrfs partitions mount with `subvolid=5` (the FS
 /// top). Returns partition number → mount point, plus the MountGuards.
 /// The caller MUST hold the guards until after the last use of the
@@ -842,8 +842,8 @@ fn mount_partitions(
     let mut mounts: BTreeMap<u32, PathBuf> = BTreeMap::new();
     let mut guards: Vec<crate::mounts::MountGuard> = Vec::new();
     for m in &spec.mkfs {
-        if m.fstype.is_empty() {
-            continue; // swap
+        if provision::is_swap(&m.fstype) {
+            continue; // swap carries no content (mkfs_specs normalizes "" → "swap")
         }
         let dev = provision::resolve_part_disk(disk, m.num)?;
         let mnt = fresh_mount_point()?;
