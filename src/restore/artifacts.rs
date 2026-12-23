@@ -63,7 +63,15 @@ pub fn nvram_loaders(text: &str) -> Vec<(Option<String>, String)> {
                 }
             }
             if let Some((gpt, loader)) = nvram_loader_line(t, hex_chars) {
-                out.push((gpt, loader));
+                // Firmware keeps MULTIPLE NVRAM entries for one loader all
+                // the time (field 2026-12-23, lab-pc: `Boot0001* Linux …/EFI\BOOT\…`
+                // AND `Boot000F* UEFI OS …/\EFI\BOOT\…` — the same file in
+                // two registration shapes). Both normalize to one loader;
+                // replay each UNIQUE (partition, loader) once — duplicates
+                // emitted identical efibootmgr creates in RESTORE.sh.
+                if !out.iter().any(|(g, l)| *g == gpt && *l == loader) {
+                    out.push((gpt, loader));
+                }
             }
         }
         i += 1;
@@ -158,6 +166,28 @@ mod tests {
         assert_eq!(out.len(), 1, "got: {out:?}");
         assert_eq!(out[0].0.as_deref(), Some("378aa539-675b-4631-a021-856a0d12943f"));
         assert_eq!(out[0].1, "EFI/fedora/shimx64.efi");
+    }
+
+    /// Field 2026-12-23 (lab-pc capture): the firmware kept TWO entries for
+    /// the SAME loader — `Boot0001* Linux` (bare path) and `Boot000F* UEFI OS`
+    /// (backslash-prefixed). Both normalize to one loader; the replay must
+    /// emit ONE create per unique (partition, loader), not two identical
+    /// efibootmgr blocks.
+    #[test]
+    fn nvram_loaders_dedups_same_loader() {
+        // Real efibootmgr -v shapes: the bare-path entry carries only `dp:`
+        // nodes (no `data:` line → no glued blob to strip); the UEFI OS
+        // entry glues the trailing hex blob onto the path.
+        let text = "BootCurrent: 000D\n\
+                    BootOrder: 000F,0001\n\
+                    Boot0001* Linux\tHD(1,GPT,223b3fee-d96a-47ab-9a8b-1a022f27f516,0x1000,0x800000)/EFI\\BOOT\\BOOTX64.EFI\n\
+                      dp: 04 01 2a 00 / 7f ff 04 00\n\
+                    Boot000F* UEFI OS\tHD(1,GPT,223b3fee-d96a-47ab-9a8b-1a022f27f516,0x1000,0x800000)/\\EFI\\BOOT\\BOOTX64.EFI0000424f\n\
+                    data: 00 00 42 4f\n";
+        let out = nvram_loaders(text);
+        assert_eq!(out.len(), 1, "one loader replayed once, got: {out:?}");
+        assert_eq!(out[0].0.as_deref(), Some("223b3fee-d96a-47ab-9a8b-1a022f27f516"));
+        assert_eq!(out[0].1, "EFI/BOOT/BOOTX64.EFI");
     }
 
     #[test]
