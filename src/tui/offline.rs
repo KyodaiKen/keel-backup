@@ -71,6 +71,87 @@ pub(crate) struct OfflineSourcePicker {
 pub(crate) struct OfflineMount {
     pub(crate) dev: PathBuf,
     pub(crate) mnt: PathBuf,
+    /// The disk's EFI system partition, ro-mounted alongside the root
+    /// (field bug 2026-12-23: the old flow never captured the ESP, so the
+    /// restored disk carried an empty ESP and would not boot). `None` =
+    /// the disk has no ESP or the mount failed (warned, never fatal).
+    pub(crate) esp: Option<OfflineEsp>,
+}
+
+/// The ro-mounted ESP of an offline source (see [`OfflineMount::esp`]).
+#[derive(Debug, Clone)]
+pub(crate) struct OfflineEsp {
+    /// The ESP partition device (e.g. `/dev/nvme0n1p1`).
+    pub(crate) dev: PathBuf,
+    /// Its ro mount point: `/mnt/keel-offline-<disk>-esp`.
+    pub(crate) mnt: PathBuf,
+    /// The ESP's mount point on the SOURCE system (`/boot`, `/boot/efi`
+    /// — resolved from that system's fstab): the manifest identity the
+    /// restore side keys boot placement on. `None` = unresolved.
+    pub(crate) live: Option<String>,
+}
+
+/// Pure: the ESP partition name from `lsblk -rn -o NAME,PARTTYPE /dev/<disk>`
+/// output — the partition whose GPT type is C12A7328-F81F-11D2-BA4B-
+/// 00A0C93EC93B (case-insensitive; lsblk prints it lowercase). The first
+/// match wins (a GPT disk carries exactly one ESP). `None` = no ESP on
+/// this disk — NOT an error: plenty of machines boot legacy/BIOS.
+fn parse_esp_partition(lsblk_out: &str) -> Option<String> {
+    const ESP_TYPE: &str = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b";
+    for line in lsblk_out.lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(name), Some(parttype)) = (fields.next(), fields.next()) else {
+            continue;
+        };
+        if parttype.eq_ignore_ascii_case(ESP_TYPE) {
+            return Some(name.to_string());
+        }
+    }
+    None
+}
+
+/// Pure: the ESP's live mount point on the SOURCE system, from that
+/// system's `/etc/fstab` — match the first entry whose device spec is
+/// `UUID=<uuid>` (case-insensitive; vfat volume IDs), `LABEL=<label>`, or
+/// the bare `/dev/<part>` path (basename match — fstab may name the same
+/// partition directly). Swap-style mount points and comments are skipped.
+/// `None` = the fstab does not name the ESP — the manifest identity stays
+/// the mount path (the caller warns loudly).
+fn esp_live_path_from_fstab(
+    fstab: &str,
+    uuid: Option<&str>,
+    label: Option<&str>,
+    part: &str,
+) -> Option<String> {
+    for line in fstab.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() < 2 {
+            continue;
+        }
+        let (spec, mnt) = (fields[0], fields[1]);
+        if mnt.starts_with('[') || mnt == "swap" || mnt == "none" {
+            continue; // swap-style entries carry no real mount point
+        }
+        let matched = match spec.strip_prefix("UUID=") {
+            Some(u) => uuid.map(|want| u.eq_ignore_ascii_case(want)).unwrap_or(false),
+            None => match spec.strip_prefix("LABEL=") {
+                Some(l) => label.map(|want| l == want).unwrap_or(false),
+                None => {
+                    // Bare /dev/ spec — match the partition by basename.
+                    let base = spec.rsplit('/').next().unwrap_or("");
+                    base == part
+                }
+            },
+        };
+        if matched {
+            return Some(mnt.to_string());
+        }
+    }
+    None
 }
 
 // ---- key actions ---------------------------------------------------------------
@@ -330,10 +411,21 @@ pub(crate) fn offline_pick_enter(st: &mut State) {
             // Read the record back (the persistent "offline mode is on"
             // state — the fields are what a future status indicator shows).
             if let Some(m) = st.offline_mount.as_ref() {
+                let esp_note = m.esp.as_ref().map(|e| {
+                    format!(
+                        " · ESP {} captured from {}{}",
+                        e.dev.display(),
+                        e.mnt.display(),
+                        e.live.as_deref()
+                            .map(|l| format!(" (live {l})"))
+                            .unwrap_or_default()
+                    )
+                });
                 st.msg = format!(
-                    "offline source {} mounted at {} — plan rebuilt against the offline source (see the plan tab); y starts the backup{}",
+                    "offline source {} mounted at {} — plan rebuilt against the offline source (see the plan tab); y starts the backup{}{}",
                     m.dev.display(),
                     m.mnt.display(),
+                    esp_note.unwrap_or_default(),
                     warn.map(|w| format!(" · {w}")).unwrap_or_default()
                 );
             }
@@ -377,12 +469,26 @@ fn mount_and_remap(st: &mut State, c: &OfflineSource) -> Result<Option<String>> 
         }
     };
     let guard = crate::mounts::MountGuard::new(mp.clone(), true);
-    // Re-pick (eb158ad#B3): release the previously held offline guard
-    // FIRST — the old source's mount must go before a new one is held
+    // Field bug 2026-12-23 (the boot bug): ro-mount the disk's ESP
+    // alongside the root — never fatal, every failure warns and the seed
+    // falls back to the "not covered" NOTE.
+    let (esp, esp_warn) = mount_offline_esp(&c.disk, &mp);
+    let warn = match (warn, esp_warn) {
+        (Some(a), Some(b)) => Some(format!("{a} · {b}")),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    // Re-pick (eb158ad#B3): release the previously held offline guards
+    // FIRST — the old source's mounts must go before new ones are held
     // (and before the session's teardown pass sees both).
     if let Some(old) = st.offline_mount.as_ref() {
         let old_mnt = old.mnt.clone();
         discover::release_held(&old_mnt);
+        if let Some(old_esp) = old.esp.as_ref() {
+            let old_esp_mnt = old_esp.mnt.clone();
+            discover::release_held(&old_esp_mnt);
+        }
     }
     // Remap + rebuild BEFORE holding the guard: a failed build must not
     // leave the mount held (dropping the guard tears it down).
@@ -407,6 +513,8 @@ fn mount_and_remap(st: &mut State, c: &OfflineSource) -> Result<Option<String>> 
             gpt_disk: c.disk.clone(),
             root_subvol: root_subvol.clone(),
             top_level,
+            esp_mount: esp.as_ref().map(|e| e.mnt.clone()),
+            esp_live: esp.as_ref().and_then(|e| e.live.clone()),
         };
         let sug = suggest::generate_with(None, Some(&seed))
             .map_err(|e| anyhow!("offline re-seed failed: {e:#}"))?;
@@ -431,7 +539,7 @@ fn mount_and_remap(st: &mut State, c: &OfflineSource) -> Result<Option<String>> 
     // while the capture reads `tree` — the offline mount. Without this the
     // offline manifest said `/mnt/keel-offline-nvme0n1` and RESTORE.sh
     // failed with "no restorable OS capture" (Kyo 2026-12-22).
-    apply_offline_manifest_identity(&mut plan, &mp, root_subvol.as_deref(), top_level);
+    apply_offline_manifest_identity(&mut plan, &mp, root_subvol.as_deref(), top_level, esp.as_ref());
     st.plan = Some(plan);
     st.plan_err = None; // the rebuilt plan is good — no stale banner
     // The in-memory profile follows the plan — every edit path rebuilds
@@ -453,9 +561,16 @@ fn mount_and_remap(st: &mut State, c: &OfflineSource) -> Result<Option<String>> 
     st.offline_mount = Some(OfflineMount {
         dev: c.part.dev.clone(),
         mnt: mp.clone(),
+        esp,
     });
-    // The guard moves into the held registry — it lives for the session.
-    discover::hold_guards(vec![guard]);
+    // The guards move into the held registry — they live for the session
+    // (root first, then the ESP: teardown is innermost-first, and the two
+    // are siblings, so the order between them does not matter).
+    let mut guards = vec![guard];
+    if let Some(e) = st.offline_mount.as_ref().and_then(|m| m.esp.clone()) {
+        guards.push(crate::mounts::MountGuard::new(e.mnt.clone(), true));
+    }
+    discover::hold_guards(guards);
     Ok(warn)
 }
 
@@ -555,6 +670,129 @@ fn mount_switch_verified(out: &std::io::Result<std::process::Output>, mp: &Path)
         && crate::detect::mounted_subvolid(mp).as_deref() == Some("5")
 }
 
+/// Field bug 2026-12-23 (the boot bug): ro-mount the source disk's EFI
+/// system partition (GPT type C12A7328) at `/mnt/keel-offline-<disk>-esp`
+/// alongside the root, so the seed can capture the bootloader files. NEVER
+/// fatal — every failure path returns a loud WARN and `None` (the root
+/// backup proceeds; the seed carries the "not covered" NOTE instead).
+///
+/// `root_mp` is the root mount whose `/etc/fstab` resolves the ESP's LIVE
+/// mount point (the manifest identity the restore side keys on).
+fn mount_offline_esp(disk: &str, root_mp: &Path) -> (Option<OfflineEsp>, Option<String>) {
+    let out = std::process::Command::new("lsblk")
+        .args(["-rn", "-o", "NAME,PARTTYPE"])
+        .arg(format!("/dev/{disk}"))
+        .output();
+    let lsblk = match out {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).into_owned(),
+        Ok(o) => {
+            return (
+                None,
+                Some(format!(
+                    "lsblk could not read the partition types of /dev/{disk} ({}) — the ESP was not captured",
+                    String::from_utf8_lossy(&o.stderr).trim()
+                )),
+            )
+        }
+        Err(e) => return (None, Some(format!("lsblk failed ({e}) — the ESP was not captured"))),
+    };
+    let Some(part) = parse_esp_partition(&lsblk) else {
+        return (None, None); // no ESP on this disk — normal (legacy/BIOS machines)
+    };
+    let dev = PathBuf::from(format!("/dev/{part}"));
+    let mp = offline_mountpoint(&format!("{disk}-esp"));
+    if mp.exists() {
+        if offline_mount_active(&mp) {
+            // An active mount of THIS disk's ESP (manual mount, or a
+            // previous session's leftover) — reuse it; no guard is held
+            // over a mount we did not create (the /mnt/keel-* sweep is
+            // the safety net, same posture as the root mount's B1 skip).
+            let warn = format!("the ESP was already mounted at {} — reusing it", mp.display());
+            return (
+                Some(OfflineEsp {
+                    dev,
+                    mnt: mp,
+                    live: esp_live_identity(&part, root_mp),
+                }),
+                Some(warn),
+            );
+        }
+        return (
+            None,
+            Some(format!(
+                "{} exists but is not a mount (leftover?) — the ESP was not captured; clear it and re-pick",
+                mp.display()
+            )),
+        );
+    }
+    if let Err(e) = std::fs::create_dir(&mp) {
+        return (
+            None,
+            Some(format!("creating {} failed ({e}) — the ESP was not captured", mp.display())),
+        );
+    }
+    let mount = std::process::Command::new("mount")
+        .arg("-o")
+        .arg("ro")
+        .arg(&dev)
+        .arg(&mp)
+        .output();
+    let bad = match mount {
+        Ok(o) if o.status.success() => None,
+        Ok(o) => Some(format!(
+            "mounting {} ro failed: {} — the ESP was not captured",
+            dev.display(),
+            String::from_utf8_lossy(&o.stderr).trim()
+        )),
+        Err(e) => Some(format!("mounting {} failed ({e}) — the ESP was not captured", dev.display())),
+    };
+    if let Some(w) = bad {
+        let _ = std::fs::remove_dir(&mp);
+        return (None, Some(w));
+    }
+    crate::runlog::cmd(&[
+        "mount",
+        "-o",
+        "ro",
+        &dev.display().to_string(),
+        &mp.display().to_string(),
+    ]);
+    let live = esp_live_identity(&part, root_mp);
+    (
+        Some(OfflineEsp { dev, mnt: mp, live: live.clone() }),
+        live.map(|_| None).unwrap_or_else(|| {
+            Some(format!(
+                "the ESP's fstab entry was not found on the source system — its manifest identity stays the mount path (boot placement on the restore side may need a hand)"
+            ))
+        }),
+    )
+}
+
+/// The ESP's live mount point from the SOURCE system's fstab (UUID/LABEL/
+/// device match against blkid). Best effort: an unreadable fstab, a
+/// missing blkid, or no matching entry → `None` (the caller warns).
+fn esp_live_identity(part: &str, root_mp: &Path) -> Option<String> {
+    let fstab = std::fs::read_to_string(root_mp.join("etc/fstab")).ok()?;
+    let export = std::process::Command::new("blkid")
+        .args(["-o", "export"])
+        .arg(format!("/dev/{part}"))
+        .output()
+        .ok()?;
+    if !export.status.success() {
+        return None;
+    }
+    let mut uuid = None;
+    let mut label = None;
+    for line in String::from_utf8_lossy(&export.stdout).lines() {
+        if let Some(v) = line.strip_prefix("UUID=") {
+            uuid = Some(v.to_string());
+        } else if let Some(v) = line.strip_prefix("LABEL=") {
+            label = Some(v.to_string());
+        }
+    }
+    esp_live_path_from_fstab(&fstab, uuid.as_deref(), label.as_deref(), part)
+}
+
 /// B1 manifest identity (Kyo 2026-12-22): give every tree source the LIVE
 /// path as its manifest `source:` and the filesystem-top subvolume name as
 /// its `subvol:`. The capture reads `tree` — the offline mount — but the
@@ -568,10 +806,25 @@ fn apply_offline_manifest_identity(
     mp: &Path,
     root_subvol: Option<&str>,
     top_level: bool,
+    esp: Option<&OfflineEsp>,
 ) {
     let map = suggest::offline_fstab_map_at(mp, root_subvol);
     for it in plan.items.iter_mut() {
         let Some(tree) = it.tree.as_deref() else { continue };
+        // The ESP mount is NOT under the root mount — it is its own
+        // partition. Its manifest identity is the SOURCE system's live
+        // path (/boot, /boot/efi — from that system's fstab), because
+        // the restore side keys boot placement on `source:` under /boot.
+        // Unresolved (no fstab match) → keep the mount path (the picker
+        // already warned) and leave the item untouched.
+        if let Some(e) = esp {
+            if tree == e.mnt.as_path() {
+                if let Some(live) = &e.live {
+                    it.manifest_source = Some(live.clone());
+                }
+                continue;
+            }
+        }
         let Ok(rel) = tree.strip_prefix(mp) else { continue };
         let rel = rel.to_string_lossy().trim_start_matches('/').to_string();
         it.manifest_source = Some(if rel.is_empty() {
@@ -685,7 +938,9 @@ pub(crate) fn remap_profile_paths(
 /// Re-root ONE absolute tree path at the offline mount (df2315e#B1):
 /// `/` becomes the mount itself; a path already under a stale
 /// `/mnt/keel-offline-*` mount gets that prefix REPLACED (saved plans
-/// carry the previous remap); any other absolute path is relative to `/`.
+/// carry the previous remap); an ESP mount (`<old-disk>-esp`) remaps to
+/// the NEW mount's sibling ESP point; any other absolute path is
+/// relative to `/`.
 fn remap_tree_path(path: &Path, mnt: &Path) -> PathBuf {
     if path == Path::new("/") {
         return mnt.to_path_buf();
@@ -693,6 +948,15 @@ fn remap_tree_path(path: &Path, mnt: &Path) -> PathBuf {
     let s = path.to_string_lossy().into_owned();
     const PREFIX: &str = "/mnt/keel-offline-";
     if let Some(rest) = s.strip_prefix(PREFIX) {
+        // ESP mount remap (field bug 2026-12-23): `<old-disk>-esp` with
+        // no separator → the NEW mount's sibling ESP point
+        // (`/mnt/keel-offline-<new-disk>-esp`). Kernel disk names never
+        // contain '-', so the suffix is unambiguous.
+        if let Some(base) = rest.strip_suffix("-esp") {
+            if !base.is_empty() && !base.contains('/') {
+                return PathBuf::from(format!("{}-esp", mnt.display()));
+            }
+        }
         // `rest` = `<old-disk-segment>/<in-disk path>` — or the whole old
         // mount point when there is no separator (re-root at `mnt`).
         return match rest.find('/') {
@@ -1154,7 +1418,7 @@ mod tests {
             skipped: Vec::new(),
         };
         // No fstab inside the test mount → heuristic mapping (@name → /name).
-        apply_offline_manifest_identity(&mut plan, &mp, Some("@"), true);
+        apply_offline_manifest_identity(&mut plan, &mp, Some("@"), true, None);
         assert_eq!(plan.items[0].manifest_source.as_deref(), Some("/"), "the mount root IS /");
         assert_eq!(plan.items[0].manifest_subvol.as_deref(), Some("@"), "root subvol from findmnt");
         assert_eq!(plan.items[1].manifest_source.as_deref(), Some("/home"));
@@ -1165,10 +1429,132 @@ mod tests {
             items: vec![item(0, Some("")), item(1, Some("var/lib/portables"))],
             ..plan.clone()
         };
-        apply_offline_manifest_identity(&mut plan2, &mp, Some("@"), false);
+        apply_offline_manifest_identity(&mut plan2, &mp, Some("@"), false, None);
         assert_eq!(plan2.items[0].manifest_source.as_deref(), Some("/"));
         assert_eq!(plan2.items[0].manifest_subvol.as_deref(), Some("@"));
         assert_eq!(plan2.items[1].manifest_source.as_deref(), Some("/var/lib/portables"));
+    }
+
+    /// Field bug 2026-12-23 (the boot bug): the ESP source's manifest
+    /// identity is the SOURCE system's live path (/boot, /boot/efi) — the
+    /// restore side keys boot placement on `source:` under /boot, and a
+    /// mount path (`/mnt/keel-offline-…-esp`) would place nowhere.
+    #[test]
+    fn offline_manifest_identity_stamps_the_esp_live_path() {
+        let mp = PathBuf::from("/mnt/keel-offline-nvme0n1");
+        let esp_mnt = PathBuf::from("/mnt/keel-offline-nvme0n1-esp");
+        let esp = OfflineEsp {
+            dev: PathBuf::from("/dev/nvme0n1p1"),
+            mnt: esp_mnt.clone(),
+            live: Some("/boot".into()),
+        };
+        let item = |idx: usize, tree_path: PathBuf| crate::plan::PlanItem {
+            idx,
+            name: format!("n{idx}"),
+            source: tree_path.to_string_lossy().into_owned(),
+            tree: Some(tree_path),
+            excludes: Vec::new(),
+            spec: tree("x"),
+            category: "os".into(),
+            methods: Vec::new(),
+            manifest_source: None,
+            manifest_subvol: None,
+        };
+        let mut plan = crate::plan::Plan {
+            profile_path: PathBuf::from("/x"),
+            profile_name: "t".into(),
+            destination: "d".into(),
+            day_dir: PathBuf::from("/y"),
+            items: vec![item(0, mp.clone()), item(1, esp_mnt.clone())],
+            skipped: Vec::new(),
+        };
+        apply_offline_manifest_identity(&mut plan, &mp, Some("@"), true, Some(&esp));
+        assert_eq!(plan.items[0].manifest_source.as_deref(), Some("/"));
+        assert_eq!(
+            plan.items[1].manifest_source.as_deref(),
+            Some("/boot"),
+            "the ESP carries its LIVE path, not the mount"
+        );
+        // Unresolved live path → the item keeps NO stamp (the picker
+        // warned; the mount path stays the identity, loudly).
+        let esp_unresolved = OfflineEsp {
+            live: None,
+            ..esp.clone()
+        };
+        let mut plan2 = plan.clone();
+        plan2.items[1].manifest_source = None;
+        apply_offline_manifest_identity(&mut plan2, &mp, Some("@"), true, Some(&esp_unresolved));
+        assert_eq!(plan2.items[1].manifest_source, None);
+    }
+
+    /// The ESP partition from lsblk PARTTYPE output (case-insensitive;
+    /// the first C12A7328 match wins; other partitions never match).
+    #[test]
+    fn parse_esp_partition_finds_the_gpt_esp() {
+        let out = "nvme0n1p1 c12a7328-f81f-11d2-ba4b-00a0c93ec93b\n\
+                   nvme0n1p2 0fc63daf-8483-4772-8e79-3d5d6e8477de\n";
+        assert_eq!(parse_esp_partition(out).as_deref(), Some("nvme0n1p1"));
+        // Uppercase GUIDs (sfdisk-style output) match too.
+        let upper = "sda1 C12A7328-F81F-11D2-BA4B-00A0C93EC93B\nsda2 0FC63DAF-8483-4772-8E79-3D5D6E8477DE";
+        assert_eq!(parse_esp_partition(upper).as_deref(), Some("sda1"));
+        // No ESP → None (legacy/BIOS disks are normal).
+        assert_eq!(parse_esp_partition("sda1 0fc63daf-8483-4772-8e79-3d5d6e8477de\n"), None);
+        assert_eq!(parse_esp_partition(""), None);
+        // Garbage lines never panic.
+        assert_eq!(parse_esp_partition("weird line\n\n   "), None);
+    }
+
+    /// The ESP live path from the source system's fstab: UUID= (the vfat
+    /// volume ID, case-insensitive), LABEL=, or the bare /dev/ partition —
+    /// comments and swap-style entries skipped; the FIRST match wins.
+    #[test]
+    fn esp_live_path_matches_uuid_label_and_dev() {
+        let fstab = "# comment\n\
+                     UUID=deadbeef-0000-0000-0000-000000000000 / ext4 0 0\n\
+                     swap / swap swap - - -\n\
+                     UUID=710D-7353 /boot vfat defaults 0 2\n\
+                     LABEL=ESP2 /boot/efi vfat defaults 0 2";
+        assert_eq!(
+            esp_live_path_from_fstab(fstab, Some("710d-7353"), None, "nvme0n1p1").as_deref(),
+            Some("/boot"),
+            "UUID match is case-insensitive (vfat volume IDs)"
+        );
+        assert_eq!(
+            esp_live_path_from_fstab(fstab, None, Some("ESP2"), "sda1").as_deref(),
+            Some("/boot/efi")
+        );
+        assert_eq!(
+            esp_live_path_from_fstab("/dev/nvme0n1p1 /boot vfat 0 2\n", None, None, "nvme0n1p1")
+                .as_deref(),
+            Some("/boot")
+        );
+        assert_eq!(esp_live_path_from_fstab(fstab, Some("nope"), None, "x"), None);
+        // A swap entry never counts as a live path.
+        assert_eq!(
+            esp_live_path_from_fstab("UUID=aaa [swap] swap - - -\n", Some("aaa"), None, "sda3"),
+            None
+        );
+    }
+
+    /// Kyo df2315e#B1 family: a saved ESP source remaps to the NEW disk's
+    /// sibling ESP point (not the root mount, not a nested path).
+    #[test]
+    fn remap_tree_path_handles_the_esp_suffix() {
+        let new_mnt = Path::new("/mnt/keel-offline-sda");
+        assert_eq!(
+            remap_tree_path(Path::new("/mnt/keel-offline-nvme0n1-esp"), new_mnt),
+            PathBuf::from("/mnt/keel-offline-sda-esp")
+        );
+        // The plain old mount point still re-roots at the new mount.
+        assert_eq!(
+            remap_tree_path(Path::new("/mnt/keel-offline-nvme0n1"), new_mnt),
+            PathBuf::from("/mnt/keel-offline-sda")
+        );
+        // In-disk paths still re-root under the new mount.
+        assert_eq!(
+            remap_tree_path(Path::new("/mnt/keel-offline-nvme0n1/@home"), new_mnt),
+            PathBuf::from("/mnt/keel-offline-sda/@home")
+        );
     }
 
     /// Kyo 2026-12-22 field round (the phantom-path bug): the offline
@@ -1187,6 +1573,8 @@ mod tests {
             gpt_disk: "nvme0n1".into(),
             root_subvol: Some("@".into()),
             top_level: true,
+            esp_mount: None,
+            esp_live: None,
         };
         let s = suggest::generate_with(None, Some(&seed)).expect("seed");
         let p: profile::Profile = serde_yaml::from_str(&s.yaml).expect("parse");

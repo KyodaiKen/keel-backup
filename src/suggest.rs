@@ -46,6 +46,18 @@ pub struct OfflineSeed {
     /// and gets seeded. `false` = the mount shows only the default
     /// subvolume (the pre-B1 view: nested subvolumes only).
     pub top_level: bool,
+    /// The source disk's EFI system partition (GPT type C12A7328), ro-
+    /// mounted by the picker at `/mnt/keel-offline-<disk>-esp` alongside
+    /// the root — the bootloader files themselves. `None` = the disk has
+    /// no ESP, or the mount failed (the picker warns and the seed keeps
+    /// the "not covered" NOTE).
+    pub esp_mount: Option<std::path::PathBuf>,
+    /// The ESP's mount point on the SOURCE system — resolved from that
+    /// system's fstab (UUID/LABEL/device match) and carried as the
+    /// manifest identity, because the restore side keys boot placement on
+    /// `source:` under `/boot`. `None` = unresolved (captured, but the
+    /// manifest identity stays the mount path — a loud WARN says so).
+    pub esp_live: Option<String>,
 }
 
 /// Pure: parse an fstab into `subvol → live mount point` (B1 mapping).
@@ -287,18 +299,37 @@ pub fn generate_with(dest: Option<&str>, offline: Option<&OfflineSeed>) -> Resul
                     }
                 }
             }
-            // Separate partitions (a distinct /boot or ESP) live on their
-            // OWN devices — the offline picker mounts ONE partition, so
-            // they cannot be captured from here. Flag it in the YAML so the
-            // user knows the bare-metal set is incomplete.
-            srcs.push_str(
-                "  # NOTE: a separate /boot or EFI system partition lives on its own\n");
-            srcs.push_str(
-                "  # device — the offline source picker mounts ONE partition only, so those\n");
-            srcs.push_str(
-                "  # are NOT covered by this seed. Mount them under the offline mount's disk\n");
-            srcs.push_str(
-                "  # view or extend the plan by hand if the machine has one.\n");
+            // The ESP (GPT type C12A7328) is ro-mounted by the picker
+            // alongside the root and captured as a tree source — the
+            // bootloader files themselves (field bug 2026-12-23: the old
+            // seed skipped it, so the restored disk had an empty ESP and
+            // would not boot). Method is tar ONLY: the ESP is small, tar
+            // is present on every live ISO, and the squashfs-crash rescue
+            // dance does not apply. A SEPARATE /boot (not the ESP) still
+            // lives on its own partition the picker does not mount.
+            match (&o.esp_mount, &o.esp_live) {
+                (Some(esp_mnt), _) => {
+                    srcs.push_str(&format!(
+                        "  # EFI system partition (GPT C12A7328) — the bootloader files\n  - path: {}\n    category: boot\n    name: esp\n    methods: [tar]\n",
+                        esp_mnt.display()
+                    ));
+                    if let Some(live) = o.esp_live.as_deref() {
+                        srcs.push_str(&format!(
+                            "  # live path on the source system: {live} (from its fstab)\n"
+                        ));
+                    }
+                }
+                (None, _) => {
+                    srcs.push_str(
+                        "  # NOTE: the source disk's EFI system partition was NOT mounted\n");
+                    srcs.push_str(
+                        "  # (none found, or the mount failed) — the bare-metal set is\n");
+                    srcs.push_str(
+                        "  # incomplete. A separate /boot partition (not the ESP) is never\n");
+                    srcs.push_str(
+                        "  # covered by the offline picker either — extend the plan by hand.\n");
+                }
+            }
         }
     }
 
@@ -459,6 +490,16 @@ retention:
                 "\n# offline source {} — tree sources use [{tree_method}] (the offline mount is read-only; btrfs-send needs write access)",
                 o.mount.display()
             ));
+            if let Some(esp_mnt) = &o.esp_mount {
+                notes.push(format!(
+                    "# ESP captured from {} (tar){}",
+                    esp_mnt.display(),
+                    o.esp_live
+                        .as_deref()
+                        .map(|l| format!(" — manifest identity {l}"))
+                        .unwrap_or_default()
+                ));
+            }
         }
     }
     let mut bm = vec!["gpt"];
@@ -685,6 +726,8 @@ mod tests {
             gpt_disk: "sda".into(),
             root_subvol: None,
             top_level: false,
+            esp_mount: None,
+            esp_live: None,
         };
         let s = generate_with(None, Some(&seed)).expect("offline seed must generate");
         let prof: crate::profile::Profile =
@@ -730,6 +773,57 @@ mod tests {
             !prof.sources.iter().any(|src| matches!(src,
                 crate::profile::SourceSpec::Tree { path, .. } if path == std::path::Path::new("/"))),
             "offline seed must not reference the live root"
+        );
+    }
+
+    /// Field bug 2026-12-23 (the boot bug): the offline seed must capture
+    /// the ESP as a tar tree source when the picker mounted it — the old
+    /// seed skipped it, so the restored disk carried an EMPTY ESP and
+    /// would not boot. The source is category `boot`, name `esp`, method
+    /// tar ONLY (small tree, tar is on every live ISO).
+    #[test]
+    fn offline_seed_captures_the_esp_when_mounted() {
+        let seed = OfflineSeed {
+            mount: std::path::PathBuf::from("/etc"),
+            gpt_disk: "sda".into(),
+            root_subvol: None,
+            top_level: false,
+            esp_mount: Some(std::path::PathBuf::from("/mnt/keel-offline-sda-esp")),
+            esp_live: Some("/boot".into()),
+        };
+        let s = generate_with(None, Some(&seed)).expect("offline seed must generate");
+        let prof: crate::profile::Profile =
+            serde_yaml::from_str(&s.yaml).expect("offline seed must parse");
+        let esp = prof
+            .sources
+            .iter()
+            .find_map(|src| match src {
+                crate::profile::SourceSpec::Tree { path, category, name, methods, .. }
+                    if category == "boot" =>
+                {
+                    Some((path.clone(), name.clone(), methods.clone()))
+                }
+                _ => None,
+            })
+            .expect("the ESP tree source must be seeded");
+        assert_eq!(esp.0, std::path::Path::new("/mnt/keel-offline-sda-esp"));
+        assert_eq!(esp.1.as_deref(), Some("esp"));
+        assert_eq!(esp.2.as_deref(), Some(&["tar".to_string()][..]), "ESP is tar-only");
+        assert!(s.yaml.contains("live path on the source system: /boot"));
+        // No ESP mounted → the honest NOTE, no boot source.
+        let seed2 = OfflineSeed {
+            esp_mount: None,
+            esp_live: None,
+            ..seed.clone()
+        };
+        let s2 = generate_with(None, Some(&seed2)).expect("offline seed must generate");
+        assert!(s2.yaml.contains("EFI system partition was NOT mounted"));
+        let prof2: crate::profile::Profile =
+            serde_yaml::from_str(&s2.yaml).expect("offline seed must parse");
+        assert!(
+            !prof2.sources.iter().any(|src| matches!(src,
+                crate::profile::SourceSpec::Tree { category, .. } if category == "boot")),
+            "without an ESP mount there must be no boot source"
         );
     }
 
