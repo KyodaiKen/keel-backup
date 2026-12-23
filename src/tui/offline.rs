@@ -472,7 +472,7 @@ fn mount_and_remap(st: &mut State, c: &OfflineSource) -> Result<Option<String>> 
     // Field bug 2026-12-23 (the boot bug): ro-mount the disk's ESP
     // alongside the root — never fatal, every failure warns and the seed
     // falls back to the "not covered" NOTE.
-    let (esp, esp_warn) = mount_offline_esp(&c.disk, &mp);
+    let (esp, esp_warn) = mount_offline_esp(&c.disk, &mp, root_subvol.as_deref());
     let warn = match (warn, esp_warn) {
         (Some(a), Some(b)) => Some(format!("{a} · {b}")),
         (Some(a), None) => Some(a),
@@ -678,7 +678,11 @@ fn mount_switch_verified(out: &std::io::Result<std::process::Output>, mp: &Path)
 ///
 /// `root_mp` is the root mount whose `/etc/fstab` resolves the ESP's LIVE
 /// mount point (the manifest identity the restore side keys on).
-fn mount_offline_esp(disk: &str, root_mp: &Path) -> (Option<OfflineEsp>, Option<String>) {
+fn mount_offline_esp(
+    disk: &str,
+    root_mp: &Path,
+    root_subvol: Option<&str>,
+) -> (Option<OfflineEsp>, Option<String>) {
     let out = std::process::Command::new("lsblk")
         .args(["-rn", "-o", "NAME,PARTTYPE"])
         .arg(format!("/dev/{disk}"))
@@ -712,7 +716,7 @@ fn mount_offline_esp(disk: &str, root_mp: &Path) -> (Option<OfflineEsp>, Option<
                 Some(OfflineEsp {
                     dev,
                     mnt: mp,
-                    live: esp_live_identity(&part, root_mp),
+                    live: esp_live_identity(&part, root_mp, root_subvol),
                 }),
                 Some(warn),
             );
@@ -757,7 +761,7 @@ fn mount_offline_esp(disk: &str, root_mp: &Path) -> (Option<OfflineEsp>, Option<
         &dev.display().to_string(),
         &mp.display().to_string(),
     ]);
-    let live = esp_live_identity(&part, root_mp);
+    let live = esp_live_identity(&part, root_mp, root_subvol);
     (
         Some(OfflineEsp { dev, mnt: mp, live: live.clone() }),
         live.map(|_| None).unwrap_or_else(|| {
@@ -768,11 +772,28 @@ fn mount_offline_esp(disk: &str, root_mp: &Path) -> (Option<OfflineEsp>, Option<
     )
 }
 
+/// Pure: candidate paths for the SOURCE system's fstab under an offline
+/// root mount. In the top-level (subvolid=5) view the mount root holds the
+/// subvolume DIRECTORIES — the fstab sits under the default subvolume
+/// (`@/etc/fstab`), not directly at the mount (field 2026-12-23: the naive
+/// single-path read missed it, the ESP identity never got stamped, and the
+/// manifest said `source: /`). Plain view: the mount IS the default
+/// subvolume — fstab directly under it.
+fn fstab_candidate_paths(root_mp: &Path, root_subvol: Option<&str>) -> Vec<std::path::PathBuf> {
+    let mut candidates = vec![root_mp.join("etc").join("fstab")];
+    if let Some(r) = root_subvol.filter(|r| !r.is_empty() && *r != "/") {
+        candidates.push(root_mp.join(r).join("etc").join("fstab"));
+    }
+    candidates
+}
+
 /// The ESP's live mount point from the SOURCE system's fstab (UUID/LABEL/
 /// device match against blkid). Best effort: an unreadable fstab, a
 /// missing blkid, or no matching entry → `None` (the caller warns).
-fn esp_live_identity(part: &str, root_mp: &Path) -> Option<String> {
-    let fstab = std::fs::read_to_string(root_mp.join("etc/fstab")).ok()?;
+fn esp_live_identity(part: &str, root_mp: &Path, root_subvol: Option<&str>) -> Option<String> {
+    let fstab = fstab_candidate_paths(root_mp, root_subvol)
+        .iter()
+        .find_map(|p| std::fs::read_to_string(p).ok())?;
     let export = std::process::Command::new("blkid")
         .args(["-o", "export"])
         .arg(format!("/dev/{part}"))
@@ -1534,6 +1555,25 @@ mod tests {
             esp_live_path_from_fstab("UUID=aaa [swap] swap - - -\n", Some("aaa"), None, "sda3"),
             None
         );
+    }
+
+    /// Field 2026-12-23: the ESP identity read `root_mp/etc/fstab` naively —
+    /// in the top-level (subvolid=5) view the fstab lives under the default
+    /// subvolume (`@/etc/fstab`), so the resolution always missed and the
+    /// manifest carried `source: /` for the ESP. Both views must be covered.
+    #[test]
+    fn fstab_candidates_cover_top_level_and_plain_views() {
+        let mp = std::path::Path::new("/mnt/keel-offline-nvme0n1");
+        // Top-level view: mount root + default subvolume.
+        let c = fstab_candidate_paths(mp, Some("@"));
+        assert_eq!(c[0], mp.join("etc/fstab"));
+        assert_eq!(c[1], mp.join("@").join("etc/fstab"));
+        // Plain view / non-btrfs: the mount IS the root.
+        let c = fstab_candidate_paths(mp, None);
+        assert_eq!(c, vec![mp.join("etc/fstab")]);
+        // Degenerate subvol names never produce a doubled path.
+        assert_eq!(fstab_candidate_paths(mp, Some("")), vec![mp.join("etc/fstab")]);
+        assert_eq!(fstab_candidate_paths(mp, Some("/")), vec![mp.join("etc/fstab")]);
     }
 
     /// Kyo df2315e#B1 family: a saved ESP source remaps to the NEW disk's
