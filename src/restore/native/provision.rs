@@ -212,10 +212,23 @@ pub(crate) fn is_swap(fstype: &str) -> bool {
     fstype.is_empty() || fstype.eq_ignore_ascii_case("swap")
 }
 
-/// UUID/label resolution per partition — the exact mirror of
-/// `bash_filesystems`: capture uuid field wins, else the manifest `fs:`
-/// identity via the member device's partition number; label from the
-/// identity, else role defaults; empty capture fstype means swap.
+/// UUID/label resolution per partition — the manifest `fs:` identity wins
+/// (via the member device's partition number), else the gpt.info capture
+/// uuid field; label from the identity, else role defaults; empty capture
+/// fstype means swap ONLY with the swap role (increment 1, field bug
+/// 2026-12-23).
+///
+/// WHY the manifest first (it used to mirror `bash_filesystems`, capture
+/// field first): a day carries TWO UUID kinds. The gpt.info `uuid` field
+/// is the GPT PARTITION GUID (sysfs `uuid` — sfdisk/NVRAM territory; the
+/// partition-table replay preserves it), while the manifest `fs:` uuid is
+/// the FILESYSTEM UUID (blkid at capture) — the one /etc/fstab references
+/// and the one mkfs must stamp. On kernels without the sysfs `uuid` file
+/// (FELINE's 7.3.10 exposes none) the capture field is empty anyway and
+/// the manifest was already winning; on kernels that DO expose it the old
+/// order stamped the partition GUID over the fs UUID and broke fstab
+/// UUID= matching (vfat: the GUID is never a valid XXXX-XXXX serial →
+/// pre-warning → random serial → /boot fails to mount on first boot).
 pub(crate) fn mkfs_specs(info: &PartitionInfo, entries: &[MSource]) -> Vec<MkfsSpec> {
     let mut part_uuid: BTreeMap<u32, String> = BTreeMap::new();
     let mut part_label: BTreeMap<u32, String> = BTreeMap::new();
@@ -245,11 +258,11 @@ pub(crate) fn mkfs_specs(info: &PartitionInfo, entries: &[MSource]) -> Vec<MkfsS
             } else {
                 p.fstype.clone()
             };
-            let uuid = p
-                .uuid
-                .as_deref()
+            let uuid = part_uuid
+                .get(&p.num)
+                .map(String::as_str)
                 .filter(|u| !u.is_empty())
-                .or_else(|| part_uuid.get(&p.num).map(String::as_str))
+                .or_else(|| p.uuid.as_deref().filter(|u| !u.is_empty()))
                 .unwrap_or("");
             let label = part_label.get(&p.num).map(String::as_str).unwrap_or_else(|| {
                 match p.role.as_str() {
@@ -698,7 +711,7 @@ mod tests {
     }
 
     #[test]
-    fn mkfs_specs_resolve_uuid_label_per_bash_rules() {
+    fn mkfs_specs_resolve_uuid_label_fs_identity_wins() {
         let entries = vec![
             // root: fs identity on p3 (member device), label from identity
             src("rootfs", "tree", Some(MFsIdentity {
@@ -724,8 +737,10 @@ mod tests {
         assert_eq!(specs[0].uuid, "");
         // p2: empty capture fstype + swap role → swap (the only path to it)
         assert_eq!(specs[1].fstype, "swap");
-        // p3: capture uuid field WINS over the fs identity
-        assert_eq!(specs[2].uuid, "capture-wins");
+        // p3: the manifest fs identity WINS over the gpt.info capture
+        // field (two UUID kinds: partition GUID vs filesystem UUID — the
+        // fs UUID is what fstab references; see mkfs_specs doc).
+        assert_eq!(specs[2].uuid, "fs-uuid-root");
         assert_eq!(specs[2].label, "fedora");
         // Kyo field report 2026-12-23 (restore, lab-pc): mkfs_specs
         // NORMALIZES swap to the literal "swap" — every consumer that
@@ -752,6 +767,22 @@ mod tests {
         assert!(is_swap(""), "legacy empty shape");
         assert!(is_swap("swap") && is_swap("SWAP"));
         assert!(!is_swap("btrfs") && !is_swap("vfat") && !is_swap("ext4"));
+    }
+
+    #[test]
+    fn mkfs_specs_capture_uuid_is_the_fallback() {
+        // No manifest identity → the gpt.info capture field is the only
+        // UUID (on kernels exposing the sysfs `uuid` file it is the GPT
+        // partition GUID — vfat's -i pre-warns on it rather than stamping
+        // a nonsense serial; btrfs/ext4/xfs still get A uuid).
+        let i = info(vec![part(
+            1,
+            "vfat",
+            "efi",
+            Some("223B3FEE-D96A-47AB-9A8B-1A022F27F516"),
+        )]);
+        let specs = mkfs_specs(&i, &[]);
+        assert_eq!(specs[0].uuid, "223B3FEE-D96A-47AB-9A8B-1A022F27F516");
     }
 
     #[test]
