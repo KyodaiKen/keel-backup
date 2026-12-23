@@ -322,7 +322,13 @@ pub fn apply_gpt_type_hints(info: &mut PartitionInfoDoc, disk: &str, layout: &st
             if p.fstype.is_empty() {
                 p.fstype = "vfat".into();
             }
-            if p.role.is_empty() {
+            // role: empty, OR an offline-mount artifact — the capture fills
+            // roles from the LIVE mounts map, and on an offline capture that
+            // map holds `/mnt/keel-offline-*` paths (field 2026-12-23:
+            // gpt.info p1 said `role: /mnt/keel-offline-nvme0n1-esp`). A GPT
+            // ESP type GUID IS the efi role — normalize both cases. Real
+            // roles ("boot" for an ESP mounted at /boot online) survive.
+            if p.role.is_empty() || p.role.starts_with("/mnt/keel-offline-") {
                 p.role = "efi".into();
             }
         }
@@ -588,6 +594,33 @@ mod tests {
         apply_gpt_type_hints(&mut doc2, "nvme0n1", layout);
         assert_eq!(doc2.partitions[0].role, "boot");
         assert_eq!(doc2.partitions[0].fstype, "vfat");
+        // Field 2026-12-23 (round 9): an OFFLINE capture's mounts map holds
+        // `/mnt/keel-offline-*` paths — that is an artifact, not a role; the
+        // ESP GUID normalizes it to efi.
+        let mut doc3 = PartitionInfoDoc {
+            format: "keel/partition-info/1".into(),
+            captured_utc: "t".into(),
+            disk: "nvme0n1".into(),
+            sector_size: None,
+            size_bytes: None,
+            partitions: vec![PartInfo { num: 1, start: 0, size: 0, uuid: None, fstype: "vfat".into(), role: "/mnt/keel-offline-nvme0n1-esp".into() }],
+            swaps: vec![],
+        };
+        apply_gpt_type_hints(&mut doc3, "nvme0n1", layout);
+        assert_eq!(doc3.partitions[0].role, "efi");
+        // Non-ESP partitions keep offline-mount roles untouched.
+        let layout_non_esp = layout.replace("C12A7328-F81F-11D2-BA4B-00A0C93EC93B", "4F68BCE3-E8CD-4DB1-96E7-FBCAF984B709");
+        let mut doc4 = PartitionInfoDoc {
+            format: "keel/partition-info/1".into(),
+            captured_utc: "t".into(),
+            disk: "nvme0n1".into(),
+            sector_size: None,
+            size_bytes: None,
+            partitions: vec![PartInfo { num: 1, start: 0, size: 0, uuid: None, fstype: "btrfs".into(), role: "/mnt/keel-offline-nvme0n1".into() }],
+            swaps: vec![],
+        };
+        apply_gpt_type_hints(&mut doc4, "nvme0n1", &layout_non_esp);
+        assert_eq!(doc4.partitions[0].role, "/mnt/keel-offline-nvme0n1");
     }
 
     #[test]
