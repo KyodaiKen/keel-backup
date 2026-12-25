@@ -4,7 +4,7 @@ use std::path::Path;
 
 /// Sanitize a source path into a snapshot/stream name.
 /// `/` → `rootfs`, `/home` → `home`, `/var/lib/portables` → `var_lib_portables`.
-pub fn name_for(source: &Path) -> String {
+pub(crate) fn name_for(source: &Path) -> String {
     let s = source.to_string_lossy();
     if s == "/" {
         return "rootfs".into();
@@ -23,7 +23,7 @@ pub fn ts_utc() -> String {
 }
 
 /// UTC date `YYYY-MM-DD` from unix seconds (civil_from_days).
-pub fn date_utc(secs: i64) -> String {
+pub(crate) fn date_utc(secs: i64) -> String {
     let (y, mo, d, _, _, _) = civil(secs);
     format!("{y:04}-{mo:02}-{d:02}")
 }
@@ -32,7 +32,7 @@ pub fn date_utc(secs: i64) -> String {
 /// look at backups (a run at 00:30 local time belongs to the new day, not
 /// the old UTC one). Asks the system `date` (coreutils), which honors the
 /// local timezone; falls back to UTC when it is unavailable.
-pub fn date_local() -> String {
+pub(crate) fn date_local() -> String {
     std::process::Command::new("date")
         .arg("+%F")
         .output()

@@ -44,7 +44,7 @@ pub(crate) fn unpack_artifact(engine: &str, art: &Path, tmp: &Path) -> Result<()
 ///   Boot0005* Fedora  HD(1,GPT,<uuid>,0x800,0x12c000)/\EFI\fedora\shimx64.efi0000424f
 ///   (the trailing hex run is the entry's data blob, whose byte count the
 ///   following `data:` line gives — it is not part of the path)
-pub fn nvram_loaders(text: &str) -> Vec<(Option<String>, String)> {
+pub(crate) fn nvram_loaders(text: &str) -> Vec<(Option<String>, String)> {
     let lines: Vec<&str> = text.lines().collect();
     let mut out = Vec::new();
     let mut i = 0;

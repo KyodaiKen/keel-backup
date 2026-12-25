@@ -10,7 +10,7 @@ use anyhow::{bail, Context, Result};
 use super::proc::stderr_text;
 use super::stream::SentStream;
 
-pub struct TarStreamConfig<'a> {
+pub(crate) struct TarStreamConfig<'a> {
     /// Directory whose *contents* are archived (the tree root).
     pub src: &'a Path,
     /// Exclude patterns, passed to tar verbatim. The portable `**/name`
@@ -24,7 +24,7 @@ pub struct TarStreamConfig<'a> {
     /// `None` → `-T0` (auto).
     pub zstd_threads: Option<usize>,
     /// raw_bytes, compressed_so_far
-    pub on_progress: &'a dyn Fn(u64, u64),
+    pub(crate) on_progress: &'a dyn Fn(u64, u64),
 }
 
 /// `tar -c --exclude=… -C <src> . | zstd` → stream file.
@@ -34,7 +34,7 @@ pub struct TarStreamConfig<'a> {
 /// itself — excluded files are never read or stored. Works on any filesystem
 /// (the point of this engine); when the source is a btrfs subvolume the
 /// caller should point `src` at the CoW snapshot for consistency.
-pub fn tar_stream(cfg: &TarStreamConfig) -> Result<SentStream> {
+pub(crate) fn tar_stream(cfg: &TarStreamConfig) -> Result<SentStream> {
 
     // Compressor: zstd reads stdin, writes the output file.
     let mut zargs: Vec<String> = Vec::new();

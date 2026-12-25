@@ -20,7 +20,7 @@ use crate::profile::{SubvolumeOverride, SubvolumeSelection};
 
 /// One subvolume to send, in send order, with its resolved zstd level.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SendTarget {
+pub(crate) struct SendTarget {
     /// Name relative to the device top-level (e.g. `home`, `var/lib/machines`).
     /// The top-level (fs root) subvolume is the empty string.
     pub name: String,
@@ -32,7 +32,7 @@ pub struct SendTarget {
 /// Proper ancestors of a subvolume name, shallowest first.
 ///
 /// `var/lib/machines` → `["var", "var/lib"]`; `home` → `[]`; `` (root) → `[]`.
-pub fn ancestors(name: &str) -> Vec<String> {
+pub(crate) fn ancestors(name: &str) -> Vec<String> {
     let parts: Vec<&str> = name.split('/').collect();
     (1..parts.len()).map(|i| parts[..i].join("/")).collect()
 }
@@ -42,7 +42,7 @@ pub fn ancestors(name: &str) -> Vec<String> {
 /// Sorts by (depth, name): shallower (shallower = fewer `/`) first, which is
 /// exactly the "parent before child" order `btrfs receive` needs. Within the
 /// same depth, names sort lexicographically for determinism.
-pub fn order_ancestors_first(names: &[String]) -> Vec<String> {
+pub(crate) fn order_ancestors_first(names: &[String]) -> Vec<String> {
     let mut v = names.to_vec();
     v.sort_by(|a, b| {
         a.matches('/').count()
@@ -72,7 +72,7 @@ pub fn order_ancestors_first(names: &[String]) -> Vec<String> {
 /// - Names in `selection` that aren't in `discovered` are dropped (a name
 ///   that doesn't exist can't be sent); empty names are ignored.
 /// - Each subvolume's zstd level = its `per:` override, else `default_zstd`.
-pub fn send_plan(
+pub(crate) fn send_plan(
     discovered: &[String],
     selection: &SubvolumeSelection,
     per: &[SubvolumeOverride],
@@ -124,11 +124,11 @@ pub fn send_plan(
 /// its relative name, its absolute on-disk path, the zstd level for its
 /// stream, and the artifact path (relative to the day dir).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SendTargetResolved {
+pub(crate) struct SendTargetResolved {
     /// Name relative to the source root (e.g. `home`, `var/lib/machines`).
     pub name: String,
     /// Absolute path of the subvolume on disk (what we snapshot + send).
-    pub abs_path: String,
+    pub(crate) abs_path: String,
     /// zstd level for this subvolume's stream (override, else default).
     pub zstd_level: u8,
     /// Artifact path relative to the day dir (e.g. `os/rootfs--home.zst`).
@@ -154,7 +154,7 @@ pub fn relativize(root: &str, abs: &str) -> Option<String> {
 /// Artifact path (relative to the day dir) for one subvolume's stream.
 /// Flat, collision-free against the base `{category}/{name}.zst`: the
 /// subvolume name is appended after a `--` separator, `/` → `_`.
-pub fn subvol_artifact(category: &str, source_name: &str, subvol: &str) -> String {
+pub(crate) fn subvol_artifact(category: &str, source_name: &str, subvol: &str) -> String {
     let slug = subvol.replace('/', "_");
     format!("{category}/{source_name}--{slug}.zst")
 }
@@ -163,7 +163,7 @@ pub fn subvol_artifact(category: &str, source_name: &str, subvol: &str) -> Strin
 /// relativize each against `source`, run [`send_plan`] (selection + ancestor
 /// auto-include + ordering + zstd), and attach each target's absolute path
 /// and artifact name.
-pub fn send_targets_for(
+pub(crate) fn send_targets_for(
     source: &str,
     discovered_abs: &[String],
     selection: &SubvolumeSelection,

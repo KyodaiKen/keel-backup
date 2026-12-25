@@ -16,4 +16,4 @@ pub use caps::*;
 pub use disks::*;
 pub use fs::*;
 pub use sys::*;
-pub use uuids::*;
+pub(crate) use uuids::*;

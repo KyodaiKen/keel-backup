@@ -14,7 +14,7 @@ use super::passphrase::require_restore_passphrase;
 
 /// Env shared by every restore-side borg invocation — same conventions as
 /// capture: the repo lives on a drive that moves between machines by design.
-pub fn restore_env_extras() -> Vec<(&'static str, &'static str)> {
+pub(crate) fn restore_env_extras() -> Vec<(&'static str, &'static str)> {
     vec![
         ("BORG_RELOCATED_REPO_ACCESS_IS_OK", "yes"),
         ("BORG_UNKNOWN_UNENCRYPTED_REPO_ACCESS_IS_OK", "yes"),
@@ -29,7 +29,7 @@ pub fn restore_env_extras() -> Vec<(&'static str, &'static str)> {
 // ---------------------------------------------------------------------------
 
 /// The `borg mount` argv for browsing one archive — pure, for tests.
-pub fn mount_argv(repo: &str, archive: &str, mnt: &str) -> Vec<String> {
+pub(crate) fn mount_argv(repo: &str, archive: &str, mnt: &str) -> Vec<String> {
     vec![
         "mount".into(),
         format!("{repo}::{archive}"),
@@ -40,7 +40,7 @@ pub fn mount_argv(repo: &str, archive: &str, mnt: &str) -> Vec<String> {
 /// Does /proc/mounts text carry an entry for `mnt` (field 2)? Pure, for
 /// tests. keel's mount points never contain whitespace, and /proc/mounts
 /// escapes whitespace as octal (\040 …), so plain splitting is enough.
-pub fn mounts_contain(mounts_text: &str, mnt: &str) -> bool {
+pub(crate) fn mounts_contain(mounts_text: &str, mnt: &str) -> bool {
     mounts_text
         .lines()
         .any(|l| l.split_whitespace().nth(1).is_some_and(|f| f == mnt))
@@ -50,7 +50,7 @@ pub fn mounts_contain(mounts_text: &str, mnt: &str) -> bool {
 /// usable: already mounted (per /proc/mounts), not a directory, or an
 /// existing NON-EMPTY dir (something lives there — never hide it under a
 /// mount). A missing path is usable; [`mount_for_browse`] creates it.
-pub fn browse_mount_busy(mnt: &Path) -> Option<String> {
+pub(crate) fn browse_mount_busy(mnt: &Path) -> Option<String> {
     if let Ok(text) = std::fs::read_to_string("/proc/mounts") {
         if mounts_contain(&text, &mnt.to_string_lossy()) {
             return Some(format!("{} is already a mount point", mnt.display()));

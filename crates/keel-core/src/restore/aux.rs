@@ -6,7 +6,7 @@ use crate::restore::model::{pick_artifact, MSource};
 /// What the generated RESTORE.sh should do with one captured tree source
 /// beyond the OS root itself (which `generate` handles separately).
 #[derive(Debug, Clone, PartialEq)]
-pub enum AuxPlan {
+pub(crate) enum AuxPlan {
     /// Same filesystem as the OS root, single-level subvolume → receive the
     /// stream on the OS disk and rename the received subvolume to `subvol`
     /// (fstab mounts it by that name; a stream left under the snapshot's
@@ -181,7 +181,7 @@ fn pick_borg(s: &MSource) -> Option<(String, String, usize)> {
 /// (None on keel/2 manifests or when resolution failed) — it is what tells
 /// a same-fs subvolume (rename in place) from a separate filesystem (fresh
 /// target disks).
-pub fn plan_aux(entries: &[MSource], root_uuid: Option<&str>) -> Vec<AuxPlan> {
+pub(crate) fn plan_aux(entries: &[MSource], root_uuid: Option<&str>) -> Vec<AuxPlan> {
     let mut out = Vec::new();
     for s in entries {
         // bare-metal kinds and the OS/boot trees have their own sections

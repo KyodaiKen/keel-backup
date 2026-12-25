@@ -16,7 +16,7 @@ pub(crate) fn label_from_options(options: &str) -> Option<String> {
 /// Each entry is named by its UUID and points at the block device (e.g.
 /// `../../sda1`). Returns canonical device path (`/dev/sda1`) → UUID. No root
 /// and no `blkid` needed — the symlinks are world-readable.
-pub fn by_uuid_map() -> std::collections::BTreeMap<String, String> {
+pub(crate) fn by_uuid_map() -> std::collections::BTreeMap<String, String> {
     let mut m = std::collections::BTreeMap::new();
     let Ok(rd) = std::fs::read_dir("/dev/disk/by-uuid") else {
         return m;
@@ -58,7 +58,7 @@ fn is_fs_uuid_shape(s: &str) -> bool {
 ///
 /// Returns `None` when nothing resolvable is found. Used by `keel suggest
 /// --dest` to stamp a stable `kind: uuid` destination candidate (#5).
-pub fn fs_uuid_for(dest: &str) -> Option<String> {
+pub(crate) fn fs_uuid_for(dest: &str) -> Option<String> {
     let dest = dest.trim();
     if dest.is_empty() {
         return None;
@@ -104,7 +104,7 @@ pub fn fs_uuid_for(dest: &str) -> Option<String> {
 
 /// Root-free map of filesystem labels from udev's `/dev/disk/by-label`
 /// symlinks (canonical device path → label). World-readable, no blkid.
-pub fn by_label_map() -> std::collections::BTreeMap<String, String> {
+pub(crate) fn by_label_map() -> std::collections::BTreeMap<String, String> {
     let mut m = std::collections::BTreeMap::new();
     let Ok(rd) = std::fs::read_dir("/dev/disk/by-label") else {
         return m;

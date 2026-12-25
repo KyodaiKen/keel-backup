@@ -25,7 +25,7 @@ use super::stream::SentStream;
 /// Pass-through: anything with glob characters, and slash-bearing patterns
 /// WITHOUT the `**/` prefix (those are archive-root-anchored in tar, match
 /// nothing in borg — laddering them would diverge from the other engines).
-pub fn squashfs_excludes(excludes: &[String]) -> Vec<String> {
+pub(crate) fn squashfs_excludes(excludes: &[String]) -> Vec<String> {
     const MAX_DEPTH: usize = 8;
     let mut out = Vec::new();
     for e in excludes {
@@ -57,7 +57,7 @@ pub fn squashfs_excludes(excludes: &[String]) -> Vec<String> {
     out
 }
 
-pub struct SquashfsConfig<'a> {
+pub(crate) struct SquashfsConfig<'a> {
     /// Directory whose contents are imaged (the tree root).
     pub src: &'a Path,
     /// Exclude patterns, already expanded with [`squashfs_excludes`].
@@ -75,7 +75,7 @@ pub struct SquashfsConfig<'a> {
     /// (~120 ms) as a heartbeat regardless — `written` then keeps showing
     /// image growth even when no tick arrived (field-test bug #3); the
     /// preflight SourceTotal estimate still weights the run-total bar.
-    pub on_progress: &'a dyn Fn(u64, u64),
+    pub(crate) on_progress: &'a dyn Fn(u64, u64),
 }
 
 /// Parse one `mksquashfs -progress` segment:
@@ -84,7 +84,7 @@ pub struct SquashfsConfig<'a> {
 /// Manual scan (no regex dep): the first `digits/digits` pair — the bracket
 /// bar itself never contains digits. `None` for segments without a counter
 /// (header/footer text) or a zero total (nothing to divide by).
-pub fn parse_squashfs_progress(seg: &str) -> Option<(u64, u64)> {
+pub(crate) fn parse_squashfs_progress(seg: &str) -> Option<(u64, u64)> {
     let b = seg.as_bytes();
     let mut i = 0;
     while i < b.len() {
@@ -124,7 +124,7 @@ pub fn parse_squashfs_progress(seg: &str) -> Option<(u64, u64)> {
 /// print the bracket-bar counter line `[==|==] done/total  NN%`. Both fold
 /// into one signal: the fraction of work done, applied to the raw estimate.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub enum SquashfsTick {
+pub(crate) enum SquashfsTick {
     /// `-percentage` mode: integer percent done (0..=100).
     Percent(u64),
     /// `-progress` counter line: (done, total) work units.
@@ -152,7 +152,7 @@ impl SquashfsTick {
 /// Parse one stdout segment from mksquashfs into a [`SquashfsTick`]:
 /// a bare integer → [`SquashfsTick::Percent`]; a `digits/digits` pair →
 /// [`SquashfsTick::Counter`]; anything else (header/footer, blank) → None.
-pub fn parse_squashfs_tick(seg: &str) -> Option<SquashfsTick> {
+pub(crate) fn parse_squashfs_tick(seg: &str) -> Option<SquashfsTick> {
     let t = seg.trim();
     if t.is_empty() {
         return None;
@@ -185,7 +185,7 @@ pub fn parse_squashfs_tick(seg: &str) -> Option<SquashfsTick> {
 /// Mount-point paths containing glob characters (`*?[]`) would leak into
 /// the pattern unescaped — pathological for real mount points, noted not
 /// handled.
-pub fn submount_excludes(src: &Path, mounts: &[std::path::PathBuf]) -> Vec<String> {
+pub(crate) fn submount_excludes(src: &Path, mounts: &[std::path::PathBuf]) -> Vec<String> {
     mounts
         .iter()
         .filter_map(|m| {
@@ -207,7 +207,7 @@ pub fn submount_excludes(src: &Path, mounts: &[std::path::PathBuf]) -> Vec<Strin
 /// submount CONTENTS are excluded via `--exclude` so estimate and image
 /// stay on the same basis). Excluded files are never imaged (mksquashfs
 /// prunes them from the tree).
-pub fn squashfs(cfg: &SquashfsConfig) -> Result<SentStream> {
+pub(crate) fn squashfs(cfg: &SquashfsConfig) -> Result<SentStream> {
 
     // Live mounts under the source (no-op for snapshot sources — see
     // `submount_excludes`). Gating happens HERE because mksquashfs has no

@@ -13,7 +13,7 @@ use super::time::ts_utc;
 
 /// Baseline credential files, relative to `/` (always captured when present;
 /// absent baseline entries are recorded, not fatal).
-pub const CREDS_BASELINE: [&str; 6] = [
+pub(crate) const CREDS_BASELINE: [&str; 6] = [
     "etc/shadow",
     "etc/shadow-",
     "etc/gshadow",
@@ -24,8 +24,8 @@ pub const CREDS_BASELINE: [&str; 6] = [
 
 /// One partition of the captured disk (partition-info artifact).
 #[derive(Debug, Clone, Serialize)]
-pub struct PartInfo {
-    pub num: u32,
+pub(crate) struct PartInfo {
+    pub(crate) num: u32,
     /// First sector.
     pub start: u64,
     /// Length in sectors.
@@ -36,11 +36,11 @@ pub struct PartInfo {
     pub fstype: String,
     /// Role derived from live mounts: `efi`, `boot`, `root`, `home`, `swap`,
     /// the raw mountpoint for anything else, or "" when unmounted.
-    pub role: String,
+    pub(crate) role: String,
 }
 
 #[derive(Debug, Serialize)]
-pub struct PartitionInfoDoc {
+pub(crate) struct PartitionInfoDoc {
     format: String,
     captured_utc: String,
     disk: String,
@@ -84,7 +84,7 @@ fn cmd_out(prog: &str, args: &[&str]) -> Option<String> {
 /// separator. btrfs subvolume mounts report a pseudo devpair (like `0:38`)
 /// that cannot be resolved through /sys/dev/block — the source field is the
 /// reliable device identity, so prefer it over devpair resolution.
-pub fn parse_mountinfo_line(line: &str) -> Option<(String, String, String)> {
+pub(crate) fn parse_mountinfo_line(line: &str) -> Option<(String, String, String)> {
     let (head, rest) = line.split_once(" - ").unwrap_or((line, ""));
     let fields: Vec<&str> = head.split_whitespace().collect();
     if fields.len() < 5 {
@@ -97,7 +97,7 @@ pub fn parse_mountinfo_line(line: &str) -> Option<(String, String, String)> {
 }
 
 /// Map of block device name (`nvme0n1p2`) → mountpoint, from mountinfo.
-pub fn mountpoints() -> std::collections::BTreeMap<String, String> {
+pub(crate) fn mountpoints() -> std::collections::BTreeMap<String, String> {
     let mut out = std::collections::BTreeMap::new();
     let Ok(text) = std::fs::read_to_string("/proc/self/mountinfo") else {
         return out;
@@ -129,7 +129,7 @@ pub fn mountpoints() -> std::collections::BTreeMap<String, String> {
 }
 
 /// Active swap devices (first field of /proc/swaps), files included.
-pub fn swap_devices() -> Vec<String> {
+pub(crate) fn swap_devices() -> Vec<String> {
     let Ok(text) = std::fs::read_to_string("/proc/swaps") else {
         return Vec::new();
     };
@@ -143,7 +143,7 @@ pub fn swap_devices() -> Vec<String> {
 /// Build the partition-info document for a whole disk, joining live mounts
 /// and swap onto each partition (all reads are /sys + /proc — no mounts,
 /// no probing).
-pub fn partition_info(disk: &str) -> Result<PartitionInfoDoc> {
+pub(crate) fn partition_info(disk: &str) -> Result<PartitionInfoDoc> {
     partition_info_at(
         &std::path::PathBuf::from(format!("/sys/block/{disk}")),
         disk,
@@ -152,7 +152,7 @@ pub fn partition_info(disk: &str) -> Result<PartitionInfoDoc> {
 
 /// Testable core of [`partition_info`]: same, but with the sysfs base
 /// (`/sys/block/<disk>`) injected.
-pub fn partition_info_at(base: &std::path::Path, disk: &str) -> Result<PartitionInfoDoc> {
+pub(crate) fn partition_info_at(base: &std::path::Path, disk: &str) -> Result<PartitionInfoDoc> {
     let base = base.to_string_lossy().into_owned();
     if !Path::new(&base).is_dir() {
         bail!("{base} not found — is '{disk}' a whole disk on this host?");
@@ -237,7 +237,7 @@ pub fn partition_info_at(base: &std::path::Path, disk: &str) -> Result<Partition
 }
 
 /// Normalize a disk reference (`nvme0n1`, `/dev/nvme0n1`) to a bare name.
-pub fn disk_name(dev: &str) -> String {
+pub(crate) fn disk_name(dev: &str) -> String {
     dev.trim().trim_start_matches("/dev/").trim().to_string()
 }
 
@@ -294,13 +294,13 @@ pub fn gpt(disk: &str, gpt_out: &Path, info_out: &Path) -> Result<u64> {
 
 /// The UEFI spec's standard EFI System Partition GPT type GUID (lower
 /// case; sfdisk prints it upper — compare case-insensitive).
-pub const GPT_TYPE_ESP: &str = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b";
+pub(crate) const GPT_TYPE_ESP: &str = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b";
 
 /// Patch probe gaps in `info` from an `sfdisk -d` layout: a partition whose
 /// live probe came back empty (unmounted at capture time) gets `vfat`/`efi`
 /// when its GPT type is the ESP GUID. Hints only FILL gaps — a detected
 /// fstype or role is never overwritten.
-pub fn apply_gpt_type_hints(info: &mut PartitionInfoDoc, disk: &str, layout: &str) {
+pub(crate) fn apply_gpt_type_hints(info: &mut PartitionInfoDoc, disk: &str, layout: &str) {
     let prefix = format!("/dev/{disk}");
     for line in layout.lines() {
         // Partition lines look like `/dev/nvme0n1p1 : start=…, type=GUID, …`;
@@ -336,7 +336,7 @@ pub fn apply_gpt_type_hints(info: &mut PartitionInfoDoc, disk: &str, layout: &st
 }
 
 /// `efibootmgr -v` → NVRAM boot variables text. Returns the file size.
-pub fn efi_nvram(out: &Path) -> Result<u64> {
+pub(crate) fn efi_nvram(out: &Path) -> Result<u64> {
     let o = Command::new("efibootmgr")
         .arg("-v")
         .stdout(Stdio::piped())

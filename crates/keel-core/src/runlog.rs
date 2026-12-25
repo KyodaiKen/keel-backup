@@ -66,7 +66,7 @@ fn slot() -> &'static Mutex<Option<Arc<Mutex<RunLog>>>> {
 }
 
 /// Install (or replace) the run log as the global `note()` target.
-pub fn init_global(log: Arc<Mutex<RunLog>>) {
+pub(crate) fn init_global(log: Arc<Mutex<RunLog>>) {
     if let Ok(mut g) = slot().lock() {
         *g = Some(log);
     }
@@ -183,7 +183,7 @@ impl RunLog {
     /// read-only source mount (keel's discover auto-mounts ro) used to
     /// leave NO log anywhere persistent with no hint why. Callers surface
     /// the error (the restore CLI prints a warning line).
-    pub fn open_dest(&mut self, day: &Path) -> Result<(), String> {
+    pub(crate) fn open_dest(&mut self, day: &Path) -> Result<(), String> {
         if self.dest.is_some() {
             return Ok(());
         }
@@ -223,7 +223,7 @@ impl RunLog {
     /// One event → one timestamped line in both files. `Progress` events
     /// are skipped (chatty by design; they live on screen, not in the log).
     /// `DayDir` opens the destination copy; `Done` appends the finish line.
-    pub fn log_event(&mut self, e: &RunEvent) {
+    pub(crate) fn log_event(&mut self, e: &RunEvent) {
         if let RunEvent::DayDir(day) = e {
             if !self.dry_run {
                 // Best effort here (the explicit restore-path call already

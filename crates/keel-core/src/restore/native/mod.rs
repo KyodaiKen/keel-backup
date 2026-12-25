@@ -17,9 +17,9 @@ use super::model::{is_esp_source, MManifest, MMethod, MSource};
 pub mod dryrun;
 pub mod exec;
 pub mod provision;
-pub mod provision_boot;
-pub mod provision_content;
-pub mod provision_nvram;
+pub(crate) mod provision_boot;
+pub(crate) mod provision_content;
+pub(crate) mod provision_nvram;
 
 /// Engine preference for the default method pick: the generator's order
 /// (btrfs-send > squashfs > tar, see `gen::collect`) extended with borg

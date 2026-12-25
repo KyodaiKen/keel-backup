@@ -9,13 +9,13 @@ use std::path::Path;
 use anyhow::{bail, Context, Result};
 
 /// `repo/config` exists → borg considers the repo initialized.
-pub fn repo_exists(repo: &Path) -> bool {
+pub(crate) fn repo_exists(repo: &Path) -> bool {
     repo.join("config").is_file()
 }
 
 /// Where the capture-side passphrase came from (#11c).
 #[derive(Debug, PartialEq)]
-pub enum PassSource {
+pub(crate) enum PassSource {
     /// `BORG_PASSPHRASE` already in the process env (profile `env_file`).
     Env,
     /// Legacy raw `passphrase_file` (one line, e.g. bp.txt).
@@ -24,7 +24,7 @@ pub enum PassSource {
 
 /// Resolution outcome of [`resolve_capture_pass`].
 #[derive(Debug, PartialEq)]
-pub enum PassResolution {
+pub(crate) enum PassResolution {
     /// Explicit passphrase value; the `PassSource` says where it came from.
     Value(String, PassSource),
     /// `BORG_PASSCOMMAND` is set (and no `BORG_PASSPHRASE`): borg
@@ -59,7 +59,7 @@ fn looks_like_env_file(text: &str) -> bool {
 /// Order (env-first, Kyo 2026-12-15): `BORG_PASSPHRASE` env → `BORG_PASSCOMMAND`
 /// env (hand-off) → legacy raw `passphrase_file` (env-shaped content is
 /// REFUSED, never parsed) → bootstrap (repo missing) or refuse (live repo).
-pub fn resolve_capture_pass(
+pub(crate) fn resolve_capture_pass(
     env_pass: Option<String>,
     env_command: Option<String>,
     file: &Path,
@@ -142,7 +142,7 @@ pub(super) fn bootstrap_passphrase(file: &Path) -> Result<String> {
 /// Test-only since the #11 (c) refactor: production always goes through the
 /// env-aware path, but the tests exercise this thin wrapper.
 #[cfg(test)]
-pub fn load_or_bootstrap_passphrase(file: &Path, repo: &Path) -> Result<(String, bool)> {
+pub(crate) fn load_or_bootstrap_passphrase(file: &Path, repo: &Path) -> Result<(String, bool)> {
     match resolve_capture_pass(None, None, file, repo_exists(repo))? {
         PassResolution::Value(p, _) => Ok((p, false)),
         PassResolution::HandOff => bail!("internal: hand-off without env sources"),

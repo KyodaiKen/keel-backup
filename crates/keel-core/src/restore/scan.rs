@@ -28,7 +28,7 @@ use super::model::MManifest;
 /// dir. Real layout: `<root>/backups/<date>/<host>/manifest.yaml` = the
 /// host dir sits at depth 3; the cap leaves slack for reorganizations
 /// without letting a scan wander a whole disk.
-pub const MAX_DEPTH: usize = 5;
+pub(crate) const MAX_DEPTH: usize = 5;
 
 /// One day dir found by the scan, with its manifest metadata.
 #[derive(Debug, Clone)]

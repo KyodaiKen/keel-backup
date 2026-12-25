@@ -44,7 +44,7 @@ use std::path::{Path, PathBuf};
 
 /// What to count per regular file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum SizeBasis {
+pub(crate) enum SizeBasis {
     /// Logical size (`st_size`) — what `tar` reads from the tree, holes
     /// and all.
     #[default]
@@ -57,13 +57,13 @@ pub enum SizeBasis {
 
 /// Options for [`estimate_tree_bytes_with`].
 #[derive(Debug, Clone, Copy)]
-pub struct EstimateOpts<'a> {
+pub(crate) struct EstimateOpts<'a> {
     /// Directories to skip entirely — not counted, not descended into:
     /// nested btrfs subvolumes that get their own stream, other sources'
     /// trees, live mount points under the root. Exact absolute paths.
     pub exclude: &'a [PathBuf],
     /// Per-file counting basis (see [`SizeBasis`]).
-    pub basis: SizeBasis,
+    pub(crate) basis: SizeBasis,
     /// Stop at filesystem boundaries (only descend into directories that
     /// share the root's `st_dev`). Every engine images the CoW SNAPSHOT,
     /// where mounts under the tree are empty dirs — so all estimates walk
@@ -71,7 +71,7 @@ pub struct EstimateOpts<'a> {
     /// (bind mounts share the root's st_dev; only the explicit set catches
     /// them). `false` remains the escape hatch for the degraded
     /// snapshot-failed fallback (engines read the live tree then).
-    pub xdev: bool,
+    pub(crate) xdev: bool,
 }
 
 impl Default for EstimateOpts<'_> {
@@ -84,7 +84,7 @@ impl Default for EstimateOpts<'_> {
 /// filesystem. Convenience wrapper for [`estimate_tree_bytes_with`] with
 /// default options (apparent basis, no exclusions).
 #[cfg(test)]
-pub fn estimate_tree_bytes(root: &Path) -> u64 {
+pub(crate) fn estimate_tree_bytes(root: &Path) -> u64 {
     estimate_tree_bytes_with(root, &EstimateOpts::default())
 }
 
@@ -96,7 +96,7 @@ pub fn estimate_tree_bytes(root: &Path) -> u64 {
 /// sockets and other non-regular entries are skipped and never followed.
 /// If `root` is itself a regular file, its size is returned. Returns 0 when
 /// `root` cannot be stat-ed.
-pub fn estimate_tree_bytes_with(root: &Path, opts: &EstimateOpts<'_>) -> u64 {
+pub(crate) fn estimate_tree_bytes_with(root: &Path, opts: &EstimateOpts<'_>) -> u64 {
     let Ok(root_meta) = fs::metadata(root) else {
         return 0;
     };
@@ -172,7 +172,7 @@ mod borg;
 /// `?` any single character; everything else literal. Two-pointer with
 /// backtracking on `*` (linear-ish, no recursion). No `[...]` classes —
 /// keel profiles use simple globs, and the bar clamps on drift anyway.
-pub fn glob_match(pat: &str, text: &str) -> bool {
+pub(crate) fn glob_match(pat: &str, text: &str) -> bool {
     let p = pat.as_bytes();
     let t = text.as_bytes();
     let (mut pi, mut ti) = (0usize, 0usize);
@@ -205,8 +205,8 @@ pub fn glob_match(pat: &str, text: &str) -> bool {
 
 // Named re-exports: the pre-split crate::estimate::X paths keep
 // working for plan/run.rs + engine/squashfs.rs.
-pub use tar::estimate_tar_bytes;
-pub use borg::estimate_borg_bytes;
+pub(crate) use tar::estimate_tar_bytes;
+pub(crate) use borg::estimate_borg_bytes;
 
 #[cfg(test)]
 mod tests {

@@ -10,10 +10,10 @@ use super::time::ts_utc;
 
 /// One row of `systemctl list-unit-files`.
 #[derive(Debug, Clone, Serialize)]
-pub struct UnitFile {
+pub(crate) struct UnitFile {
     pub name: String,
     #[serde(rename = "type")]
-    pub ty: String,
+    pub(crate) ty: String,
     pub state: String,
 }
 

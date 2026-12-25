@@ -55,7 +55,7 @@ static FINISHED: AtomicBool = AtomicBool::new(false);
 
 /// keel's snapshot naming convention (`send::snapshot_dest`): `.keel-<name>`
 /// (stable per source — borg's files cache is keyed by absolute file path).
-pub fn is_keel_snap_name(name: &str) -> bool {
+pub(crate) fn is_keel_snap_name(name: &str) -> bool {
     name.starts_with(".keel-")
 }
 
@@ -69,7 +69,7 @@ pub fn track(p: PathBuf) {
 }
 
 /// Deregister a snapshot (already deleted or handed off).
-pub fn untrack(p: &Path) {
+pub(crate) fn untrack(p: &Path) {
     if let Ok(mut v) = TRACKED.lock() {
         v.retain(|x| x != p);
     }
@@ -77,7 +77,7 @@ pub fn untrack(p: &Path) {
 
 /// Drain the registry WITHOUT deleting (test seam; [`delete_all_tracked`]
 /// builds on this).
-pub fn drain_tracked() -> Vec<PathBuf> {
+pub(crate) fn drain_tracked() -> Vec<PathBuf> {
     TRACKED
         .lock()
         .map(|mut v| std::mem::take(&mut *v))
@@ -86,7 +86,7 @@ pub fn drain_tracked() -> Vec<PathBuf> {
 
 /// Register a spawned engine child for the abort-time kill (see
 /// [`CHILDREN`]). A pid whose /proc entry is already gone records nothing.
-pub fn register_child(pid: u32) {
+pub(crate) fn register_child(pid: u32) {
     let Some(st) = proc_starttime(pid) else {
         return;
     };
@@ -209,7 +209,7 @@ pub fn delete_all_tracked() -> (usize, Vec<(PathBuf, String)>) {
 /// open references to the snapshots — deleting under them fails EBUSY),
 /// give the kernel-side teardown a moment, then delete. Returns
 /// (deleted, failed) for the caller's report.
-pub fn abort_cleanup() -> (usize, Vec<(PathBuf, String)>) {
+pub(crate) fn abort_cleanup() -> (usize, Vec<(PathBuf, String)>) {
     kill_tracked_children();
     std::thread::sleep(std::time::Duration::from_millis(300));
     delete_all_tracked()
@@ -219,7 +219,7 @@ pub fn abort_cleanup() -> (usize, Vec<(PathBuf, String)>) {
 /// crate delivers the handler on its OWN thread — safe to lock [`TRACKED`]
 /// and call `process::exit` there. Installation failure is fatal: the whole
 /// point of this feature is the interrupt path.
-pub fn install_interrupt_handler() -> anyhow::Result<()> {
+pub(crate) fn install_interrupt_handler() -> anyhow::Result<()> {
     ctrlc::set_handler(|| {
         if FINISHED.load(Ordering::Acquire) {
             return;
@@ -253,7 +253,7 @@ pub fn install_interrupt_handler() -> anyhow::Result<()> {
 }
 
 /// Mark the run finished normally — the SIGINT handler becomes a no-op.
-pub fn mark_finished() {
+pub(crate) fn mark_finished() {
     FINISHED.store(true, Ordering::Release);
 }
 
@@ -265,7 +265,7 @@ pub fn mark_finished() {
 /// that happens to be named `.keel-*` is never touched. Returns
 /// (deleted, failed) — failures (e.g. EBUSY from an orphaned stream of a
 /// SIGKILLed run) are reported by the caller, never silently dropped.
-pub fn sweep_stale(parents: &[PathBuf]) -> (usize, Vec<(PathBuf, String)>) {
+pub(crate) fn sweep_stale(parents: &[PathBuf]) -> (usize, Vec<(PathBuf, String)>) {
     let mut deleted = 0;
     let mut failed = Vec::new();
     let mut seen = BTreeSet::new();

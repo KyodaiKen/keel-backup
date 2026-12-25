@@ -16,7 +16,7 @@ use super::time::name_for;
 /// Deletes its snapshots on drop — on any exit path (success, error, panic,
 /// early Ctrl-C). Call `consume()` on success to keep the cleanup list empty
 /// (the stream is self-contained; the anchor snapshot is no longer needed).
-pub struct SnapGuard(Vec<PathBuf>);
+pub(crate) struct SnapGuard(Vec<PathBuf>);
 
 impl SnapGuard {
     pub fn new() -> Self {
@@ -30,7 +30,7 @@ impl SnapGuard {
         super::cleanup::track(p);
     }
     /// Drop all tracked snapshots (idempotent).
-    pub fn consume(&mut self) {
+    pub(crate) fn consume(&mut self) {
         for s in self.0.drain(..) {
             let _ = Command::new("btrfs").args(["subvolume", "delete"]).arg(&s).output();
             super::cleanup::untrack(&s);
@@ -102,7 +102,7 @@ fn snapshot_dest(source: &Path, name: &str) -> PathBuf {
     parent.join(format!(".keel-{name}"))
 }
 
-pub struct SendStreamConfig<'a> {
+pub(crate) struct SendStreamConfig<'a> {
     /// Snapshot to send (created with [`snapshot`]).
     pub snapshot: &'a Path,
     pub out: &'a Path,
@@ -110,13 +110,13 @@ pub struct SendStreamConfig<'a> {
     /// `None` → `-T0` (auto).
     pub zstd_threads: Option<usize>,
     /// raw_bytes, compressed_so_far
-    pub on_progress: &'a dyn Fn(u64, u64),
+    pub(crate) on_progress: &'a dyn Fn(u64, u64),
 }
 
 /// `btrfs send <snapshot> | zstd` → stream file. No snapshot management:
 /// the caller keeps the anchor snapshot alive for as long as it wants (e.g.
 /// while a borg archive of the same snapshot runs) and deletes it afterwards.
-pub fn send_stream(cfg: &SendStreamConfig) -> Result<SentStream> {
+pub(crate) fn send_stream(cfg: &SendStreamConfig) -> Result<SentStream> {
     let snap = cfg.snapshot.to_path_buf();
 
     // 2) Compressor: zstd reads stdin, writes the output file.

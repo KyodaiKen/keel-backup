@@ -36,7 +36,7 @@ pub fn fs_type(path: &Path) -> Option<String> {
 /// Kyo df2315e#B2: the offline-source check — the live-USB ro-mount of the
 /// backup source can never satisfy a btrfs snapshot, and capturing its
 /// static tree directly is safe (no /proc-style live-tree hazard).
-pub fn is_read_only(path: &Path) -> bool {
+pub(crate) fn is_read_only(path: &Path) -> bool {
     let Some(s) = path.to_str() else {
         return false;
     };
@@ -67,7 +67,7 @@ pub fn which(bin: &str) -> Option<String> {
 }
 
 /// The uid/gid of a user from /etc/passwd (Linux).
-pub fn user_ids(user: &str) -> Option<(u32, u32)> {
+pub(crate) fn user_ids(user: &str) -> Option<(u32, u32)> {
     let pw = std::fs::read_to_string("/etc/passwd").ok()?;
     for line in pw.lines() {
         let f: Vec<&str> = line.split(':').collect();
@@ -113,7 +113,7 @@ pub fn hostname() -> String {
 }
 
 /// Free bytes on the filesystem containing `path` (df, bytes).
-pub fn free_bytes(path: &Path) -> Option<u64> {
+pub(crate) fn free_bytes(path: &Path) -> Option<u64> {
     let out = std::process::Command::new("df")
         .args(["-B1", "--output=avail"])
         .arg(path)
@@ -131,7 +131,7 @@ pub fn free_bytes(path: &Path) -> Option<u64> {
 }
 
 /// Parse a human size like `"50G"`, `"1T"`, `"512M"`, `"2gib"`, or plain bytes.
-pub fn parse_size(s: &str) -> Option<u64> {
+pub(crate) fn parse_size(s: &str) -> Option<u64> {
     let s = s.trim().trim_end_matches(['b', 'B']).trim_end_matches(['i', 'I']);
     let (num_part, mult) = match s.chars().last() {
         Some(c) if c.is_ascii_alphabetic() => {
@@ -160,7 +160,7 @@ pub fn parse_size(s: &str) -> Option<u64> {
 /// (archiso/CachyOS) and /run/initramfs/live (dracut-family Fedora live);
 /// an overlay root is the generic fallback (live ISOs mount the media
 /// read-only and layer the session on top).
-pub fn live_media_marker() -> Option<&'static str> {
+pub(crate) fn live_media_marker() -> Option<&'static str> {
     if Path::new("/run/archiso").exists() {
         return Some("/run/archiso");
     }
@@ -183,7 +183,7 @@ pub fn live_media_marker() -> Option<&'static str> {
 /// findmnt/mountinfo show the container's overlay instead of the host's real
 /// filesystems (the tests assert the host's btrfs/ext4/RAID layout).
 #[cfg(test)]
-pub fn running_in_container() -> bool {
+pub(crate) fn running_in_container() -> bool {
     std::path::Path::new("/run/.containerenv").exists()
 }
 #[cfg(test)]

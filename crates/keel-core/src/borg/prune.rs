@@ -23,7 +23,7 @@ use crate::plan::{emit, EventArc, RunEvent};
 /// borg 1.4.5), and ALL THREE zero disables pruning entirely — `borg prune`
 /// errors out when given no keep option at all, so keel must not invoke it.
 /// Returns `Ok(false)` in that case: the repo is kept in full.
-pub fn prune(
+pub(crate) fn prune(
     repo: &Path,
     keep_daily: u32,
     keep_weekly: u32,
@@ -169,7 +169,7 @@ fn run_borg_prune(args: &[String], passphrase: &str, ev: Option<&EventArc>) -> R
 /// than the window and those do NOT count towards the other keep totals
 /// (borg help text), so 1d makes same-day archives immune to the run's own
 /// prune while leaving the daily/weekly/monthly semantics untouched.
-pub fn prune_args(
+pub(crate) fn prune_args(
     repo: &Path,
     keep_daily: u32,
     keep_weekly: u32,

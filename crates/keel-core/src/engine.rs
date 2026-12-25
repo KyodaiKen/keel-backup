@@ -19,11 +19,11 @@ mod time;
 
 pub use capture::*;
 pub use format::*;
-pub use pgdump::*;
-pub use podman::*;
+pub(crate) use pgdump::*;
+pub(crate) use podman::*;
 pub use send::*;
-pub use squashfs::*;
-pub use stream::*;
+pub(crate) use squashfs::*;
+pub(crate) use stream::*;
 pub use systemd::*;
-pub use tar::*;
+pub(crate) use tar::*;
 pub use time::*;

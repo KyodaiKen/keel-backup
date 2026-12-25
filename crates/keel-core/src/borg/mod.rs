@@ -43,6 +43,6 @@ mod prune;
 // (rustc flags unused glob re-exports; all four submodules have
 // external consumers).
 pub use browse::*;
-pub use create::*;
+pub(crate) use create::*;
 pub use passphrase::*;
-pub use prune::*;
+pub(crate) use prune::*;

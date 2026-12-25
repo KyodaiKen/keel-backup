@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 /// Result of one sent subvolume.
 #[derive(Debug, Clone)]
-pub struct SentStream {
+pub(crate) struct SentStream {
     pub snapshot: PathBuf,
     /// Raw bytes emitted by `btrfs send`.
     pub raw_bytes: u64,

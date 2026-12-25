@@ -40,7 +40,7 @@ pub fn find_nested_subvolumes(roots: &[&str]) -> Vec<String> {
 /// distinguishes the two: a snapshot failure on a real subvolume is a hard
 /// error (refuse to degrade to the live tree), a non-root directory simply
 /// has no snapshot to take.
-pub fn is_btrfs_subvolume_root(path: &Path) -> bool {
+pub(crate) fn is_btrfs_subvolume_root(path: &Path) -> bool {
     if super::sys::fs_type(path).as_deref() != Some("btrfs") {
         return false;
     }
@@ -59,7 +59,7 @@ pub fn is_btrfs_subvolume_root(path: &Path) -> bool {
 /// (via the mountpoint) for btrfs member + RAID topology, and sysfs for member
 /// serials. `findmnt` reports essentially every Linux/BSD filesystem, so this
 /// is portable across ext4, xfs, btrfs, f2fs, zfs, ufs, …
-pub fn fs_identity(path: &Path) -> Result<crate::manifest::FsIdentity> {
+pub(crate) fn fs_identity(path: &Path) -> Result<crate::manifest::FsIdentity> {
     use crate::manifest::{FsIdentity, FsMember};
 
     // 1) findmnt: SOURCE FSTYPE UUID OPTIONS. `--target` (NOT the
@@ -141,7 +141,7 @@ pub(crate) fn strip_subvol(source: &str) -> String {
 /// Restore tooling needs this: a received btrfs stream lands as a subvolume
 /// under the snapshot's name, and renaming it to the captured name is what
 /// makes fstab's `subvol=` entries (and therefore the first boot) work.
-pub fn subvol_of(path: &Path) -> Option<String> {
+pub(crate) fn subvol_of(path: &Path) -> Option<String> {
     let out = std::process::Command::new("findmnt")
         .args(["-n", "-o", "OPTIONS"])
         .arg(path)
@@ -271,7 +271,7 @@ pub fn mounted_subvolid(mp: &std::path::Path) -> Option<String> {
     findmnt_opt(&opts, "subvolid")
 }
 
-pub fn device_of(path: &str) -> Option<String> {
+pub(crate) fn device_of(path: &str) -> Option<String> {
     // `--target` resolves to the mount CONTAINING `path` (walking up); the
     // positional form only matches exact mount targets, which would miss
     // nested subvolume paths that are not separate mounts (e.g. /swap).

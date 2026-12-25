@@ -24,7 +24,7 @@ use std::path::Path;
 /// header skipped. The filename is everything before the last four fields
 /// (robust against paths that contain spaces). Returns paths/devices as
 /// written by the kernel (absolute for files, `/dev/…` for devices).
-pub fn active_from(proc_swaps: &Path) -> Vec<String> {
+pub(crate) fn active_from(proc_swaps: &Path) -> Vec<String> {
     let Ok(content) = std::fs::read_to_string(proc_swaps) else {
         return Vec::new();
     };
@@ -53,12 +53,12 @@ pub fn active() -> Vec<String> {
 /// fstab entries declaring fstype `swap` — the device spec as written
 /// (`/dev/…`, `UUID=…`, `LABEL=…`). Inactive entries are included on
 /// purpose: the suggest side must not offer them either. Unreadable → empty.
-pub fn fstab_declared() -> Vec<String> {
+pub(crate) fn fstab_declared() -> Vec<String> {
     fstab_declared_from(Path::new("/etc/fstab"))
 }
 
 /// fstab parsing split out for tests.
-pub fn fstab_declared_from(fstab: &Path) -> Vec<String> {
+pub(crate) fn fstab_declared_from(fstab: &Path) -> Vec<String> {
     let Ok(content) = std::fs::read_to_string(fstab) else {
         return Vec::new();
     };
@@ -80,7 +80,7 @@ pub fn fstab_declared_from(fstab: &Path) -> Vec<String> {
 /// Heuristic: conventional swap paths at the filesystem root — any entry
 /// named `swap*` (files and directories: `/swap`, `/swapfile`, `/swap.img`).
 /// Used only by the suggest side (#4), never to skip a run capture.
-pub fn conventional() -> Vec<String> {
+pub(crate) fn conventional() -> Vec<String> {
     let Ok(rd) = std::fs::read_dir("/") else {
         return Vec::new();
     };
@@ -120,7 +120,7 @@ fn norm(p: &str) -> String {
 /// required, and if it holds an active swapfile the snapshot fails with a
 /// real error the user must resolve (`swapoff`) — but the semantics are
 /// defined for completeness.
-pub fn blocks_snapshot(path: &str, active: &[String]) -> bool {
+pub(crate) fn blocks_snapshot(path: &str, active: &[String]) -> bool {
     active
         .iter()
         .filter(|s| !s.starts_with("/dev/"))
@@ -131,7 +131,7 @@ pub fn blocks_snapshot(path: &str, active: &[String]) -> bool {
 /// (strict tree containment; no root/device special cases beyond "/" being
 /// the ancestor of everything). Shared by the run-side skip
 /// ([`blocks_snapshot`]) and the suggest-side filter ([`split_swap`]).
-pub fn under_swap(path: &str, swap_paths: &[String]) -> bool {
+pub(crate) fn under_swap(path: &str, swap_paths: &[String]) -> bool {
     let p = norm(path);
     swap_paths.iter().any(|s| {
         let s = norm(s);
@@ -145,7 +145,7 @@ pub fn under_swap(path: &str, swap_paths: &[String]) -> bool {
 
 /// Split candidate source paths into (kept, excluded-by-swap). Used by
 /// `suggest` so swap partitions/files/dirs are never offered (#4).
-pub fn split_swap(subs: &[String], swap_paths: &[String]) -> (Vec<String>, Vec<String>) {
+pub(crate) fn split_swap(subs: &[String], swap_paths: &[String]) -> (Vec<String>, Vec<String>) {
     let mut kept = Vec::new();
     let mut excluded = Vec::new();
     for s in subs {
@@ -163,7 +163,7 @@ pub fn split_swap(subs: &[String], swap_paths: &[String]) -> (Vec<String>, Vec<S
 /// swap entries whose spec is a plain path. `UUID=`/`LABEL=`/device specs
 /// can't be matched against paths without device resolution — they land
 /// with the destination device picker (#5).
-pub fn all_known() -> Vec<String> {
+pub(crate) fn all_known() -> Vec<String> {
     let mut v = active();
     v.extend(conventional());
     for spec in fstab_declared() {

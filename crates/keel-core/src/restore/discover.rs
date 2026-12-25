@@ -382,7 +382,7 @@ pub fn teardown_held() {
 
 /// Number of held guards (tests/reporting).
 #[allow(dead_code)]
-pub fn held_count() -> usize {
+pub(crate) fn held_count() -> usize {
     HELD_GUARDS.lock().map(|v| v.len()).unwrap_or(0)
 }
 

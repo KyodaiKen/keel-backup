@@ -7,7 +7,7 @@ use anyhow::{bail, Context, Result};
 
 use super::proc::as_user;
 
-pub struct PodmanSaveConfig<'a> {
+pub(crate) struct PodmanSaveConfig<'a> {
     pub images: &'a [String],
     /// Commit a live container to `tag` first, then save that tag too.
     pub commit: Option<&'a PodmanCommitSpec>,
@@ -17,7 +17,7 @@ pub struct PodmanSaveConfig<'a> {
 }
 
 /// Container image spec for [`podman_save`].
-pub struct PodmanCommitSpec {
+pub(crate) struct PodmanCommitSpec {
     pub container: String,
     pub tag: String,
 }
@@ -26,7 +26,7 @@ pub struct PodmanCommitSpec {
 /// live container — the legacy script's quadlet pattern), then
 /// `podman save -o <out> <images…>`. Always `-o` (saving to stdout is
 /// unreliable: progress text can leak into the tar). Returns the file size.
-pub fn podman_save(cfg: &PodmanSaveConfig) -> Result<u64> {
+pub(crate) fn podman_save(cfg: &PodmanSaveConfig) -> Result<u64> {
     let mut to_save: Vec<String> = cfg.images.to_vec();
     if let Some(c) = cfg.commit {
         if !to_save.iter().any(|i| i == &c.tag) {

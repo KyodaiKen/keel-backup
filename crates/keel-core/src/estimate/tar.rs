@@ -40,7 +40,7 @@ fn pad_tar_block(bytes: u64) -> u64 {
 /// on a different st_dev (nested btrfs subvolumes, other mounts) are never
 /// descended into — the snapshot shows them as empty dirs too (bedroom-PC
 /// `/swap`: 128 GiB active swapfile, field bug 2026-12-17).
-pub fn estimate_tar_bytes(root: &Path, excludes: &[String], skip: &[PathBuf]) -> u64 {
+pub(crate) fn estimate_tar_bytes(root: &Path, excludes: &[String], skip: &[PathBuf]) -> u64 {
     let Ok(root_meta) = fs::metadata(root) else {
         return 0;
     };

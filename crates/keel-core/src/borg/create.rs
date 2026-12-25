@@ -14,7 +14,7 @@ use crate::detect::hostname;
 use crate::engine;
 
 /// True when the given pattern list would be empty.
-pub fn valid_excludes(excludes: &[String]) -> Result<()> {
+pub(crate) fn valid_excludes(excludes: &[String]) -> Result<()> {
     for e in excludes {
         if e.trim().is_empty() {
             bail!("empty exclude pattern in profile (excludes: [''])");
@@ -42,7 +42,7 @@ fn run_borg(args: &[String], passphrase: &str, stderr_label: &str) -> Result<()>
     Ok(())
 }
 
-pub struct BorgCreateConfig {
+pub(crate) struct BorgCreateConfig {
     pub repo: PathBuf,
     pub passphrase_file: PathBuf,
     /// Snapshot to archive (a read-only snapshot of the live subvolume).
@@ -66,7 +66,7 @@ pub struct BorgCreateConfig {
 /// `finished: true` marker line carries none (probed 2026-12-17, borg
 /// 1.4.5) — in which case there is nothing to report and we return None
 /// (the caller simply fires no event; the --json stats close the run).
-pub fn borg_progress_from(v: &serde_json::Value) -> Option<(u64, u64)> {
+pub(crate) fn borg_progress_from(v: &serde_json::Value) -> Option<(u64, u64)> {
     if v.get("type").and_then(|t| t.as_str()) != Some("archive_progress") {
         return None;
     }
@@ -84,16 +84,16 @@ pub fn borg_progress_from(v: &serde_json::Value) -> Option<(u64, u64)> {
 /// `archive_progress` line carries `finished: true` WITHOUT any size keys
 /// (probed 2026-12-17, borg 1.4.5), so live events can't provide it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BorgStats {
+pub(crate) struct BorgStats {
     /// Size of files + metadata before compression — the bar's "raw" side.
-    pub original_size: u64,
+    pub(crate) original_size: u64,
     /// Size after compression (all data, duplicates included).
-    pub compressed_size: u64,
+    pub(crate) compressed_size: u64,
     /// Size deduplicated against the repo — what actually lands on the
     /// backup disk (the bar's "written" side).
     pub deduplicated_size: u64,
     /// Number of regular files archived.
-    pub nfiles: u64,
+    pub(crate) nfiles: u64,
 }
 
 /// `borg init` (only if needed) + `borg create` of one snapshot into the repo.
@@ -113,7 +113,7 @@ pub struct BorgStats {
 /// Returns `(passphrase, bootstrapped, stats)` so the caller can issue a
 /// loud notice when a new passphrase was generated, reuse the passphrase
 /// for the end-of-run `borg prune`, and record the archive sizes.
-pub fn create(
+pub(crate) fn create(
     cfg: &BorgCreateConfig,
     on_progress: &dyn Fn(u64, u64),
 ) -> Result<(String, bool, Option<BorgStats>)> {
@@ -256,7 +256,7 @@ pub fn create(
 /// `host-name-timestamp` archive name (UTC timestamp, matching keel's other
 /// artifacts). Borg forbids `:` and `/` in archive names — both are absent
 /// from hostnames/source names by construction; defend anyway.
-pub fn archive_name(source_label: &str) -> String {
+pub(crate) fn archive_name(source_label: &str) -> String {
     let host: String = hostname().chars().filter(|c| *c != ':' && *c != '/').collect();
     let name: String = source_label.chars().filter(|c| *c != ':' && *c != '/').collect();
     format!("{host}-{name}-{}", engine::ts_utc())

@@ -27,7 +27,7 @@
 /// tree: the engines' snapshot shows them as empty dirs). Directories on a
 /// different st_dev (nested btrfs subvolumes, other mounts) are never
 /// descended into — same snapshot-equivalence rule as the tar walk.
-pub fn estimate_borg_bytes(root: &Path, excludes: &[String], skip: &[PathBuf]) -> u64 {
+pub(crate) fn estimate_borg_bytes(root: &Path, excludes: &[String], skip: &[PathBuf]) -> u64 {
     let Ok(root_meta) = fs::metadata(root) else {
         return 0;
     };

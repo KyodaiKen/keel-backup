@@ -178,7 +178,7 @@ pub fn named_path(name: &str) -> PathBuf {
 /// The most recently modified profile under one `.config/keel` directory
 /// (default `profile.yaml` + named `profiles/*.yaml`), by mtime. The seam
 /// the #02 tests use — [`most_recently_modified`] is the HOME-driven wrapper.
-pub fn most_recently_modified_in(keel_dir: &Path) -> Option<PathBuf> {
+pub(crate) fn most_recently_modified_in(keel_dir: &Path) -> Option<PathBuf> {
     list_available_in(keel_dir)
         .into_iter()
         .filter_map(|e| {
@@ -192,7 +192,7 @@ pub fn most_recently_modified_in(keel_dir: &Path) -> Option<PathBuf> {
 /// The most recently modified profile across all [`profile_homes`] — the
 /// #02 auto-pick when no default exists: keel starts on the profile the user
 /// touched last instead of refusing to start.
-pub fn most_recently_modified() -> Option<PathBuf> {
+pub(crate) fn most_recently_modified() -> Option<PathBuf> {
     profile_homes()
         .iter()
         .filter_map(|h| most_recently_modified_in(&h.join(".config/keel")))
@@ -208,7 +208,7 @@ pub fn most_recently_modified() -> Option<PathBuf> {
 /// The mtime fallback deliberately does NOT apply when an explicit/env
 /// reference was given but unresolvable — that silent-fallback trap is #14,
 /// fixed separately; extending it here would make #14 worse.
-pub fn resolve_path(explicit: Option<&str>) -> Result<PathBuf> {
+pub(crate) fn resolve_path(explicit: Option<&str>) -> Result<PathBuf> {
     let candidates: Vec<PathBuf> = {
         let mut v = Vec::new();
         let homes = profile_homes();
@@ -264,7 +264,7 @@ pub fn load(explicit: Option<&str>) -> Result<(PathBuf, Profile)> {
 /// True when the profile backs up `/` (a tree source at the root) but has no
 /// `kind: gpt` companion source (#6). A root backup without the GPT dump
 /// cannot recreate the partition table on a fresh disk — doctor warns on this.
-pub fn root_source_without_gpt(prof: &Profile) -> bool {
+pub(crate) fn root_source_without_gpt(prof: &Profile) -> bool {
     let has_root = prof
         .sources
         .iter()
@@ -275,7 +275,7 @@ pub fn root_source_without_gpt(prof: &Profile) -> bool {
 
 /// Load an `env_file` (KEY=VALUE lines) into the process environment.
 /// Returns the key names (never the values) for logging.
-pub fn load_env_file(path: &Path) -> Result<Vec<String>> {
+pub(crate) fn load_env_file(path: &Path) -> Result<Vec<String>> {
     let text = std::fs::read_to_string(path)
         .with_context(|| format!("reading env file {}", path.display()))?;
     let mut keys = Vec::new();
@@ -307,7 +307,7 @@ pub fn load_env_file(path: &Path) -> Result<Vec<String>> {
 /// #11: `~/secrets/keel.env` resolved to `/root/secrets/keel.env` → "not
 /// found"). `SUDO_UID` names the invoking user when elevated; otherwise
 /// plain `HOME` is the right answer.
-pub fn expand_home(p: &Path) -> PathBuf {
+pub(crate) fn expand_home(p: &Path) -> PathBuf {
     expand_home_with(p, invoking_home().as_deref())
 }
 

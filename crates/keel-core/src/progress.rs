@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 /// How a progress bar should render, given whether its total is known.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BarMode {
+pub(crate) enum BarMode {
     /// Known total — render bytes/total, percentage, and ETA.
     Finite(u64),
     /// Unknown total — count up (raw bytes streamed); no percentage/ETA.
@@ -66,7 +66,7 @@ pub fn fmt_duration(d: Duration) -> String {
 /// One stream's progress at an instant: render mode + percentage + ETA.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct StreamProgress {
-    pub mode: BarMode,
+    pub(crate) mode: BarMode,
     pub pct: Option<f64>,
     pub eta: Option<Duration>,
 }
@@ -141,7 +141,7 @@ pub fn bar_glyphs(pct: Option<f64>, width: usize) -> String {
 /// green fg, 100 = bright-black/dark-grey bg). indicatif measures `{msg}`
 /// width with `console::measure_text_width`, which strips ANSI escapes first,
 /// so embedding this in a progress message is width-safe.
-pub fn ansi_bar(pct: Option<f64>, width: usize) -> String {
+pub(crate) fn ansi_bar(pct: Option<f64>, width: usize) -> String {
     let glyphs = bar_glyphs(pct, width);
     if glyphs.is_empty() {
         return glyphs;

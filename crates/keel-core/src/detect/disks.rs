@@ -13,7 +13,7 @@ use super::uuids::{by_label_map, by_uuid_map};
 /// Whole-disk names that merely *end* in a digit (`nvme0n1`) are only
 /// stripped when the result is a real disk in /sys/block — callers that
 /// need the check should use `disk_for_mountpoint`/`disk_of` instead.
-pub fn strip_partition_suffix(name: &str) -> String {
+pub(crate) fn strip_partition_suffix(name: &str) -> String {
     // Device-mapper (`dm-0`) and loop (`loop1`) style names: the whole name is
     // the device; dm- has no partition suffixes at all.
     if name.starts_with("dm-") {
@@ -59,7 +59,7 @@ pub fn disk_of(name: &str) -> String {
 ///   2. the mountinfo *source* field (after " - <fstype> <source> …") —
 ///      btrfs reports `0:NN` in field 3 (its internal dev id), so the /sys
 ///      link does not exist; the real device is the source (`/dev/nvme0n1p3`).
-pub fn disk_for_mountpoint(mp: &str) -> Option<String> {
+pub(crate) fn disk_for_mountpoint(mp: &str) -> Option<String> {
     let text = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
     for line in text.lines() {
         if let Some(d) = disk_from_mountinfo(line, mp) {
@@ -121,7 +121,7 @@ pub struct BlockDev {
 
 /// Device-name prefixes that are virtual, never physical backup targets:
 /// loop devices, RAM disks, compressed zram, device-mapper mappings.
-pub fn is_virtual_block_name(name: &str) -> bool {
+pub(crate) fn is_virtual_block_name(name: &str) -> bool {
     name.starts_with("loop")
         || name.starts_with("zram")
         || name.starts_with("ram")
@@ -134,7 +134,7 @@ pub fn is_virtual_block_name(name: &str) -> bool {
 /// the exact device (not the whole disk): first the major:minor →
 /// `sys_dev_block` link, else the post-`-` source field (btrfs reports
 /// `0:NN` there, so the source is the real `/dev/…`).
-pub fn mountinfo_device(line: &str, sys_dev_block: &Path) -> Option<(String, String)> {
+pub(crate) fn mountinfo_device(line: &str, sys_dev_block: &Path) -> Option<(String, String)> {
     let (head, tail) = line.split_once(" - ").unwrap_or((line, ""));
     let fields: Vec<&str> = head.split_whitespace().collect();
     if fields.len() < 5 {
@@ -156,7 +156,7 @@ pub fn mountinfo_device(line: &str, sys_dev_block: &Path) -> Option<(String, Str
 
 /// Pure: device path → mount point map from mountinfo lines (first mount
 /// wins per device). `sys_dev_block` is injectable for tests.
-pub fn mounts_from_mountinfo(
+pub(crate) fn mounts_from_mountinfo(
     lines: &[String],
     sys_dev_block: &Path,
 ) -> std::collections::BTreeMap<String, String> {
@@ -195,7 +195,7 @@ pub fn block_devices() -> Vec<BlockDev> {
 ///
 /// Output order: each disk immediately followed by its partitions (the
 /// picker renders them indented under the disk).
-pub fn block_devices_from(
+pub(crate) fn block_devices_from(
     sys_block: &Path,
     uuids: &std::collections::BTreeMap<String, String>,
     labels: &std::collections::BTreeMap<String, String>,

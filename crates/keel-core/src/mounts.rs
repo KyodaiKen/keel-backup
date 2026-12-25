@@ -53,15 +53,15 @@ use std::sync::Mutex;
 use anyhow::Context as _;
 
 /// keel's mount-point convention — the sweep's territory.
-pub const KEEL_MNT_PREFIX: &str = "/mnt/keel-";
+pub(crate) const KEEL_MNT_PREFIX: &str = "/mnt/keel-";
 
 /// One tracked mount.
 #[derive(Debug, Clone)]
-pub struct Tracked {
+pub(crate) struct Tracked {
     pub mountpoint: PathBuf,
     /// keel created the mountpoint DIRECTORY (mktemp) → remove it on
     /// teardown. A known point that already existed is left in place.
-    pub created_dir: bool,
+    pub(crate) created_dir: bool,
 }
 
 static TRACKED: Mutex<Vec<Tracked>> = Mutex::new(Vec::new());
@@ -77,14 +77,14 @@ pub fn track(mountpoint: PathBuf, created_dir: bool) {
 }
 
 /// Deregister a mount after a verified explicit teardown.
-pub fn untrack(mountpoint: &Path) {
+pub(crate) fn untrack(mountpoint: &Path) {
     if let Ok(mut v) = TRACKED.lock() {
         v.retain(|t| t.mountpoint != mountpoint);
     }
 }
 
 /// Current registry contents (insertion order) — tests/reporting.
-pub fn tracked() -> Vec<Tracked> {
+pub(crate) fn tracked() -> Vec<Tracked> {
     TRACKED.lock().map(|v| v.clone()).unwrap_or_default()
 }
 
@@ -153,7 +153,7 @@ impl Drop for MountGuard {
 /// Tear down EVERY tracked mount (reverse order — innermost first).
 /// Returns the failures for reporting; callers never fail a run over a
 /// teardown error (the next sweep retries what the signal path could not).
-pub fn cleanup_all() -> Vec<(PathBuf, String)> {
+pub(crate) fn cleanup_all() -> Vec<(PathBuf, String)> {
     let list = tracked();
     let mut failed = Vec::new();
     for t in list.iter().rev() {
@@ -168,7 +168,7 @@ pub fn cleanup_all() -> Vec<(PathBuf, String)> {
 /// point (space-escaped there, so plain splitting is safe). Return every
 /// keel-prefixed mount point, in mountinfo order. Short/malformed lines are
 /// skipped.
-pub fn keel_mounts_from_mountinfo(mountinfo: &str) -> Vec<PathBuf> {
+pub(crate) fn keel_mounts_from_mountinfo(mountinfo: &str) -> Vec<PathBuf> {
     mountinfo
         .lines()
         .filter_map(|line| {
@@ -185,7 +185,7 @@ pub fn keel_mounts_from_mountinfo(mountinfo: &str) -> Vec<PathBuf> {
 /// how the kernel numbers devices — the exclude set for the preflight size
 /// estimation and the capture engines' submount skips). Moved here from
 /// `estimate` in 4a-A: engine + plan need it, the estimator only co-owned it.
-pub fn mount_points_under(root: &Path) -> Vec<PathBuf> {
+pub(crate) fn mount_points_under(root: &Path) -> Vec<PathBuf> {
     let Ok(text) = std::fs::read_to_string("/proc/self/mountinfo") else {
         return Vec::new();
     };
@@ -195,7 +195,7 @@ pub fn mount_points_under(root: &Path) -> Vec<PathBuf> {
 /// Pure: mount points from mountinfo `text` that are strict descendants of
 /// `root`. Field 5 of each line is the mount point (space-separated, with
 /// `\040`-style escapes for space/tab/newline/backslash).
-pub fn mount_points_from_mountinfo(text: &str, root: &Path) -> Vec<PathBuf> {
+pub(crate) fn mount_points_from_mountinfo(text: &str, root: &Path) -> Vec<PathBuf> {
     text.lines()
         .filter_map(|line| {
             let mut f = line.split(' ');
@@ -227,7 +227,7 @@ fn unescape_mount_point(s: &str) -> String {
 /// Remove every EMPTY `keel-*` dir under `root` (leftover mount points whose
 /// mount failed or whose process died before the rmdir). Returns how many
 /// were removed. Non-empty dirs and non-keel entries are left alone.
-pub fn sweep_dirs_in(root: &Path) -> usize {
+pub(crate) fn sweep_dirs_in(root: &Path) -> usize {
     let mut n = 0;
     let Ok(entries) = std::fs::read_dir(root) else {
         return 0;
@@ -249,7 +249,7 @@ pub fn sweep_dirs_in(root: &Path) -> usize {
 /// Startup sweep (caller MUST hold the run lock — see module docs): unmount
 /// every live `/mnt/keel-*` mount, then remove leftover empty dirs.
 /// Returns (unmounted, failures).
-pub fn sweep_stale() -> (usize, Vec<(PathBuf, String)>) {
+pub(crate) fn sweep_stale() -> (usize, Vec<(PathBuf, String)>) {
     let mut failed = Vec::new();
     let mut n = 0;
     if let Ok(mi) = std::fs::read_to_string("/proc/self/mountinfo") {
@@ -271,7 +271,7 @@ pub fn sweep_stale() -> (usize, Vec<(PathBuf, String)>) {
 /// TUI's restore child is a separate process again; the guard is belt-and-
 /// braces). SIGINT: [`cleanup_all`] + report + exit 130. SIGTERM: forward
 /// to SIGINT via `raise()` so the same path runs.
-pub fn install_session() -> anyhow::Result<()> {
+pub(crate) fn install_session() -> anyhow::Result<()> {
     if HANDLER_SET.swap(true, Ordering::AcqRel) {
         return Ok(());
     }
@@ -328,7 +328,7 @@ fn install_sigterm_forwarder() -> anyhow::Result<()> {
 /// (so the sweep can never touch a concurrently running keel's live mounts),
 /// install the signal net, sweep stale `/mnt/keel-*`. Returns the held lock
 /// (`None` for non-root — nothing to guarantee, no `/run` access either).
-pub fn enter_restore_session() -> anyhow::Result<Option<crate::engine::cleanup::RunLock>> {
+pub(crate) fn enter_restore_session() -> anyhow::Result<Option<crate::engine::cleanup::RunLock>> {
     if !is_root() {
         return Ok(None);
     }

@@ -7,7 +7,7 @@ use anyhow::{bail, Context, Result};
 
 use super::proc::as_user;
 
-pub struct PgDumpConfig<'a> {
+pub(crate) struct PgDumpConfig<'a> {
     pub database: &'a str,
     pub user: Option<&'a str>,
     pub host: Option<&'a str>,
@@ -21,7 +21,7 @@ pub struct PgDumpConfig<'a> {
 /// `pg_dump -Fc -f <out> [-U user] [-h host] [-p port] <db>` — custom-format
 /// (self-compressing, sectioned) dump. The artifact is the portable form;
 /// restore with `pg_restore`.
-pub fn pg_dump(cfg: &PgDumpConfig) -> Result<u64> {
+pub(crate) fn pg_dump(cfg: &PgDumpConfig) -> Result<u64> {
     let mut args: Vec<String> = vec!["-Fc".into(), "-f".into(), cfg.out.to_string_lossy().to_string()];
     if let Some(u) = cfg.user {
         args.push("-U".into());
