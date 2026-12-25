@@ -26,3 +26,6 @@ rustc-ice-*.txt
 # Notes
 notes
 staging-boot.tar.zst
+
+# Refactor tooling (splitter scripts etc.) — local-only, never committed
+tools/
