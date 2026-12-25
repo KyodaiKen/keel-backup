@@ -219,6 +219,7 @@ impl BorgMethod {
     /// editor): both required paths empty, every optional setting at its
     /// YAML default. The editor materialises the real block once repo and
     /// passphrase_file are both set.
+    #[cfg(feature = "tui")]
     pub fn placeholder() -> Self {
         Self {
             repo: PathBuf::new(),

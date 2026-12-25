@@ -13,6 +13,10 @@ use super::sys::which;
 #[derive(Debug, Clone)]
 pub struct Capability {
     /// Stable id, e.g. `btrfs-send`.
+    /// Read by the TUI capabilities tab (render/panels.rs); headless builds
+    /// never read it — and struct-literal fields take no cfg, so this is a
+    /// targeted allow rather than a cfg gate (Phase 2 warning cleanup).
+    #[cfg_attr(not(feature = "tui"), allow(dead_code))]
     pub id: &'static str,
     /// Human title.
     pub title: String,

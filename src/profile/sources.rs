@@ -236,6 +236,7 @@ impl SourceSpec {
         }
     }
     /// Set the active flag (TUI plan-tab checkbox).
+    #[cfg(feature = "tui")]
     pub fn set_active(&mut self, v: bool) {
         match self {
             SourceSpec::Tree { active, .. } => *active = v,
@@ -517,11 +518,15 @@ mod tests {
         let p: Profile = serde_yaml::from_str(pg).unwrap();
         assert!(!p.sources[0].active(), "pg_dump must honour active: false");
 
-        // set_active flips back and hides again.
-        let mut p: Profile = serde_yaml::from_str(pg).unwrap();
-        p.sources[0].set_active(true);
-        let s = serde_yaml::to_string(&p).unwrap();
-        assert!(!s.contains("active"), "flipped-back true must hide again, got:\n{s}");
+        // set_active flips back and hides again (the TUI source toggle —
+        // set_active only exists in tui builds).
+        #[cfg(feature = "tui")]
+        {
+            let mut p: Profile = serde_yaml::from_str(pg).unwrap();
+            p.sources[0].set_active(true);
+            let s = serde_yaml::to_string(&p).unwrap();
+            assert!(!s.contains("active"), "flipped-back true must hide again, got:\n{s}");
+        }
     }
 
     #[test]

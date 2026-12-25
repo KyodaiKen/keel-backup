@@ -104,6 +104,7 @@ pub fn fs_uuid_for(dest: &str) -> Option<String> {
 
 /// Root-free map of filesystem labels from udev's `/dev/disk/by-label`
 /// symlinks (canonical device path → label). World-readable, no blkid.
+#[cfg(feature = "tui")]
 pub fn by_label_map() -> std::collections::BTreeMap<String, String> {
     let mut m = std::collections::BTreeMap::new();
     let Ok(rd) = std::fs::read_dir("/dev/disk/by-label") else {

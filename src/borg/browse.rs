@@ -3,11 +3,17 @@
 //! the shared restore env extras. Split out of the monolithic borg.rs
 //! (refactor phase 1, 2026-12-25).
 
+// The mount/browse helpers below are TUI-only; their imports go with them
+// (restore_env_extras, the CLI-shared part, needs none of them).
+#[cfg(feature = "tui")]
 use std::path::Path;
+#[cfg(feature = "tui")]
 use std::process::Command;
 
+#[cfg(feature = "tui")]
 use anyhow::{bail, Context, Result};
 
+#[cfg(feature = "tui")]
 use super::passphrase::require_restore_passphrase;
 
 /// Env shared by every restore-side borg invocation — same conventions as
@@ -27,6 +33,7 @@ pub fn restore_env_extras() -> Vec<(&'static str, &'static str)> {
 // ---------------------------------------------------------------------------
 
 /// The `borg mount` argv for browsing one archive — pure, for tests.
+#[cfg(feature = "tui")]
 pub(crate) fn mount_argv(repo: &str, archive: &str, mnt: &str) -> Vec<String> {
     vec![
         "mount".into(),
@@ -38,6 +45,7 @@ pub(crate) fn mount_argv(repo: &str, archive: &str, mnt: &str) -> Vec<String> {
 /// Does /proc/mounts text carry an entry for `mnt` (field 2)? Pure, for
 /// tests. keel's mount points never contain whitespace, and /proc/mounts
 /// escapes whitespace as octal (\040 …), so plain splitting is enough.
+#[cfg(feature = "tui")]
 pub(crate) fn mounts_contain(mounts_text: &str, mnt: &str) -> bool {
     mounts_text
         .lines()
@@ -48,6 +56,7 @@ pub(crate) fn mounts_contain(mounts_text: &str, mnt: &str) -> bool {
 /// usable: already mounted (per /proc/mounts), not a directory, or an
 /// existing NON-EMPTY dir (something lives there — never hide it under a
 /// mount). A missing path is usable; [`mount_for_browse`] creates it.
+#[cfg(feature = "tui")]
 pub(crate) fn browse_mount_busy(mnt: &Path) -> Option<String> {
     if let Ok(text) = std::fs::read_to_string("/proc/mounts") {
         if mounts_contain(&text, &mnt.to_string_lossy()) {
@@ -76,6 +85,7 @@ pub(crate) fn browse_mount_busy(mnt: &Path) -> Option<String> {
 /// tolerance as the prepare phase). Refuses when the mount point is busy;
 /// on borg failure the mount-point dir is removed again (back to the prior
 /// state) so nothing litters.
+#[cfg(feature = "tui")]
 pub(crate) fn mount_for_browse(repo: &str, archive: &str, mnt: &Path) -> Result<()> {
     if let Some(why) = browse_mount_busy(mnt) {
         bail!("{why}");
@@ -110,6 +120,7 @@ pub(crate) fn mount_for_browse(repo: &str, archive: &str, mnt: &Path) -> Result<
 /// `umount` (first binary found in PATH that succeeds; the fusermount*
 /// pair is the unprivileged path). On success the (now empty) mount-point
 /// dir is removed too.
+#[cfg(feature = "tui")]
 pub(crate) fn unmount_for_browse(mnt: &Path) -> Result<()> {
     let mnt_s = mnt.to_string_lossy().to_string();
     for bin in ["fusermount3", "fusermount"] {
@@ -151,6 +162,7 @@ mod tests {
 
     /// P8 8e.3: the mount argv shape — `borg mount <repo>::<archive> <mnt>`.
     #[test]
+    #[cfg(feature = "tui")]
     fn mount_argv_shape() {
         let a = mount_argv("/repo", "host-home-2026-12-14", "/tmp/keel-browse-x");
         assert_eq!(a, vec!["mount", "/repo::host-home-2026-12-14", "/tmp/keel-browse-x"]);
@@ -158,6 +170,7 @@ mod tests {
 
     /// P8 8e.3: /proc/mounts field-2 matching (synthetic text, hermetic).
     #[test]
+    #[cfg(feature = "tui")]
     fn mounts_contain_field_two() {
         let text = "sysfs /sys sysfs rw 0 0\n\
 fuseportal /tmp/keel-browse-home-1 fuse.fuseportal rw 0 0\n\
@@ -174,6 +187,7 @@ fuseportal /tmp/keel-browse-home-1 fuse.fuseportal rw 0 0\n\
     /// P8 8e.3: busy-check semantics — missing dir usable, empty dir
     /// usable, non-empty dir refused.
     #[test]
+    #[cfg(feature = "tui")]
     fn browse_mount_busy_dirs() {
         let base = std::env::temp_dir().join(format!("keel-8e3-busy-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);

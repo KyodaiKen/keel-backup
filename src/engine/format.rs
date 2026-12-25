@@ -17,6 +17,7 @@ pub fn human(bytes: u64) -> String {
 }
 
 /// Truncate `s` to at most `max` chars (char-boundary safe), adding `…`.
+#[cfg(feature = "tui")]
 pub fn trunc(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
         s.to_string()

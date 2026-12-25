@@ -339,13 +339,16 @@ pub(crate) fn discover(
 
 // ---- the TUI's held-guards registry ------------------------------------------
 
+#[cfg(feature = "tui")]
 use std::sync::Mutex;
 
+#[cfg(feature = "tui")]
 static HELD_GUARDS: Mutex<Vec<MountGuard>> = Mutex::new(Vec::new());
 
 /// Hold discovery guards for the process lifetime (the TUI's normal-quit
 /// path calls [`teardown_held`]; signal/SIGKILL leaks fall to the next
 /// run's startup sweep — same posture as every other keel mount).
+#[cfg(feature = "tui")]
 pub(crate) fn hold_guards(guards: Vec<MountGuard>) {
     if let Ok(mut v) = HELD_GUARDS.lock() {
         v.extend(guards);
@@ -358,6 +361,7 @@ pub(crate) fn hold_guards(guards: Vec<MountGuard>) {
 /// old mount must go before the new one is held. A busy mount fails its
 /// umount silently (same posture as [`teardown_held`]); the next restore
 /// run's `/mnt/keel-*` sweep retries what it could not tear down.
+#[cfg(feature = "tui")]
 pub(crate) fn release_held(mountpoint: &std::path::Path) -> usize {
     let mut released = 0;
     if let Ok(mut v) = HELD_GUARDS.lock() {
@@ -373,6 +377,7 @@ pub(crate) fn release_held(mountpoint: &std::path::Path) -> usize {
 
 /// Tear down every held discovery guard (drain + drop → umount + untrack).
 /// Safe to call repeatedly / with nothing held.
+#[cfg(feature = "tui")]
 pub(crate) fn teardown_held() {
     if let Ok(mut v) = HELD_GUARDS.lock() {
         let held = std::mem::take(&mut *v);
@@ -382,6 +387,7 @@ pub(crate) fn teardown_held() {
 
 /// Number of held guards (tests/reporting).
 #[allow(dead_code)]
+#[cfg(feature = "tui")]
 pub(crate) fn held_count() -> usize {
     HELD_GUARDS.lock().map(|v| v.len()).unwrap_or(0)
 }
@@ -516,6 +522,7 @@ NAME="zram0" PATH="/dev/zram0" FSTYPE="swap" LABEL="" SIZE="1000000000" MOUNTPOI
     }
 
     #[test]
+    #[cfg(feature = "tui")]
     fn held_guards_registry_roundtrips() {
         // No real mounts here — a guard on a never-mounted point tears
         // down harmlessly (umount fails, dir removal is best-effort).

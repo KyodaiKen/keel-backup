@@ -8,10 +8,13 @@ mod schema;
 mod sources;
 mod store;
 mod subvolumes;
+// Targeted-save editing is TUI-only (profile switcher / destination stamp).
+#[cfg(feature = "tui")]
 mod yaml_edit;
 
 pub use schema::*;
 pub use sources::*;
 pub use store::*;
 pub use subvolumes::*;
+#[cfg(feature = "tui")]
 pub use yaml_edit::*;

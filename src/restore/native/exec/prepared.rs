@@ -50,6 +50,7 @@ impl Prepared {
     /// 8e.2 (TUI): the confirm overlay needs what `announce` would say —
     /// the skip list (name/engine/reason) and the runnable count — so the
     /// user consents BEFORE the run starts (Kyo's root-skip requirement).
+    #[cfg(feature = "tui")]
     pub(crate) fn skipped(&self) -> &[Skipped] {
         &self.skipped
     }

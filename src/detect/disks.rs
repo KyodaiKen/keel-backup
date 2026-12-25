@@ -3,7 +3,11 @@
 
 use std::path::Path;
 
+// Destination-picker helpers (below) are TUI-only; their imports exist
+// solely for them.
+#[cfg(feature = "tui")]
 use super::fs::strip_subvol;
+#[cfg(feature = "tui")]
 use super::uuids::{by_label_map, by_uuid_map};
 
 /// Strip a partition suffix from a block device name: `sda3` → `sda`,
@@ -93,6 +97,7 @@ fn disk_from_mountinfo(line: &str, mp: &str) -> Option<String> {
 /// partition, with everything needed to choose a backup target — all
 /// root-free (sysfs + udev symlinks + mountinfo).
 #[derive(Debug, Clone, PartialEq)]
+#[cfg(feature = "tui")]
 pub struct BlockDev {
     /// Kernel name: `sda`, `nvme0n1`, `sda1`, …
     pub name: String,
@@ -119,6 +124,7 @@ pub struct BlockDev {
 
 /// Device-name prefixes that are virtual, never physical backup targets:
 /// loop devices, RAM disks, compressed zram, device-mapper mappings.
+#[cfg(feature = "tui")]
 pub fn is_virtual_block_name(name: &str) -> bool {
     name.starts_with("loop")
         || name.starts_with("zram")
@@ -132,6 +138,7 @@ pub fn is_virtual_block_name(name: &str) -> bool {
 /// the exact device (not the whole disk): first the major:minor →
 /// `sys_dev_block` link, else the post-`-` source field (btrfs reports
 /// `0:NN` there, so the source is the real `/dev/…`).
+#[cfg(feature = "tui")]
 pub fn mountinfo_device(line: &str, sys_dev_block: &Path) -> Option<(String, String)> {
     let (head, tail) = line.split_once(" - ").unwrap_or((line, ""));
     let fields: Vec<&str> = head.split_whitespace().collect();
@@ -154,6 +161,7 @@ pub fn mountinfo_device(line: &str, sys_dev_block: &Path) -> Option<(String, Str
 
 /// Pure: device path → mount point map from mountinfo lines (first mount
 /// wins per device). `sys_dev_block` is injectable for tests.
+#[cfg(feature = "tui")]
 pub fn mounts_from_mountinfo(
     lines: &[String],
     sys_dev_block: &Path,
@@ -176,6 +184,7 @@ pub fn mounts_from_mountinfo(
 ///
 /// Ordering: each disk immediately followed by its partitions — the picker
 /// renders them indented under the disk.
+#[cfg(feature = "tui")]
 pub fn block_devices() -> Vec<BlockDev> {
     let mounts: Vec<String> = std::fs::read_to_string("/proc/self/mountinfo")
         .map(|t| t.lines().map(|l| l.to_string()).collect())
@@ -193,6 +202,7 @@ pub fn block_devices() -> Vec<BlockDev> {
 ///
 /// Output order: each disk immediately followed by its partitions (the
 /// picker renders them indented under the disk).
+#[cfg(feature = "tui")]
 pub fn block_devices_from(
     sys_block: &Path,
     uuids: &std::collections::BTreeMap<String, String>,
@@ -283,6 +293,7 @@ pub fn block_devices_from(
 /// True for real partition-name suffixes: `<digits>` (sda1) or `p<digits>`
 /// (nvme0n1p1). Excludes `boot0`, `rpmb`, and the non-partition sysfs
 /// subdirectories (holders, mq, …).
+#[cfg(feature = "tui")]
 fn is_partition_suffix(suffix: &str) -> bool {
     if suffix.is_empty() {
         return false;
@@ -297,6 +308,7 @@ fn is_partition_suffix(suffix: &str) -> bool {
 
 /// Partition number encoded in the name suffix after `disk`
 /// (`sda12` → 12, `nvme0n1p3` → 3) — for stable partition ordering.
+#[cfg(feature = "tui")]
 fn part_suffix_num(name: &str, disk: &str) -> u64 {
     let suffix = &name[disk.len()..];
     let digits = suffix.strip_prefix('p').unwrap_or(suffix);
@@ -314,6 +326,7 @@ fn part_suffix_num(name: &str, disk: &str) -> u64 {
 /// - partitioned disk whose partitions carry no fs UUID, or a partition
 ///   itself without one → `None` (nothing stable to stamp; the picker
 ///   explains and keeps the list open).
+#[cfg(feature = "tui")]
 pub fn candidate_for(dev: &BlockDev, all: &[BlockDev]) -> Option<crate::profile::DestinationCandidate> {
     use crate::profile::DestinationCandidate as C;
     if !dev.is_disk {
@@ -367,6 +380,7 @@ mod tests {
     /// and partition subdirs each carrying a `dev` marker file. Also drops a
     /// non-partition `queue/` dir and a `holders/` dir on the first disk.
     /// `tag` keeps concurrent tests from sharing one directory.
+    #[cfg(feature = "tui")]
     fn synth_sysblock(tag: &str, layout: &[(&str, &[( &str, u64)])]) -> std::path::PathBuf {
         let root = std::env::temp_dir().join(format!("keel-sysblock-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -390,6 +404,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "tui")]
     fn block_devices_from_enumerates_disks_and_partitions() {
         let root = synth_sysblock("enum", &[
             ("sda", &[("sda1", 100), ("sda2", 200)]),
@@ -431,6 +446,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "tui")]
     fn block_devices_from_skips_virtual_and_non_partition_dirs() {
         let root = synth_sysblock("virtual", &[("loop0", &[]), ("dm-0", &[]), ("zram0", &[])]);
         // Add a real disk whose only child is a boot partition (mmcblk style)
@@ -457,6 +473,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "tui")]
     fn block_devices_from_partitions_ordered_numerically() {
         // sda10 must sort after sda2 (numeric, not lexicographic).
         let root = synth_sysblock("order", &[("sda", &[("sda10", 1), ("sda2", 1), ("sda1", 1)])]);
@@ -467,6 +484,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "tui")]
     fn mountinfo_device_source_field_and_mismatch() {
         // btrfs reports 0:NN in field 3 (no /sys/dev/block link) → source field.
         let line = "46 1 0:38 /root / rw,relatime shared:1 - btrfs /dev/nvme0n1p3 rw";
@@ -480,6 +498,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "tui")]
     fn mounts_from_mountinfo_first_mount_wins() {
         let tmp = std::env::temp_dir().join(format!("keel-mounts-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
@@ -499,6 +518,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "tui")]
     fn candidate_for_covers_every_shape() {
         let mk = |name: &str, disk: &str, is_disk: bool, uuid: Option<&str>| BlockDev {
             name: name.into(),
@@ -563,6 +583,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "tui")]
     fn virtual_and_partition_suffix_helpers() {
         assert!(is_virtual_block_name("loop0") && is_virtual_block_name("zram1") && is_virtual_block_name("dm-2") && is_virtual_block_name("ram3"));
         assert!(!is_virtual_block_name("sda") && !is_virtual_block_name("nvme0n1") && !is_virtual_block_name("mmcblk0"));

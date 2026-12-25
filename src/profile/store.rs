@@ -66,6 +66,7 @@ fn user_home_via_getent(user: &str) -> Option<PathBuf> {
 /// that already has profiles (even named ones the default lookup doesn't
 /// load) is not "fresh", and seeding a generic profile there would be noise
 /// next to the operator's real ones.
+#[cfg(feature = "tui")]
 pub fn has_any() -> bool {
     if resolve_path(None).is_ok() {
         return true;
@@ -137,6 +138,7 @@ pub fn list_available_in(keel_dir: &Path) -> Vec<ProfileEntry> {
 /// Every profile available to switch between for this user: the default
 /// `profile.yaml` plus the named `profiles/*.yaml`, across [`profile_homes`]
 /// (deduplicated by path). Used by the TUI profile switcher (#18).
+#[cfg(feature = "tui")]
 pub fn list_available() -> Vec<ProfileEntry> {
     let mut out: Vec<ProfileEntry> = Vec::new();
     for home in profile_homes() {
@@ -154,6 +156,7 @@ pub fn list_available() -> Vec<ProfileEntry> {
 /// user's home, so an onboarding seed (keel #14) never lands in /root
 /// (bug 20a7115:4). Also where [`resolve_path`] falls back to when
 /// nothing else is given.
+#[cfg(feature = "tui")]
 pub fn default_path() -> PathBuf {
     profile_homes()
         .into_iter()
@@ -166,6 +169,7 @@ pub fn default_path() -> PathBuf {
 /// profiles/<name>.yaml`. Mirrors [`default_path`]'s home selection — under
 /// sudo the INVOKING user's home (bug 20a7115:4) — so a created profile
 /// lands where [`resolve_path`] / [`list_available`] look, not in /root.
+#[cfg(feature = "tui")]
 pub fn named_path(name: &str) -> PathBuf {
     profile_homes()
         .into_iter()
