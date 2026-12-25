@@ -8,7 +8,7 @@
 use anyhow::Result;
 
 fn main() -> Result<()> {
-    let cli = keel_core::cli::parse();
+    let cli = keel_core::cli::parse_headless();
     // Bare invocation OR an explicit `tui`: no TUI compiled in — point at
     // the explicit subcommands instead of failing cryptically. (Same exit
     // code as the old feature-gated build: 2.)

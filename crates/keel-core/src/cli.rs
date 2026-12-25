@@ -1,10 +1,11 @@
 //! keel-core CLI surface — the clap `Cli`/`Cmd` types and the command
 //! dispatch shared by both binaries (`keel` and `keel-cli`).
 //!
-//! The TUI front door is NOT here: the `keel` binary wraps these types
-//! with its own `Tui` variant (clap subcommand merging) and calls
-//! `keel-tui` directly; `keel-cli` dispatches straight through
-//! [`dispatch`] and prints a usage error for a bare invocation.
+//! The TUI front door is NOT here: the [`Cmd::Tui`] token is a placeholder
+//! (clap has no subcommand merging) — the `keel` binary intercepts it and
+//! calls `keel-tui` directly; `keel-cli` intercepts it with a usage error
+//! (and hides it from its help via [`parse_headless`], matching the old
+//! feature-gated behavior).
 
 use std::collections::BTreeMap;
 use std::io::Write as _;
@@ -12,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Result};
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 
 use crate::plan::{EventArc, RunEvent};
@@ -65,7 +66,8 @@ pub enum Cmd {
     ///
     /// The keel (TUI) binary's front door: bare `keel` or `keel tui` runs
     /// keel-tui. keel-core never launches it (the TUI is a separate crate);
-    /// keel-cli intercepts this variant and prints its usage error instead.
+    /// keel-cli intercepts this variant and prints its usage error instead
+    /// (and [`parse_headless`] hides it from keel-cli's help).
     Tui,
     /// Restore one backup day — write a self-contained RESTORE.sh (default),
     /// or plan + execute natively (--native); --scan lists the day dirs
@@ -161,10 +163,23 @@ pub enum Cmd {
     },
 }
 
-/// Parse the command line. The `keel` (TUI) binary defines its own wrapper
-/// enum and merges [`Cmd`] into it; `keel-cli` uses this directly.
+/// Parse the command line (the `keel` binary's entry — `tui` is listed
+/// in its help, as it was in the old feature-gated full build).
 pub fn parse() -> Cli {
     Cli::parse()
+}
+
+/// Parse the command line for `keel-cli`: same grammar, but the `tui`
+/// subcommand is hidden from `--help` — this binary refuses it anyway
+/// (usage error, exit 2), and the old feature-gated headless build never
+/// listed it either.
+pub fn parse_headless() -> Cli {
+    let cmd = <Cli as CommandFactory>::command()
+        .mut_subcommand("tui", |sc| sc.hide(true));
+    let matches = cmd.get_matches();
+    // get_matches() already validated everything (required args, value
+    // shapes, help/version), so the conversion cannot fail.
+    Cli::from_arg_matches(&matches).expect("validated by get_matches")
 }
 
 /// Run one parsed subcommand. A bare invocation (no subcommand) is the
