@@ -652,7 +652,7 @@ mod tests {
         st.menu = None; // the menu is the root screen — close it to reach the plan view
         st.tab = 1;
         st.offline_picker = Some(crate::tui::offline::OfflineSourcePicker {
-            disks: vec![crate::tui::offline::OfflineSource {
+            disks: vec![crate::tui::offline::disks::OfflineSource {
                 disk: "sda".into(),
                 model: String::new(),
                 part: crate::restore::discover::MountCandidate {
@@ -710,7 +710,7 @@ mod tests {
         st.menu = None;
         st.tab = 1;
         st.offline_picker = Some(crate::tui::offline::OfflineSourcePicker {
-            disks: vec![crate::tui::offline::OfflineSource {
+            disks: vec![crate::tui::offline::disks::OfflineSource {
                 disk: "sda".into(),
                 model: String::new(),
                 part: crate::restore::discover::MountCandidate {
