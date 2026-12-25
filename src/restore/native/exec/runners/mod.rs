@@ -35,6 +35,9 @@ use crate::engine::proc::stderr_text;
 use progress::{LineProgress, TICKS};
 use rsync::run_rsync_into;
 
+/// twin: gen/content.rs `bash_mount_os` (tar leg) — OS root tar extraction
+/// (restore/TWIN.md, pairs row "d OS content").
+///
 /// `zstd -dc <art> | tar -x -C <target> --numeric-owner --xattrs --xattrs-include='*' [--same-owner]`.
 /// Kyo 2026-12-19 (total-bar fix): the progress counter sits on the
 /// DECODER INPUT side — an input pump reads the stream file and feeds
@@ -197,6 +200,9 @@ pub(super) fn run_tar(step: &Step, root: bool, mp: &MultiProgress, ev: Option<&S
     Ok(raw.load(Ordering::Relaxed))
 }
 
+/// twin: restore/helpers.rs `keel_sq_mount_rsync` (MOUNT_RSYNC_HELPER) —
+/// restore/TWIN.md, pair "d · squashfs".
+///
 /// Squashfs restore = mount read-only via loop + `rsync` out — the native
 /// twin of the generated RESTORE.sh's `keel_sq_mount_rsync` (helpers.rs),
 /// which replaces unsquashfs everywhere (Kyo 2026-12-17). `--info=progress2`

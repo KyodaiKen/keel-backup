@@ -362,6 +362,9 @@ fn collect(day_dir: &Path) -> Result<GenCtx> {
         .filter(|s| (s.source.starts_with("/boot") && s.source != "/") || is_esp_source(s))
     {
         let esp = is_esp_source(s);
+        // twin: native/provision_boot.rs (stage e) — the ESP mount target is
+        // baked at GENERATION time here; native mounts at the captured path +
+        // applies a runtime fstab override (TWIN.md lag L1).
         // Field bug 2026-12-18: the ESP mounts HERE — after the /boot
         // content block, before the /boot/efi content block. The /boot
         // archive carries the `boot/efi` mountpoint dir (with the source

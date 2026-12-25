@@ -17,6 +17,9 @@ use super::progress::{LineProgress, TICKS};
 use super::{Step, StepEvents};
 use crate::engine::proc::stderr_text;
 
+/// twin: restore/helpers.rs `keel_recv_rename` (RECV_HELPER) — landing guard
+/// per af28f23 (restore/TWIN.md, pair "d · btrfs receive").
+///
 /// `zstd -dc <art> | btrfs receive <target>`, then the received-subvol
 /// rename: btrfs-progs has NO `subvolume rename`, so the received copy is
 /// moved to its captured name via an instant CoW snapshot + delete — the
@@ -288,6 +291,9 @@ fn subvol_list(target: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// twin: `keel_recv_rename`'s before/after subvolume-list diff (helpers.rs)
+/// — restore/TWIN.md, pair "d · btrfs receive".
+///
 /// The subvolume a receive just created: in `after` but not `before`,
 /// top-level only (no `/` in the name), first one wins. Pure — the shell
 /// twin is `comm -13 <(before|sort) <(after|sort) | awk -F/ 'NF==1' | head -n1`.

@@ -13,6 +13,10 @@ use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use super::progress::{LineProgress, TICKS};
 use super::{Step, StepEvents};
 
+/// twin: restore/helpers.rs `keel_borg_find_repo` + `keel_borg_place`
+/// (BORG_HELPER) — env-only passphrase posture; repo discovery differs
+/// (TWIN.md lag L3).
+///
 /// `borg extract <repo>::<archive>` with cwd = target. borg extract has NO
 /// `-C` (verified against borg 1.4.5 — it extracts into the cwd), so the
 /// dry-run shows the `cd` shape and the runner sets `current_dir`.

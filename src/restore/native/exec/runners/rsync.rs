@@ -12,6 +12,9 @@ use indicatif::{ProgressBar, ProgressStyle};
 use super::progress::{LineProgress, TICKS};
 use super::{Step, StepEvents};
 
+/// twin: `keel_sq_mount_rsync`'s rsync leg + gen/aux.rs rsync blocks —
+/// restore/TWIN.md, pair "d · rsync leg".
+///
 /// `rsync -aHAX --numeric-ids --no-i-r --whole-file --info=progress2 <mnt>/ <target>/` with a
 /// byte-counted bar fed from rsync's own progress lines. The mount point is
 /// read-only, so the restore only ADDS files — no --delete. On failure the

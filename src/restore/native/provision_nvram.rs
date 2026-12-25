@@ -1,3 +1,7 @@
+//! twin: restore/gen/tail.rs `bash_nvram` — create-before-drop, ids_before
+//! dedup, shared `artifacts::nvram_loaders` parser (cb4a6c4; restore/TWIN.md,
+//! pair "f NVRAM replay").
+//!
 //! Bare-metal stage (f) — EFI NVRAM replay.
 //!
 //! `--finalize <DISK>` ends with this when the day carries an NVRAM

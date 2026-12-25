@@ -380,6 +380,9 @@ say "borg repo verified: $BORG_ARCHIVE opens in $BORG_REPO"
     s
 }
 
+/// twin: native/provision.rs (stages a–c) — wipe + GPT layout + sfdisk replay
+/// (restore/TWIN.md, pairs row "a–c provisioning").
+///
 /// Size guard, disk wipe and the captured GPT layout (original partition GUIDs
 /// via sfdisk).
 pub(crate) fn bash_wipe_layout(ctx: &GenCtx) -> String {
@@ -418,6 +421,10 @@ sleep 2
     s
 }
 
+/// twin: native/provision.rs `mkfs_specs` — per-partition mkfs + UUID/label
+/// stamps; UUID order differs (capture-first here, manifest-first native —
+/// TWIN.md lag L2).
+///
 /// Filesystem creation with the captured labels + UUIDs (one `mkfs_one` call
 /// per partition; UUIDs come from the manifest fs identities).
 pub(crate) fn bash_filesystems(ctx: &GenCtx) -> String {

@@ -5,6 +5,10 @@ use crate::restore::aux::AuxPlan;
 use crate::restore::gen::GenCtx;
 use crate::restore::helpers::RECV_HELPER;
 
+/// twin: native/exec/runners/ (`run_btrfs`, `run_squashfs`, `run_tar`,
+/// `run_borg`, `run_rsync_into`) — OS root restore, same engines/order
+/// (restore/TWIN.md, pairs row "d OS content").
+///
 /// OS root restore: btrfs receive (+ rename for named subvols), squashfs or
 /// tar, plus the /boot and /boot/efi mounts.
 pub(crate) fn bash_mount_os(ctx: &GenCtx) -> String {
@@ -246,6 +250,9 @@ mount \"${{DISK}}p{rootnum}\" \"$MROOT\"
     s
 }
 
+/// twin: native/provision_boot.rs (stage e) — the boot/ESP trees land on the
+/// same partitions (ESP mount target differs: TWIN.md lag L1).
+///
 /// /boot + /boot/efi captured trees (squashfs/tar, captured under /boot).
 pub(crate) fn bash_boot_content(ctx: &GenCtx) -> String {
     let mut s = String::new();

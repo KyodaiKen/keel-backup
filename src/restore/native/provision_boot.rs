@@ -1,3 +1,7 @@
+//! twin: gen/content.rs `bash_boot_content` + gen/tail.rs `bash_chroot` +
+//! gen/mod.rs `boot_blocks` (ESP mount) — ESP mount target differs (TWIN.md
+//! lag L1); the fstab-driven ESP override below is native-only.
+//!
 //! Bare-metal stage (e) — ESP + chroot post-provisioning.
 //!
 //! `--finalize <DISK>` runs AFTER `--disk` (stages a–c) and `--content`

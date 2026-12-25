@@ -1,6 +1,9 @@
 //! Bash helper snippets and tool lists the generated RESTORE.sh relies on.
 
 /// Build the RESTORE.sh text for the day directory.
+/// twin: native/exec/runners/receive.rs `run_btrfs` — receive landing guard
+/// per af28f23 (restore/TWIN.md, pair "d · btrfs receive").
+///
 /// Bash helper (pushed verbatim into the generated script): receive a btrfs
 /// stream into a top-level mount and "rename" the newly-created subvolume to
 /// the captured name. btrfs-progs has NO `subvolume rename` subcommand — the
@@ -47,6 +50,10 @@ keel_recv_rename() {
 }
 "#;
 
+/// twin: native/exec/runners/ `run_squashfs` + `run_rsync_into` — loop-mount
+/// ro + rsync out, unsquashfs -no-xattrs fallback (restore/TWIN.md, pairs
+/// "d · squashfs" / "d · rsync leg").
+///
 /// Progress pipe for packaged (squashfs) restores, shared by every restore
 /// shape — the generated RESTORE.sh and the native runners alike. The image
 /// is mounted read-only via loop and rsynced into the destination; this
@@ -95,6 +102,9 @@ keel_sq_mount_rsync() {
 }
 "#;
 
+/// twin: native/exec/runners/borg.rs `run_borg` — env-only passphrase
+/// posture; repo discovery differs (TWIN.md lag L3).
+///
 /// Borg helpers for borg-backed restores (OS + aux + boot content). Pushed
 /// unconditionally next to PV_HELPER so `generate` stays a pure function of
 /// the day. `keel_borg_find_repo` re-discovered its shape from the OS-only
@@ -186,6 +196,10 @@ keel_borg_place() {
 }
 "#;
 
+/// related (not a strict twin): native/exec/runners/progress.rs — native
+/// parses the engines' own progress instead of piping pv (TWIN.md, pair
+/// "d · progress").
+///
 /// Progress pipe for stream restores, in the exact pv format the old backup
 /// restore scripts used. `-f` matters: pv ≥1.12 prints NOTHING when stderr is
 /// not a tty — and RESTORE.sh output is routinely piped/tee'd into a log.

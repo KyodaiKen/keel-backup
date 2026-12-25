@@ -4,6 +4,9 @@
 use crate::restore::aux::AuxPlan;
 use crate::restore::gen::GenCtx;
 
+/// twin: native/provision_content/placement.rs — IntoRoot/IntoRootPackaged/
+/// FreshFs placement, same rules (restore/TWIN.md, pair "aux placement").
+///
 /// Aux sources (step 7): same-fs subvolumes placed into the root, separate
 /// filesystems rebuilt fresh, everything else gets a manual hint.
 pub(crate) fn bash_aux(ctx: &GenCtx) -> String {

@@ -1,3 +1,6 @@
+//! twin: restore/gen/script.rs (`bash_wipe_layout` + `bash_filesystems`) — see
+//! restore/TWIN.md (pairs row "a–c provisioning").
+//!
 //! Bare-metal stages (a)+(b)+(c) — disk provisioning: wipe, GPT layout via
 //! sfdisk (original partition GUIDs), per-partition mkfs with the captured
 //! labels + UUID stamps, then the btrfs subvolume layout (create every
@@ -212,6 +215,9 @@ pub(crate) fn is_swap(fstype: &str) -> bool {
     fstype.is_empty() || fstype.eq_ignore_ascii_case("swap")
 }
 
+/// twin: gen/script.rs `bash_filesystems` — same argv per fstype; UUID order
+/// differs (manifest-first here, capture-first bash — TWIN.md lag L2).
+///
 /// UUID/label resolution per partition — the manifest `fs:` identity wins
 /// (via the member device's partition number), else the gpt.info capture
 /// uuid field; label from the identity, else role defaults; empty capture
@@ -277,6 +283,9 @@ pub(crate) fn mkfs_specs(info: &PartitionInfo, entries: &[MSource]) -> Vec<MkfsS
         .collect()
 }
 
+/// twin: gen/script.rs `bash_wipe_layout`'s `/dev/KEELTARGET` sed dance
+/// (TWIN.md, pairs row "a–c provisioning").
+///
 /// The layout text with the captured disk path swapped for the target's —
 /// the native twin of the generator's `/dev/KEELTARGET` sed dance. sfdisk
 /// dumps usually carry no device paths at all, so this is a no-op-safe

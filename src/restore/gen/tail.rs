@@ -4,6 +4,10 @@
 use crate::restore::artifacts::nvram_loaders;
 use crate::restore::gen::GenCtx;
 
+/// twin: native/provision_boot.rs (chroot section) — the restored system's
+/// OWN tooling decides initramfs/boot-config, never the live image's
+/// (restore/TWIN.md, pair "e boot/ESP + chroot").
+///
 /// Chroot post-provisioning: initramfs + boot config (distro-aware, detection
 /// happens inside the chroot) and the SELinux relabel marker.
 pub(crate) fn bash_chroot() -> String {
@@ -100,6 +104,10 @@ if mountpoint -q "$MROOT/dev"; then umount "$MROOT/dev"; fi
     s
 }
 
+/// twin: native/provision_nvram.rs (stage f) — create-before-drop, ids_before
+/// dedup, shared `artifacts::nvram_loaders` parser (cb4a6c4; restore/TWIN.md,
+/// pair "f NVRAM replay").
+///
 /// EFI NVRAM replay: drop stale registrations of the replaced install,
 /// re-create the captured loaders, re-derive the boot order from live NVRAM.
 pub(crate) fn bash_nvram(ctx: &GenCtx) -> String {

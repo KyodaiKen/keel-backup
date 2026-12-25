@@ -1,3 +1,6 @@
+//! twin: restore/gen/aux.rs `bash_aux` — placement rules, restore/TWIN.md
+//! (pair "aux placement").
+//!
 //! Provision PLACEMENT + retargeting: where each source's content lands on
 //! the provisioned disk (Placement, place_source, DayPlacement, placement_table,
 //! filter_baremetal_selection) and how captured paths are retargeted onto the
