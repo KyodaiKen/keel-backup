@@ -44,7 +44,7 @@ pub fn is_read_only(path: &Path) -> bool {
         return false;
     };
     // SAFETY: `c` is a valid NUL-terminated CString; `st` is a zeroed
-    // statvfs the libc call fills. Same unsafe-FFI pattern as mounts.rs.
+    // statvfs the libc call fills.
     unsafe {
         let mut st: libc::statvfs = std::mem::zeroed();
         if libc::statvfs(c.as_ptr(), &mut st) != 0 {
