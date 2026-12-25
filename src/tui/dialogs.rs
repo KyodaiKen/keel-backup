@@ -37,15 +37,6 @@ pub(crate) struct DialogState {
 }
 
 impl DialogState {
-    pub(crate) fn new<S: Into<String>>(title: &str, body: &[String], choices: Vec<DialogChoice>) -> Self {
-        DialogState {
-            title: title.into(),
-            body: body.to_vec(),
-            choices,
-            sel: 0,
-        }
-    }
-
     /// Build from &str slices (the common call shape).
     pub(crate) fn confirm<S: AsRef<str>>(title: &str, body: &[S], choices: &[(&str, &str)]) -> Self {
         DialogState {

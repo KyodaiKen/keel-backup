@@ -462,12 +462,6 @@ pub(crate) fn fire_command(st: &mut State, cmd: &str) {
     }
 }
 
-/// The rect a renderer should register for a full-width list row at
-/// (x, y) — the screens call this per visible row.
-pub(crate) fn row_rect(x: u16, y: u16, w: u16) -> Rect {
-    Rect { x, y, width: w, height: 1 }
-}
-
 /// Convenience for renderers: register a row hit (kind + index at a rect).
 pub(crate) fn register(hits: &mut FrameHits, kind: RowKind, idx: usize, rect: Rect) {
     hits.rows.push(crate::tui::buttons::HitRow { kind, idx, rect });

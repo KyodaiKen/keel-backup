@@ -25,11 +25,6 @@ pub(crate) struct LineEditor {
 }
 
 impl LineEditor {
-    /// Empty editor.
-    pub(crate) fn new() -> Self {
-        Self::default()
-    }
-
     /// Editor seeded with `s`, cursor at the end (prefill idiom).
     pub(crate) fn seeded(s: &str) -> Self {
         let chars: Vec<char> = s.chars().collect();
@@ -180,7 +175,7 @@ mod tests {
     /// to the owning layer).
     #[test]
     fn key_router_consumes_editing_keys_only() {
-        let mut e = LineEditor::new();
+        let mut e = LineEditor::default();
         assert!(e.key(KeyCode::Char('x')));
         assert!(e.key(KeyCode::Backspace));
         assert!(e.key(KeyCode::Delete));
