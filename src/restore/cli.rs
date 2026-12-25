@@ -211,6 +211,32 @@ fn validate_restore_flags(a: &RestoreArgs) -> Result<()> {
 /// P9 day scan: list the keel day dirs under a backup root, newest first.
 /// The ISO front door — on a live image keel has no cwd day dir, so the
 /// backup SSD's mount is the entry point and the scan finds the days.
+/// One day's row in the `--scan` / discovery listings — shared by
+/// cmd_restore_scan and cmd_restore_discover (4a-B dedup: the two carried
+/// byte-identical copies of this block). Output-identical by construction.
+fn print_day_row(i: usize, d: &restore::scan::FoundDay) {
+    let completed = d.completed_utc.as_deref().unwrap_or("?");
+    let host = d.host.as_deref().unwrap_or("?");
+    let state = match d.complete {
+        Some(true) => "complete",
+        Some(false) => "INCOMPLETE",
+        None => "manifest unreadable",
+    };
+    let sources = match d.source_count {
+        Some(n) => format!("{n} source(s)"),
+        None => "? sources".to_string(),
+    };
+    println!(
+        "  {:>2}. {}  {}  {}  {}  {}",
+        i + 1,
+        completed,
+        host,
+        state,
+        sources,
+        d.day_dir.display()
+    );
+}
+
 fn cmd_restore_scan(root: &std::path::Path) -> Result<()> {
     let days = restore::scan::scan_backups(root)?;
     println!("backup root : {}", root.display());
@@ -223,26 +249,7 @@ fn cmd_restore_scan(root: &std::path::Path) -> Result<()> {
     }
     println!("found {} day dir(s), newest first:\n", days.len());
     for (i, d) in days.iter().enumerate() {
-        let completed = d.completed_utc.as_deref().unwrap_or("?");
-        let host = d.host.as_deref().unwrap_or("?");
-        let state = match d.complete {
-            Some(true) => "complete",
-            Some(false) => "INCOMPLETE",
-            None => "manifest unreadable",
-        };
-        let sources = match d.source_count {
-            Some(n) => format!("{n} source(s)"),
-            None => "? sources".to_string(),
-        };
-        println!(
-            "  {:>2}. {}  {}  {}  {}  {}",
-            i + 1,
-            completed,
-            host,
-            state,
-            sources,
-            d.day_dir.display()
-        );
+        print_day_row(i, d);
     }
     println!("\nrestore one with: keel restore --day <path> [--native]");
     Ok(())
@@ -273,26 +280,7 @@ fn cmd_restore_discover() -> Result<()> {
         let am = if r.auto_mounted { "  (auto-mounted read-only by keel)" } else { "" };
         println!("backup root : {}{am}", r.root.display());
         for (i, d) in r.days.iter().enumerate() {
-            let completed = d.completed_utc.as_deref().unwrap_or("?");
-            let host = d.host.as_deref().unwrap_or("?");
-            let state = match d.complete {
-                Some(true) => "complete",
-                Some(false) => "INCOMPLETE",
-                None => "manifest unreadable",
-            };
-            let sources = match d.source_count {
-                Some(n) => format!("{n} source(s)"),
-                None => "? sources".to_string(),
-            };
-            println!(
-                "  {:>2}. {}  {}  {}  {}  {}",
-                i + 1,
-                completed,
-                host,
-                state,
-                sources,
-                d.day_dir.display()
-            );
+            print_day_row(i, d);
         }
         println!();
     }
