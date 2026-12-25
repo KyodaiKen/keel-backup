@@ -30,6 +30,7 @@ mod suggest;
 mod swap;
 mod progress;
 mod estimate;
+#[cfg(feature = "tui")]
 mod tui;
 mod borg;
 
@@ -88,6 +89,7 @@ enum Cmd {
         json_events: bool,
     },
     /// Interactive TUI
+    #[cfg(feature = "tui")]
     Tui,
     /// Restore one backup day — write a self-contained RESTORE.sh (default),
     /// or plan + execute natively (--native); --scan lists the day dirs
@@ -186,7 +188,17 @@ enum Cmd {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
+        #[cfg(feature = "tui")]
         None | Some(Cmd::Tui) => tui::run_app(cli.profile),
+        #[cfg(not(feature = "tui"))]
+        None => {
+            // Headless build (keel-cli): no TUI compiled in — point at the
+            // explicit subcommands instead of failing cryptically.
+            let bin = std::env::args().next().unwrap_or_else(|| "keel-cli".to_string());
+            eprintln!("{bin}: the interactive TUI is not compiled into this build.");
+            eprintln!("Use an explicit subcommand instead: doctor, suggest, plan, run, restore.");
+            std::process::exit(2);
+        }
         Some(Cmd::Doctor) => cmd_doctor(),
         Some(Cmd::Suggest { dest }) => cmd_suggest(dest.as_deref()),
         Some(Cmd::Plan) => cmd_plan(cli.profile.as_deref()),

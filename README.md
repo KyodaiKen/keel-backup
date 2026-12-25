@@ -260,7 +260,9 @@ glibc floor.
 ## Building
 
 ```sh
-cargo build --release     # gnu (fastest)
+cargo build --release     # gnu (fastest) → keel (full, with TUI)
+# headless CLI-only build — no TUI code or deps compiled in → keel-cli:
+cargo build --release --no-default-features --features cli
 # portable one-file:
 rustup target add x86_64-unknown-linux-musl
 cargo build --release --target x86_64-unknown-linux-musl
