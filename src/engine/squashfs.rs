@@ -580,20 +580,36 @@ mod tests {
         std::thread::spawn(move || {
             // argv mirrors the real engine: <src> <out> (flags irrelevant
             // to the stand-in).
-            let mut c = Command::new(&script);
-            c.arg(&src).arg(&out_c);
-            let r = run_mksquashfs(
-                &SquashfsConfig {
-                    src: &src,
-                    excludes: &[],
-                    out: &out_c,
-                    zstd_level: 3,
-                    on_progress: &|_, _| {},
-                },
-                c,
-                1000,
-            );
-            let _ = tx.send(r);
+            // Absorb the exec-vs-filesystem ETXTBSY race: writing/chmod-ing
+            // the stand-in script under parallel test load can transiently
+            // yield "Text file busy" (os error 26). Retry ONLY that error
+            // class (max 3 attempts). A real deadlock regression still fails
+            // via the 30 s watchdog below; any other engine error fails
+            // immediately (refactor phase 0 — pre-existing parallel flake).
+            for attempt in 0..3 {
+                let mut c = Command::new(&script);
+                c.arg(&src).arg(&out_c);
+                let res = run_mksquashfs(
+                    &SquashfsConfig {
+                        src: &src,
+                        excludes: &[],
+                        out: &out_c,
+                        zstd_level: 3,
+                        on_progress: &|_, _| {},
+                    },
+                    c,
+                    1000,
+                );
+                let busy = matches!(&res, Err(e) if e.chain().any(|c| {
+                    let s = c.to_string();
+                    s.contains("Text file busy") || s.contains("os error 26")
+                }));
+                if !busy || attempt == 2 {
+                    let _ = tx.send(res);
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
         });
         match rx.recv_timeout(std::time::Duration::from_secs(30)) {
             Ok(r) => {
