@@ -436,13 +436,40 @@ name = "keel"
 version = "0.0.1"
 dependencies = [
  "anyhow",
+ "keel-core",
+ "keel-tui",
+]
+
+[[package]]
+name = "keel-cli"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "keel-core",
+]
+
+[[package]]
+name = "keel-core"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
  "clap",
- "crossterm",
  "ctrlc",
  "indicatif",
  "libc",
- "ratatui",
  "serde",
+ "serde_json",
+ "serde_yaml",
+]
+
+[[package]]
+name = "keel-tui"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "crossterm",
+ "keel-core",
+ "ratatui",
  "serde_json",
  "serde_yaml",
 ]

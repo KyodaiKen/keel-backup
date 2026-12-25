@@ -1,45 +1,20 @@
-[package]
-name = "keel"
+[workspace]
+resolver = "2"
+members = [
+    "crates/keel-core",
+    "crates/keel-tui",
+    "crates/keel",
+    "crates/keel-cli",
+]
+
+[workspace.package]
 version = "0.0.1"
 edition = "2021"
-description = "keel — profile-driven, distribution-agnostic, bare-metal-capable system backups"
 license = "MIT"
-readme = "README.md"
-# Two explicit bin targets share src/main.rs; auto-discovery is off so the
-# feature-gated pair below is the complete picture.
-autobins = false
 
-[features]
-default = ["tui"]
-# The interactive TUI (ratatui/crossterm). On by default: a plain
-# `cargo build` produces the full `keel` binary.
-tui = ["dep:ratatui", "dep:crossterm"]
-# Headless binary selector: `cargo build --release --no-default-features
-# --features cli` produces `keel-cli` — no TUI code or deps compiled in.
-cli = []
-
-[[bin]]
-name = "keel"
-path = "src/main.rs"
-required-features = ["tui"]
-
-[[bin]]
-name = "keel-cli"
-path = "src/main.rs"
-required-features = ["cli"]
-
-[dependencies]
-anyhow = "1"
-clap = { version = "4", features = ["derive"] }
-ctrlc = "3"
-crossterm = { version = "0.28", optional = true }
-indicatif = "0.17"
-libc = "0.2"
-ratatui = { version = "0.29", optional = true }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-serde_yaml = "0.9"
-
+# Workspace-wide: the release profile lives HERE (a `[profile.*]` in a
+# member crate is ignored). Keeps the Phase-2 MUSL/static builds exactly
+# as lean as before the split.
 [profile.release]
 lto = true
 codegen-units = 1

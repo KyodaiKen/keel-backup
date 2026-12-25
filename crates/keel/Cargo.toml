@@ -1,0 +1,12 @@
+[package]
+name = "keel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "keel — profile-driven, distribution-agnostic, bare-metal-capable system backups"
+readme = "../../README.md"
+
+[dependencies]
+keel-core = { path = "../keel-core" }
+keel-tui = { path = "../keel-tui" }
+anyhow = "1"

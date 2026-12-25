@@ -259,20 +259,25 @@ glibc floor.
 
 ## Building
 
+The repo is a Cargo workspace with four crates: `keel-core` (all backup /
+restore logic), `keel-tui` (the interactive UI — ratatui/crossterm), and the
+two binaries: `keel` (full: TUI + all subcommands) and `keel-cli` (headless
+— physically cannot link the TUI crates).
+
 ```sh
-cargo build --release     # gnu (fastest) → keel (full, with TUI)
-# headless CLI-only build — no TUI code or deps compiled in → keel-cli:
-cargo build --release --no-default-features --features cli
+cargo build --release                     # gnu (fastest) → keel + keel-cli
+# headless CLI-only — keel-cli never compiles ratatui/crossterm:
+cargo build --release -p keel-cli
 # portable one-file:
 rustup target add x86_64-unknown-linux-musl
-cargo build --release --target x86_64-unknown-linux-musl
+cargo build --release --target x86_64-unknown-linux-musl -p keel -p keel-cli
 ```
 
-The musl build is a fully static binary — no glibc or library dependencies
-(verified: static-pie, stripped, ~3.0 MB, full test suite green on the
-musl target). Copy it to a USB stick or into any live/rescue environment
-and it runs as-is; only the engine binaries listed below are still needed
-on the target system.
+The musl builds are fully static binaries — no glibc or library dependencies
+(verified: static-pie, stripped, ~4.3 MB keel / ~3.1 MB keel-cli, full test
+suite green on the musl target). Copy them to a USB stick or into any
+live/rescue environment and they run as-is; only the engine binaries listed
+below are still needed on the target system.
 
 Requires at runtime: `btrfs-progs`, `zstd`, `tar` (GNU), `coreutils`
 (df, find), `util-linux` (findmnt).

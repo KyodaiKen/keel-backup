@@ -1,0 +1,11 @@
+[package]
+name = "keel-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "keel headless — explicit subcommands only, no TUI code or deps compiled in"
+readme = "../../README.md"
+
+[dependencies]
+keel-core = { path = "../keel-core" }
+anyhow = "1"
