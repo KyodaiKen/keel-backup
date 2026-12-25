@@ -180,6 +180,50 @@ pub fn keel_mounts_from_mountinfo(mountinfo: &str) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Live mount points strictly under `root`, parsed from
+/// `/proc/self/mountinfo` (root-free; catches every mount regardless of
+/// how the kernel numbers devices — the exclude set for the preflight size
+/// estimation and the capture engines' submount skips). Moved here from
+/// `estimate` in 4a-A: engine + plan need it, the estimator only co-owned it.
+pub fn mount_points_under(root: &Path) -> Vec<PathBuf> {
+    let Ok(text) = std::fs::read_to_string("/proc/self/mountinfo") else {
+        return Vec::new();
+    };
+    mount_points_from_mountinfo(&text, root)
+}
+
+/// Pure: mount points from mountinfo `text` that are strict descendants of
+/// `root`. Field 5 of each line is the mount point (space-separated, with
+/// `\040`-style escapes for space/tab/newline/backslash).
+pub fn mount_points_from_mountinfo(text: &str, root: &Path) -> Vec<PathBuf> {
+    text.lines()
+        .filter_map(|line| {
+            let mut f = line.split(' ');
+            f.next()?; // mount id
+            f.next()?; // parent id
+            f.next()?; // major:minor
+            f.next()?; // root of the mount within its fs
+            let mp = f.next()?; // mount point
+            let mp = unescape_mount_point(mp);
+            let p = PathBuf::from(&mp);
+            if p != root && p.starts_with(root) {
+                Some(p)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// mountinfo escapes: space → `\040`, tab → `\011`, newline → `\012`,
+/// backslash → `\134`.
+fn unescape_mount_point(s: &str) -> String {
+    s.replace("\\040", " ")
+        .replace("\\011", "\t")
+        .replace("\\012", "\n")
+        .replace("\\134", "\\")
+}
+
 /// Remove every EMPTY `keel-*` dir under `root` (leftover mount points whose
 /// mount failed or whose process died before the rmdir). Returns how many
 /// were removed. Non-empty dirs and non-keel entries are left alone.
@@ -324,6 +368,28 @@ mod tests {
 
     fn uniq(tag: &str) -> PathBuf {
         std::env::temp_dir().join(format!("keel-mounts-test-{tag}-{}", std::process::id()))
+    }
+
+    #[test]
+    fn mountinfo_parses_descendants_only() {
+        // fixture: id parent maj:min root mp opts... - fstype src super
+        let text = "\
+36 35 259:4 / / rw,noatime shared:1 - ext4 /dev/nvme1n1p4 rw
+37 36 0:30 / /home rw,relatime shared:2 - btrfs /dev/nvme0n1p3 rw
+38 36 0:31 / /mnt\\040data rw - btrfs /dev/nvme0n1p3 rw
+39 36 0:25 / /proc rw,nosuid - proc proc rw
+40 36 0:26 / /nope/elsewhere rw - tmpfs tmpfs rw
+";
+        let mps = mount_points_from_mountinfo(text, Path::new("/"));
+        assert!(mps.contains(&PathBuf::from("/home")));
+        assert!(mps.contains(&PathBuf::from("/mnt data")), "escaped space: {mps:?}");
+        assert!(mps.contains(&PathBuf::from("/proc")));
+        assert!(mps.contains(&PathBuf::from("/nope/elsewhere")));
+        // the root itself is the source, not an exclusion
+        assert!(!mps.contains(&PathBuf::from("/")));
+        // non-descendants of /srv are excluded even though they're mounts
+        let mps2 = mount_points_from_mountinfo(text, Path::new("/srv"));
+        assert!(mps2.is_empty(), "{mps2:?}");
     }
 
     #[test]

@@ -17,7 +17,9 @@
 //!   - other sources' trees — also via the explicit exclude set (one count
 //!     per tree, consistent with #12 coverage).
 //!   - live mounts (tmpfs, network fs, nested subvol mounts) —
-//!     [`mount_points_under`] parses /proc/self/mountinfo (root-free).
+//!     [`crate::mounts::mount_points_under`] parses /proc/self/mountinfo
+//!     (root-free; lives in the crate-root mount module since 4a-A — the
+//!     engine and planner need it, not just the estimator).
 //!
 //! Counting basis ([`SizeBasis`]): apparent size matches what tar/zstd reads
 //! from a tree; the on-disk basis (`min(st_size, blocks*512)`, hardlinks
@@ -29,8 +31,8 @@
 //! CoW SNAPSHOT (`Capture::Tree::read_from`), in which every mount point
 //! under the tree is an EMPTY directory — /proc, /sys, /dev, /run, the
 //! destination mount, bind mounts. Every estimate walk therefore skips
-//! the live mount points ([`mount_points_under`] → the `skip`/`exclude`
-//! sets) and stops at the device boundary (`xdev`), or the denominator
+//! the live mount points ([`crate::mounts::mount_points_under`] → the
+//! `skip`/`exclude` sets) and stops at the device boundary (`xdev`), or the denominator
 //! carries bytes no stream will ever move: the old live-tree walk swept
 //! /proc/kcore's 128 TiB st_size into `/`'s totals, pinning every bar
 //! at ~0% with ETAs in the hundreds of hours.
@@ -65,7 +67,7 @@ pub struct EstimateOpts<'a> {
     /// Stop at filesystem boundaries (only descend into directories that
     /// share the root's `st_dev`). Every engine images the CoW SNAPSHOT,
     /// where mounts under the tree are empty dirs — so all estimates walk
-    /// xdev-style and pair this with [`mount_points_under`] in `exclude`
+    /// xdev-style and pair this with [`crate::mounts::mount_points_under`] in `exclude`
     /// (bind mounts share the root's st_dev; only the explicit set catches
     /// them). `false` remains the escape hatch for the degraded
     /// snapshot-failed fallback (engines read the live tree then).
@@ -161,48 +163,6 @@ fn walk(
         // symlinks / sockets / fifos / devices: skipped
     }
     total
-}
-
-/// Live mount points strictly under `root`, parsed from
-/// `/proc/self/mountinfo` (root-free; catches every mount regardless of
-/// how the kernel numbers devices — the exclude set for [`estimate_tree_bytes_with`]).
-pub fn mount_points_under(root: &Path) -> Vec<PathBuf> {
-    let Ok(text) = fs::read_to_string("/proc/self/mountinfo") else {
-        return Vec::new();
-    };
-    mount_points_from_mountinfo(&text, root)
-}
-
-/// Pure: mount points from mountinfo `text` that are strict descendants of
-/// `root`. Field 5 of each line is the mount point (space-separated, with
-/// `\040`-style escapes for space/tab/newline/backslash).
-pub fn mount_points_from_mountinfo(text: &str, root: &Path) -> Vec<PathBuf> {
-    text.lines()
-        .filter_map(|line| {
-            let mut f = line.split(' ');
-            f.next()?; // mount id
-            f.next()?; // parent id
-            f.next()?; // major:minor
-            f.next()?; // root of the mount within its fs
-            let mp = f.next()?; // mount point
-            let mp = unescape_mount_point(mp);
-            let p = PathBuf::from(&mp);
-            if p != root && p.starts_with(root) {
-                Some(p)
-            } else {
-                None
-            }
-        })
-        .collect()
-}
-
-/// mountinfo escapes: space → `\040`, tab → `\011`, newline → `\012`,
-/// backslash → `\134`.
-fn unescape_mount_point(s: &str) -> String {
-    s.replace("\\040", " ")
-        .replace("\\011", "\t")
-        .replace("\\012", "\n")
-        .replace("\\134", "\\")
 }
 
 mod tar;
@@ -404,7 +364,7 @@ mod tests {
         if du_total == 0 {
             return;
         }
-        let excl = mount_points_under(Path::new("/"));
+        let excl = crate::mounts::mount_points_under(Path::new("/"));
         let est = estimate_tree_bytes_with(
             Path::new("/"),
             &EstimateOpts { exclude: &excl, basis: SizeBasis::Apparent, xdev: true },
@@ -416,25 +376,4 @@ mod tests {
         );
     }
 
-    #[test]
-    fn mountinfo_parses_descendants_only() {
-        // fixture: id parent maj:min root mp opts... - fstype src super
-        let text = "\
-36 35 259:4 / / rw,noatime shared:1 - ext4 /dev/nvme1n1p4 rw
-37 36 0:30 / /home rw,relatime shared:2 - btrfs /dev/nvme0n1p3 rw
-38 36 0:31 / /mnt\\040data rw - btrfs /dev/nvme0n1p3 rw
-39 36 0:25 / /proc rw,nosuid - proc proc rw
-40 36 0:26 / /nope/elsewhere rw - tmpfs tmpfs rw
-";
-        let mps = mount_points_from_mountinfo(text, Path::new("/"));
-        assert!(mps.contains(&PathBuf::from("/home")));
-        assert!(mps.contains(&PathBuf::from("/mnt data")), "escaped space: {mps:?}");
-        assert!(mps.contains(&PathBuf::from("/proc")));
-        assert!(mps.contains(&PathBuf::from("/nope/elsewhere")));
-        // the root itself is the source, not an exclusion
-        assert!(!mps.contains(&PathBuf::from("/")));
-        // non-descendants of /srv are excluded even though they're mounts
-        let mps2 = mount_points_from_mountinfo(text, Path::new("/srv"));
-        assert!(mps2.is_empty(), "{mps2:?}");
-    }
 }

@@ -641,7 +641,7 @@ fn source_preflight(
     // subvolumes); mount_points_under catches bind mounts (same st_dev).
     // The btrfs arm below builds its own SUPERSET (nested targets +
     // other sources + mounts) — it was already correct.
-    let snap_excl: Vec<std::path::PathBuf> = crate::estimate::mount_points_under(src);
+    let snap_excl: Vec<std::path::PathBuf> = crate::mounts::mount_points_under(src);
     // KEEL_DEBUG_SIZING: per-method estimate dump on stderr (diagnostics for
     // the inflated-denominator field report). stderr only — the
     // --json-events stdout stream stays clean; unset in normal runs.
@@ -679,7 +679,7 @@ fn source_preflight(
             }
         }
         if let Some(tree) = &it.tree {
-            excl.extend(crate::estimate::mount_points_under(tree));
+            excl.extend(crate::mounts::mount_points_under(tree));
         }
         // OnDisk basis: btrfs send streams extents, not logical size —
         // holes and fs-level compression must not inflate the

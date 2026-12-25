@@ -212,7 +212,7 @@ pub fn squashfs(cfg: &SquashfsConfig) -> Result<SentStream> {
     // Live mounts under the source (no-op for snapshot sources — see
     // `submount_excludes`). Gating happens HERE because mksquashfs has no
     // xdev-style flag; tar/borg mask the same case with --one-file-system.
-    let submounts = crate::estimate::mount_points_under(cfg.src);
+    let submounts = crate::mounts::mount_points_under(cfg.src);
     let sub_excl = submount_excludes(cfg.src, &submounts);
 
     // Raw-size estimate for the progress bar. `du --exclude=<mount>` prunes
